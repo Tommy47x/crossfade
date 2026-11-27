@@ -82,6 +82,40 @@ static void draw_art(ImDrawList *dl, const std::string &url, ImVec2 pmin, ImVec2
                         circular ? (pmax.x - pmin.x) * 0.5f : rounding);
 }
 
+// A song started from the search results becomes a station seed: the search
+// list is queued as the immediate fallback, and consume_search_radio() swaps
+// Up Next for the station when this fetch lands.
+static void start_search_station(AppState &state, const Track &track)
+{
+    if (track.id.empty() || is_local_track_id(track.id))
+        return;
+    const uint64_t token =
+        state.search_radio_request.fetch_add(1, std::memory_order_relaxed) + 1;
+    state.search_radio_seed_id = track.id;
+    std::atomic_store(&state.search_radio_results,
+                      std::shared_ptr<const std::vector<Track>>());
+    state.search_radio_ready = false;
+    state.search_radio_loading = true;
+    tasks::spawn("search-radio", [&state, id = track.id, token]() {
+        std::vector<Track> results;
+        try
+        {
+            results = fetch_radio(id);
+        }
+        catch (...)
+        {
+        }
+        if (token != state.search_radio_request.load(std::memory_order_relaxed))
+            return;
+        std::atomic_store(
+            &state.search_radio_results,
+            std::make_shared<const std::vector<Track>>(std::move(results)));
+        state.search_radio_loading = false;
+        state.search_radio_ready = true;
+        state.repaint_requested = true;
+    });
+}
+
 void ui_play_track(AppState &state, const Track &track, int index)
 {
     std::string thumb_url = track.thumbnail_url;
@@ -101,6 +135,16 @@ void ui_play_track(AppState &state, const Track &track, int index)
         (state.current_tab == Tab::Home && strlen(state.search_buffer) > 0)
             ? PlaylistSource::SEARCH
             : playlist_source_for_tab(state.current_tab);
+    if (state.current_playlist_source == PlaylistSource::SEARCH)
+        start_search_station(state, track);
+    else
+    {
+        // A play from any other list cancels an in-flight search station; it
+        // must not replace the queue if the same video id comes back later.
+        state.search_radio_request.fetch_add(1, std::memory_order_relaxed);
+        state.search_radio_seed_id.clear();
+        state.search_radio_ready = false;
+    }
 
 
     // The History tab displays a snapshot taken on tab entry, so its row

@@ -1649,6 +1649,49 @@ bool maybe_start_endless_refill()
 }
 
 
+void consume_search_radio()
+{
+    if (!g_state.search_radio_ready.exchange(false))
+        return;
+    auto results = std::atomic_load(&g_state.search_radio_results);
+    const std::string seed = g_state.search_radio_seed_id;
+    if (!results || results->empty() || seed.empty() ||
+        g_state.current_track_id != seed)
+        return; // the fetch failed, or the user already moved on
+
+    std::vector<Track> queue;
+    std::unordered_set<std::string> seen;
+    if (!g_state.current_track_id.empty())
+        seen.insert(g_state.current_track_id);
+    queue.reserve(results->size());
+    for (const Track &t : *results)
+    {
+        if (t.id.empty() || seen.count(t.id))
+            continue;
+        if (queue.size() >= 100)
+            break;
+        seen.insert(t.id);
+        Track copy = t;
+        copy.from_queue_source = true;
+        queue.push_back(std::move(copy));
+    }
+    if (queue.empty())
+        return;
+
+    g_state.queue_cycle = queue;
+    if (g_state.settings.shuffle_enabled && queue.size() > 1)
+    {
+        static std::mt19937 rng(
+            (unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
+        std::shuffle(queue.begin(), queue.end(), rng);
+    }
+    g_state.play_queue = std::move(queue);
+    g_state.queue_dirty = true;
+    g_state.repaint_requested = true;
+    prefetch_next_track();
+    predownload_next_track();
+}
+
 void consume_endless_results()
 {
     static std::chrono::steady_clock::time_point s_retry_at{};

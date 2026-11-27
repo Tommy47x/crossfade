@@ -102,6 +102,14 @@ struct AppState
     std::shared_ptr<const std::vector<Track>> endless_results;
     std::atomic<bool> endless_ready{false};
     std::atomic<bool> endless_loading{false};
+    // Search-result song -> station. The search list is queued immediately as
+    // a fallback; when the station fetch completes the main loop replaces Up
+    // Next with it (without switching tabs).
+    std::shared_ptr<const std::vector<Track>> search_radio_results;
+    std::atomic<bool> search_radio_ready{false};
+    std::atomic<bool> search_radio_loading{false};
+    std::atomic<uint64_t> search_radio_request{0};
+    std::string search_radio_seed_id;
     bool downloaded_loaded = false;
 
     int stats_week_offset = 0; // 0 = this week, 1 = previous week, ...

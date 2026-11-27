@@ -1898,6 +1898,10 @@ int app_run(int argc, char **argv)
             // before any pending resolve or crossfade decision.
             rebuild_queue_from_source();
 
+            // A search-result song queues its station behind the selected
+            // track once the fetch lands, replacing the search-list fallback.
+            consume_search_radio();
+
             // Crossfade: when the current track is about to end, append
             // the next (cached) one to mpv's playlist so audio-crossfade
             // can overlap the two. Also applies the settings value.
