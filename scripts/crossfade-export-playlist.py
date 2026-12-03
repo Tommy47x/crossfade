@@ -11,6 +11,7 @@ re-downloading. Tracks with no cache entry are fetched with yt-dlp.
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -39,13 +41,18 @@ def now():
     return time.strftime("%H:%M:%S")
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def log_line(logf, text):
-    if logf:
-        try:
+    if not logf:
+        return
+    try:
+        with _LOG_LOCK:
             logf.write(f"[{now()}] {text}\n")
             logf.flush()
-        except OSError:
-            pass
+    except (OSError, ValueError):
+        pass
 
 
 def atomic_write(path, text):
@@ -220,20 +227,33 @@ def download(track, dest_path, ytdlp, ffmpeg, browser, deno, logf):
     dest_dir = os.path.dirname(dest_path)
     stem = os.path.splitext(os.path.basename(dest_path))[0]
     template = os.path.join(dest_dir, stem + ".%(ext)s")
-    cmd = [ytdlp, "-x", "--audio-format", "mp3", "--audio-quality", "320K",
-           "--no-playlist", "--no-progress", "--newline", "-o", template]
+    base = [ytdlp, "-x", "--audio-format", "mp3", "--audio-quality", "320K",
+            "--no-playlist", "--no-progress", "--newline", "-o", template]
     if ffmpeg:
-        cmd += ["--ffmpeg-location", ffmpeg]
-    if browser:
-        cmd += ["--cookies-from-browser", browser]
+        base += ["--ffmpeg-location", ffmpeg]
     if deno:
-        cmd += ["--js-runtimes", f"deno:{deno}"]
-    cmd.append(url)
-    log_line(logf, "download: " + " ".join(cmd))
-    proc = subprocess.run(cmd, cwd=dest_dir, stdout=logf, stderr=logf,
-                          timeout=900)
-    if proc.returncode != 0:
-        raise RuntimeError(f"yt-dlp exited with code {proc.returncode}")
+        base += ["--js-runtimes", f"deno:{deno}"]
+    # The visionos client avoids YouTube's JS challenge path (the app uses it
+    # for its own downloads). yt-dlp drops that client when cookies are
+    # supplied, so try it cookie-free first; public playlists need no login.
+    # Fall back to the logged-in clients for private or age-gated tracks.
+    attempts = [base + ["--extractor-args", "youtube:player_client=visionos", url]]
+    logged_in = list(base)
+    if browser:
+        logged_in += ["--cookies-from-browser", browser]
+    logged_in.append(url)
+    attempts.append(logged_in)
+    last_rc = -1
+    for extra in attempts:
+        log_line(logf, "download: " + " ".join(extra))
+        proc = subprocess.run(extra, cwd=dest_dir, stdout=logf, stderr=logf,
+                              timeout=900)
+        last_rc = proc.returncode
+        if proc.returncode == 0 and os.path.isfile(dest_path) \
+                and os.path.getsize(dest_path) > 1024:
+            return
+    if last_rc != 0:
+        raise RuntimeError(f"yt-dlp exited with code {last_rc}")
     if not os.path.isfile(dest_path) or os.path.getsize(dest_path) <= 1024:
         raise RuntimeError("yt-dlp produced no MP3")
 
@@ -281,7 +301,7 @@ def main():
     ap.add_argument("--cancel", required=True)
     args = ap.parse_args()
 
-    logf = open(args.log, "w", encoding="utf-8")
+    logf = open(args.log, "a", encoding="utf-8", buffering=1)
     try:
         with open(args.manifest, encoding="utf-8-sig", errors="replace") as f:
             manifest = json.load(f)
@@ -321,30 +341,39 @@ def main():
                   for index, track in enumerate(tracks)]
     done_names = set()
     cancelled = False
+    lock = threading.Lock()
+    processed = 0
 
-    def progress(done, current, failures):
+    def write_progress(current):
         atomic_write(args.progress,
-                     f"done={done}\ntotal={total}\nfailed={failures}\n"
+                     f"done={min(total, processed)}\ntotal={total}\nfailed={failed}\n"
                      f"current={str(current).replace(chr(10), ' ')}\n")
 
-    progress(0, "", 0)
+    jobs = []
     for index, track in enumerate(tracks):
-        if os.path.exists(args.cancel):
-            cancelled = True
-            break
-        tid = str(track.get("id") or "")
-        title = str(track.get("title") or tid or "track")
-        artist = str(track.get("artist") or "")
-        label = f"{artist} - {title}" if artist else title
-        progress(index, label, failed)
         filename = dest_names[index]
         dest_path = os.path.join(dest, filename)
         if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 1024:
             skipped += 1
+            processed += 1
             done_names.add(filename)
             log_line(logf, f"skip existing: {dest_path}")
-            progress(index + 1, label, failed)
             continue
+        jobs.append((index, track, filename, dest_path))
+
+    write_progress("")
+
+    def run_one(job):
+        nonlocal exported, skipped, failed, cancelled, processed
+        index, track, filename, dest_path = job
+        if cancelled or os.path.exists(args.cancel):
+            with lock:
+                cancelled = True
+            return
+        tid = str(track.get("id") or "")
+        title = str(track.get("title") or tid or "track")
+        artist = str(track.get("artist") or "")
+        label = f"{artist} - {title}" if artist else title
         try:
             source = find_cached(cache, track)
             if source:
@@ -357,24 +386,43 @@ def main():
             else:
                 if not ytdlp:
                     raise RuntimeError("yt-dlp is not available")
-                log_line(logf, f"download: {tid} ({title})")
-                download(track, dest_path, ytdlp, ffmpeg, browser, deno, logf)
+                with download_slots:
+                    if cancelled or os.path.exists(args.cancel):
+                        with lock:
+                            cancelled = True
+                        return
+                    log_line(logf, f"download: {tid} ({title})")
+                    download(track, dest_path, ytdlp, ffmpeg, browser, deno, logf)
             cover, mime = fetch_cover(track, logf)
             tag_mp3(dest_path, track, index, cover, mime, logf)
-            exported += 1
-            done_names.add(filename)
-            log_line(logf, f"tagged: {dest_path}")
+            with lock:
+                exported += 1
+                processed += 1
+                done_names.add(filename)
+                log_line(logf, f"tagged: {dest_path}")
+                write_progress(label)
         except Exception as exc:
-            failed += 1
             message = str(exc).replace("\n", " ").strip()[:300]
-            errors.append(f"{title}: {message}")
-            log_line(logf, f"FAILED {tid} ({title}): {exc}")
+            with lock:
+                failed += 1
+                processed += 1
+                errors.append(f"{title}: {message}")
+                log_line(logf, f"FAILED {tid} ({title}): {exc}")
+                write_progress(label)
             try:
                 if os.path.isfile(dest_path):
                     os.unlink(dest_path)
             except OSError:
                 pass
-        progress(index + 1, label, failed)
+
+    # CPU-bound conversions scale with the core count; network fetches are
+    # capped so we do not hammer YouTube (or trip its rate limits).
+    cpus = max(1, os.cpu_count() or 4)
+    workers = max(1, min(cpus, 12))
+    download_slots = threading.Semaphore(max(1, min(4, cpus)))
+    if jobs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(run_one, jobs))
 
     try:
         write_m3u8(dest, playlist, tracks, dest_names, done_names)
@@ -385,7 +433,8 @@ def main():
     atomic_write(args.result,
                  f"ok=1\nexported={exported}\nskipped={skipped}\nfailed={failed}\n"
                  f"cancelled={1 if cancelled else 0}\nerror={first_error}\n")
-    progress(total if not cancelled else exported + skipped + failed, "", failed)
+    processed = total if not cancelled else exported + skipped + failed
+    write_progress("")
     log_line(logf, f"done exported={exported} skipped={skipped} failed={failed} "
                    f"cancelled={cancelled}")
     return 0
