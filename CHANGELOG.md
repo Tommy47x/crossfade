@@ -2,6 +2,54 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.6.4 - 2026-12-03
+
+### Playlist MP3 export
+
+- Local and YouTube playlists now have an **Export MP3** action. Tracks are
+  written as 320 kbps MP3 files with ID3v2.3 tags (title, artist, album, album
+  artist, track number) and embedded cover art.
+- Cached audio is reused when present and converted; uncached tracks are
+  fetched with yt-dlp. Files are named `Artist - Title.mp3`, and an `.m3u8` index is
+  written into the destination folder so normal players can use them.
+- The export runs in a detached helper with progress and Cancel, skips files
+  that already exist, and keeps going past a failed track. The result and
+  per-track errors are written to `playlist-export.log`.
+- The Downloads tab can export the whole library at once (**Export MP3s**).
+- Windows releases bundle `ffmpeg.exe` next to the app; deb/rpm packages depend
+  on `ffmpeg`. `mutagen` is now an explicit backend requirement for tagging.
+
+### Session restore
+
+- Fixed session restore never working on Windows. Path splitting only
+  understood `/`, so `mkdir()` created a *directory* named `session.json`
+  instead of creating its parent; every save then failed silently. Parent
+  directories are now resolved for both separators, stray directories are
+  repaired, and `radio_last.cache` had the same fix.
+- The last track, position, volume and tab are restored again on launch.
+
+### Interface
+
+- Frosted glass: the right-click menus, export dialog, Spotify import window and
+  export progress card now blur the frame behind them on the GPU (same-frame
+  capture, no stale background) with a tinted glass body and hairline border.
+- Track and playlist context menus use icon rows, roomier spacing and an
+  animated size-up + fade intro; long menus keep their scroll indicator inside
+  the glass and clamp themselves on screen.
+- Playlist header actions (Play all / Rename / Export MP3) and the Downloads
+  delete button use the shared pill style; "New playlist" fields were restyled.
+- Spotify import uses the same window treatment as the export dialog, with pill
+  actions and a progress line that no longer overflows its bar.
+- Clicking the album artwork (docked lyrics panel, player bar, or the immersive
+  view itself) toggles immersive mode.
+- The export progress card sits above the player bar, can be hidden to a small
+  chip, and fades in and out.
+
+### Fixes
+
+- JSON escaping now guarantees valid UTF-8, so metadata containing stray
+  Windows-1252 bytes no longer produces manifests the export helper rejects.
+
 ## 0.6.3 - 2026-11-26
 
 ### Spotify import

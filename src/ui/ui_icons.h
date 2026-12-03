@@ -40,7 +40,9 @@ enum class UiIcon
     Qr,
     Studio,
     Video,
-    Expand
+    Expand,
+    Pencil,
+    Copy
 };
 
 void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 center, float size, ImU32 color,

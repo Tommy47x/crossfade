@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(crossfade VERSION 0.6.3 LANGUAGES C CXX)
+project(crossfade VERSION 0.6.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -89,6 +89,7 @@ set(SOURCES
     src/app/app_input.cpp
     src/app/app_playback.cpp
     src/app/app_workers.cpp
+    src/app/playlist_export.cpp
     src/app/search_top.cpp
     src/app/warm_start.cpp
     src/app/data_transfer.cpp
@@ -271,6 +272,8 @@ install(DIRECTORY py/cf_backend
 install(DIRECTORY assets/fonts DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/assets)
 install(PROGRAMS scripts/crossfade-login DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(PROGRAMS scripts/crossfade-login-helper.py
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/scripts)
+install(PROGRAMS scripts/crossfade-export-playlist.py
     DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/scripts)
 install(PROGRAMS scripts/bootstrap-venv.sh
     DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/scripts)

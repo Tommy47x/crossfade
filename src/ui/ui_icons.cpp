@@ -282,9 +282,10 @@ void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, flo
                               p(c, s, 0.17f, 0.0f), col);
         break;
     }
+    case UiIcon::Pencil:
     case UiIcon::Studio:
     {
-        // Pencil: shaft, nib and tail — "write lyrics".
+        // Pencil: shaft, nib and tail — "write lyrics" / rename.
         dl->AddLine(p(c, s, -0.30f, 0.18f), p(c, s, 0.24f, -0.36f), col, t);
         dl->AddLine(p(c, s, -0.12f, 0.36f), p(c, s, 0.42f, -0.18f), col, t);
         dl->AddLine(p(c, s, 0.24f, -0.36f), p(c, s, 0.42f, -0.18f), col, t);
@@ -303,6 +304,18 @@ void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, flo
         dl->AddLine(p(c, s, -0.42f, 0.42f), p(c, s, -0.42f, 0.16f), col, t);
         dl->AddLine(p(c, s, 0.42f, 0.42f), p(c, s, 0.16f, 0.42f), col, t);
         dl->AddLine(p(c, s, 0.42f, 0.42f), p(c, s, 0.42f, 0.16f), col, t);
+        break;
+    }
+    case UiIcon::Copy:
+    {
+        // Two offset frames: "copy to clipboard".
+        const float r = s * 0.12f;
+        dl->AddRect(p(c, s, -0.42f, -0.42f), p(c, s, 0.18f, 0.18f), col, r, 0, t);
+        dl->PathClear();
+        dl->PathLineTo(p(c, s, 0.42f, -0.12f));
+        dl->PathLineTo(p(c, s, 0.42f, 0.42f));
+        dl->PathLineTo(p(c, s, -0.12f, 0.42f));
+        dl->PathStroke(col, 0, t);
         break;
     }
     }

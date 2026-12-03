@@ -2701,9 +2701,11 @@ int app_run(int argc, char **argv)
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplSDL2_NewFrame();
             smooth_scroll_begin_frame(); // capture & zero io.MouseWheel BEFORE NewFrame consumes it
+            ui_popup_blur_reset();       // popups re-register while this frame is built
             ImGui::NewFrame();           // now sees io.MouseWheel == 0 → no default scroll
 
             process_texture_queue();
+            playlist_export_poll(g_state);
 
             // Mirror crossfade state for the backdrop transition. The colour
             // wash eases over the same window as the audio blend.
@@ -2753,6 +2755,8 @@ int app_run(int argc, char **argv)
             // after the other windows): the search typeahead dropdown.
             draw_search_suggestions_overlay(g_state);
             updater::poll();
+            draw_playlist_export_popup(g_state);
+            draw_playlist_export_progress(g_state);
             ui_auth_poll(g_state);
             // Toasts normally sit above everything, but they would break the
             // immersive lyrics takeover (their windows are pulled to the front
@@ -2839,7 +2843,61 @@ int app_run(int argc, char **argv)
             glClear(GL_COLOR_BUFFER_BIT);
             ui_hero_blur_process();
             ui_backdrop_render_shader();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            ImDrawData *draw_data = ImGui::GetDrawData();
+            const int glass_count = ui_popup_blur_count();
+            if (glass_count > 0)
+            {
+                // Popups that asked for frosted glass need the framebuffer
+                // behind them blurred *this* frame. Render the command lists
+                // in slices, and between the slice that ends at a popup and
+                // that popup's own list, capture and blur its region.
+                const ImVec2 fb_scale = draw_data->FramebufferScale;
+                const int fb_w = (int)(draw_data->DisplaySize.x * fb_scale.x);
+                const int fb_h = (int)(draw_data->DisplaySize.y * fb_scale.y);
+
+                auto render_range = [&](int from, int to) {
+                    if (to <= from)
+                        return;
+                    ImDrawData slice = *draw_data;
+                    slice.CmdLists.clear();
+                    for (int i = from; i < to; ++i)
+                        slice.CmdLists.push_back(draw_data->CmdLists[i]);
+                    slice.CmdListsCount = to - from;
+                    ImGui_ImplOpenGL3_RenderDrawData(&slice);
+                };
+
+                struct GlassEntry
+                {
+                    int cmd_index = -1;
+                    int slot = -1;
+                };
+                std::vector<GlassEntry> entries;
+                for (int i = 0; i < glass_count; ++i)
+                {
+                    const int index = ui_popup_blur_index(i, draw_data);
+                    if (index >= 0)
+                        entries.push_back({index, i});
+                }
+                std::sort(entries.begin(), entries.end(),
+                          [](const GlassEntry &a, const GlassEntry &b) {
+                              return a.cmd_index < b.cmd_index;
+                          });
+                int drawn = 0;
+                for (const GlassEntry &entry : entries)
+                {
+                    if (entry.cmd_index < drawn)
+                        continue;
+                    render_range(drawn, entry.cmd_index);
+                    ui_popup_blur_apply(entry.slot, draw_data->DisplayPos,
+                                        fb_scale, fb_w, fb_h);
+                    drawn = entry.cmd_index;
+                }
+                render_range(drawn, draw_data->CmdListsCount);
+            }
+            else
+            {
+                ImGui_ImplOpenGL3_RenderDrawData(draw_data);
+            }
             SDL_GL_SwapWindow(window);
             if (!first_frame_done)
             {

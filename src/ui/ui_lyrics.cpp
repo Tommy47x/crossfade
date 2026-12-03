@@ -428,12 +428,26 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         {
             float u0, v0, u1, v1;
             cover_uv(ti, art, art, u0, v0, u1, v1);
-            ImGui::Image((void *)(intptr_t)ti.id, ImVec2(art, art),
-                         ImVec2(u0, v0), ImVec2(u1, v1));
-            ImVec2 amin = ImGui::GetItemRectMin();
-            ImVec2 amax = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddRect(amin, amax,
-                                                IM_COL32(255, 255, 255, 28), 4.0f);
+            const ImVec2 ip = ImGui::GetCursorScreenPos();
+            ImGui::InvisibleButton("##lyrics_cover", ImVec2(art, art));
+            const bool cover_hovered = ImGui::IsItemHovered();
+            const bool cover_clicked = ImGui::IsItemClicked();
+            ImDrawList *cover_dl = ImGui::GetWindowDrawList();
+            const ImVec2 iq(ip.x + art, ip.y + art);
+            cover_dl->AddImage((void *)(intptr_t)ti.id, ip, iq, ImVec2(u0, v0),
+                               ImVec2(u1, v1),
+                               cover_hovered ? IM_COL32(255, 255, 255, 240)
+                                             : IM_COL32(255, 255, 255, 255));
+            cover_dl->AddRect(ip, iq,
+                              cover_hovered ? IM_COL32(255, 255, 255, 70)
+                                            : IM_COL32(255, 255, 255, 28),
+                              4.0f);
+            if (cover_hovered)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            // Same gesture as the full-screen lyrics button: click the art to
+            // dive into the immersive view, click it there to come back.
+            if (cover_clicked)
+                ui_toggle_immersive_lyrics(state);
         }
         else
         {

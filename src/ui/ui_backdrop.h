@@ -53,9 +53,54 @@ ImVec4 ui_backdrop_sample(const ImVec2 &screen_pos);
 // 0 = fully hidden (panels opaque), 1 = fully visible (panels transparent).
 float ui_backdrop_visibility();
 
+// ---------------------------------------------------------------------------
+// Popup frosted glass
+//
+// The popup background is a real GPU blur of whatever sits behind it. The host
+// renders the frame up to the popup's draw list, copies that framebuffer
+// region into a texture, blurs it (two separable passes) and then renders the
+// popup on top of the result. There is no previous-frame lag: the capture is
+// taken from the same frame, right before the popup is drawn.
+//
+// Usage from UI code:
+//   const bool glass = ui_popup_glass_supported();
+//   push PopupBg transparent when glass...
+//   BeginPopup(...)
+//   ImTextureID tex = ui_popup_blur_attach(dl, min, max);
+//   if (tex) ui_popup_glass_paint(dl, tex, min, max, rounding);
+// ---------------------------------------------------------------------------
+bool ui_popup_glass_supported();
+
+// Cleared once per frame before the UI is built (`ui_popup_blur_attach` adds
+// one entry per visible popup, in draw order).
+void ui_popup_blur_reset();
+
+// Registers the popup's draw list + screen rect. Returns the texture the popup
+// should paint as its background (0 when the blur is unavailable).
+ImTextureID ui_popup_blur_attach(ImDrawList *list, ImVec2 min, ImVec2 max);
+
+// Paints the blurred backdrop, its glass tint and the rounded border.
+void ui_popup_glass_paint(ImDrawList *dl, ImTextureID texture, ImVec2 min,
+                          ImVec2 max, float rounding, float alpha = 1.0f);
+
+int ui_popup_blur_count();
+
+// Index of registration `index` inside `draw_data->CmdLists`, or -1.
+int ui_popup_blur_index(int index, ImDrawData *draw_data);
+
+// Captures + blurs the region for registration `index` into its texture.
+// Must run after the draw lists before that popup have been rendered.
+void ui_popup_blur_apply(int index, ImVec2 display_pos, ImVec2 framebuffer_scale,
+                         int fb_width, int fb_height);
+
 // Background colour for the four top-level app panels. Opaque when the
 // backdrop is off, transparent as it fades in.
 ImVec4 ui_backdrop_window_bg();
+
+// Background for floating surfaces (right-click menus, small popups). Unlike
+// the app panels these must stay readable over busy content, so they are a
+// near-opaque elevated surface with just a hint of the backdrop.
+ImVec4 ui_popup_bg();
 
 // Current ambient tint (lifted dominant cover colour, or the app accent when
 // nothing is loaded). Independent of whether the full backdrop is enabled, so

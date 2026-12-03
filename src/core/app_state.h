@@ -159,6 +159,18 @@ struct AppState
     std::atomic<int> album_download_done{0};
     std::atomic<int> album_download_total{0};
     std::string album_download_browse_id;
+    // Playlist MP3 export (one at a time). A detached Python helper writes
+    // progress/result files; the UI polls them. Strings are UI-thread only.
+    std::atomic<bool> playlist_export_running{false};
+    std::atomic<bool> playlist_export_finished{false};
+    std::atomic<int> playlist_export_exit{0};
+    std::atomic<int> playlist_export_done{0};
+    std::atomic<int> playlist_export_total{0};
+    std::atomic<int> playlist_export_failed{0};
+    std::atomic<bool> playlist_export_cancelled{false};
+    std::string playlist_export_name;
+    std::string playlist_export_dest;
+    std::string playlist_export_current;
     Tab album_return_tab = Tab::Home;
     PlaylistSource album_return_source = PlaylistSource::HOME;
     int album_return_playlist_index = -1;

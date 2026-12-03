@@ -450,7 +450,12 @@ void draw_youtube_panel(AppState &state)
             int count = tracks ? (int)tracks->size() : 0;
 
             std::string meta = pl.title + "  ·  " + std::to_string(count) + (count == 1 ? " track" : " tracks");
-            ui_section_header(pl.title.empty() ? "Playlist" : pl.title.c_str(), meta.c_str());
+            if (ui_section_header(pl.title.empty() ? "Playlist" : pl.title.c_str(),
+                                  meta.c_str(), "Export MP3") &&
+                tracks && !tracks->empty())
+            {
+                open_playlist_mp3_export(state, pl.title, *tracks);
+            }
 
             if (!tracks || tracks->empty())
             {

@@ -1369,6 +1369,35 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 draw_cover_at(display, cover_card, cover_x, view_a, 0.0f);
             g_imm.cover_x = cover_x;
             g_imm.cover_card = cover_card;
+
+            // Clicking the artwork leaves the immersive view, mirroring the
+            // docked panel's art (which enters it).
+            ImVec2 ap0, ap1;
+            if (cover_card)
+            {
+                const float s = std::min(w, h);
+                const float art = std::min(s * 0.48f, std::min(w * 0.44f, 520.0f));
+                ap0 = ImVec2(cover_x - art * 0.5f, focal_y - art * 0.62f);
+                ap1 = ImVec2(ap0.x + art, ap0.y + art);
+            }
+            else
+            {
+                const float art =
+                    std::min(std::min(cover_col_w * 0.86f, h * 0.56f), 560.0f);
+                const ImVec2 cc(cover_x, h * 0.43f);
+                ap0 = ImVec2(cc.x - art * 0.5f, cc.y - art * 0.55f);
+                ap1 = ImVec2(ap0.x + art, ap0.y + art);
+            }
+            if (!transitioning)
+            {
+                ImGui::SetCursorScreenPos(ap0);
+                ImGui::InvisibleButton("##immersive_cover",
+                                       ImVec2(ap1.x - ap0.x, ap1.y - ap0.y));
+                if (ImGui::IsItemHovered())
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (ImGui::IsItemClicked())
+                    ui_toggle_immersive_lyrics(state);
+            }
         }
 
         // ---- Lyrics ----

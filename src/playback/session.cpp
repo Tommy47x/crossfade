@@ -106,7 +106,10 @@ void save_session(const AppState &state, const MpvPlayer &player, int volume_ove
         return;
 
     std::string path = session_file_path();
-    std::string dir = path.substr(0, path.rfind('/'));
+    // A stray directory here used to swallow every save (the old split only
+    // understood '/', so on Windows it mkdir'd the file path itself).
+    p100_clear_stray_dir(path);
+    std::string dir = p100_parent_dir(path);
     mkdir(dir.c_str(), 0755);
 
     const int volume = volume_override >= 0
@@ -122,6 +125,7 @@ void save_session(const AppState &state, const MpvPlayer &player, int volume_ove
 
 void load_session(AppState &state)
 {
+    p100_clear_stray_dir(session_file_path());
     std::ifstream in(session_file_path());
     if (!in.good())
         return;

@@ -4807,6 +4807,11 @@ std::string backend_python_path()
     return backend_python();
 }
 
+std::string ytdlp_binary_path()
+{
+    return ytdlp_bin();
+}
+
 std::string backend_pythonw_path()
 {
     const std::string py = backend_python();

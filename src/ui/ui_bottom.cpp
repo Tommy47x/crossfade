@@ -512,6 +512,15 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     const ImVec2 art_min = ImGui::GetCursorScreenPos();
     const ImVec2 art_max(art_min.x + art, art_min.y + art);
 
+    // The artwork doubles as the immersive-view toggle (same gesture as the
+    // docked lyrics panel).
+    ImGui::SetCursorScreenPos(art_min);
+    ImGui::InvisibleButton("##bottom_cover", ImVec2(art, art));
+    if (ImGui::IsItemHovered())
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsItemClicked() && !state.current_track_id.empty())
+        ui_toggle_immersive_lyrics(state);
+
     auto draw_cover = [&](const std::string &url, float alpha, float y_offset)
     {
         if (alpha <= 0.001f)

@@ -126,6 +126,23 @@ std::string p100_config_path(const std::string &leaf)
     return (fs::path(p100_config_dir()) / leaf).string();
 }
 
+std::string p100_parent_dir(const std::string &path)
+{
+    const size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos)
+        return ".";
+    if (slash == 0)
+        return path.substr(0, 1);
+    return path.substr(0, slash);
+}
+
+void p100_clear_stray_dir(const std::string &path)
+{
+    std::error_code ec;
+    if (fs::is_directory(path, ec))
+        fs::remove(path, ec); // only succeeds for an empty directory
+}
+
 std::string p100_share_dir()
 {
     std::string override_dir = env_string("P100_SHARE_DIR");
