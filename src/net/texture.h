@@ -37,6 +37,13 @@ std::string texture_highres_url(const std::string &url,
 // Returns id + pixel dimensions for a URL, kicking off a background load
 // if it isn't cached yet. id == 0 while loading / after a failed fetch.
 TextureInfo texture_info(const std::string &url);
+
+// Best available cover for a track: the upgraded (maxres/1080) URL first, then
+// the 640px YouTube cut if the upgrade is missing, then the original URL.
+// Same lazy async loading as texture_info(); returns the best texture that is
+// ready right now.
+TextureInfo texture_cover_info(const std::string &url,
+                               const std::string &video_id = std::string());
 // Cached dominant colour for a thumbnail. Cheap to call every frame: the
 // analysis happens once, in the loader, while the image is already decoded.
 TextureColor texture_dominant_color(const std::string &url);

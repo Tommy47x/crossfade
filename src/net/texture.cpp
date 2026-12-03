@@ -888,3 +888,31 @@ std::string get_cached_thumbnail_path(const std::string &url)
     }
     return "";
 }
+TextureInfo texture_cover_info(const std::string &url, const std::string &video_id)
+{
+    if (url.empty() && video_id.size() != 11)
+        return TextureInfo{};
+
+    const std::string hi = texture_highres_url(url, video_id);
+    if (!hi.empty() && hi != url)
+    {
+        TextureInfo up = texture_info(hi);
+        if (up.id != 0)
+            return up;
+
+        // Many older uploads have no maxresdefault. Once that upgrade has
+        // definitively failed, settle for the 640px cut before dropping back
+        // to the original thumbnail.
+        const std::string maxres = "maxresdefault.jpg";
+        const std::size_t at = hi.rfind(maxres);
+        if (at != std::string::npos && is_in_failure_backoff(hi))
+        {
+            std::string sd = hi;
+            sd.replace(at, maxres.size(), "sddefault.jpg");
+            TextureInfo mid = texture_info(sd);
+            if (mid.id != 0)
+                return mid;
+        }
+    }
+    return texture_info(url);
+}

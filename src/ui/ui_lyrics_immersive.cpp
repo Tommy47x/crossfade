@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "ui_audio_reactive.h"
 #include "ui_backdrop.h"
+#include "ui_components.h"
 #include "ui_icons.h"
 #include "ui_layout.h"
 #include "ui_theme.h"
@@ -648,9 +649,7 @@ void draw_cover_card(ImDrawList *dl, const Track &display, ImVec2 focal,
     const float rounding = std::max(8.0f, art * 0.035f);
     dl->AddRectFilled(ImVec2(p0.x + 8.0f, p0.y + 14.0f), ImVec2(p1.x + 8.0f, p1.y + 14.0f),
                       ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.30f * alpha), rounding);
-    TextureInfo ti = texture_info(texture_highres_url(display.thumbnail_url, display.id));
-    if (ti.id == 0)
-        ti = texture_info(display.thumbnail_url);
+    TextureInfo ti = texture_cover_info(display.thumbnail_url, display.id);
     if (ti.id != 0)
     {
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
@@ -698,9 +697,7 @@ void draw_cover_column(ImDrawList *dl, const Track &display, ImVec2 centre,
     const float rounding = std::max(8.0f, art * 0.035f);
     dl->AddRectFilled(ImVec2(p0.x + 10.0f, p0.y + 18.0f), ImVec2(p1.x + 10.0f, p1.y + 18.0f),
                       ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.34f * alpha), rounding);
-    TextureInfo ti = texture_info(texture_highres_url(display.thumbnail_url, display.id));
-    if (ti.id == 0)
-        ti = texture_info(display.thumbnail_url);
+    TextureInfo ti = texture_cover_info(display.thumbnail_url, display.id);
     if (ti.id != 0)
     {
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
@@ -1397,6 +1394,8 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 if (ImGui::IsItemClicked())
                     ui_toggle_immersive_lyrics(state);
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                    ImGui::OpenPopup("TrackContextMenu");
             }
         }
 
@@ -1936,6 +1935,9 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
         {
             set_lyrics_animating(false);
         }
+
+        // Right-clicking the artwork opens the same track menu as the rows.
+        ui_track_context_menu(state, display, false, false, nullptr, nullptr, nullptr);
 
         ImGui::EndPopup();
     }

@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "tunables.h"
 #include "ui_backdrop.h"
+#include "ui_components.h"
 #include "mpvplayer.h"
 #include "texture.h"
 #include <algorithm>
@@ -423,15 +424,10 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             x = ImGui::GetCursorPosX();
         ImGui::SetCursorPosX(x);
 
-        // Same lazy high-resolution art as the immersive view: request the
-        // upgraded URL first and fall back to the standard thumbnail until it
-        // lands (or if it never does).
-        TextureInfo ti = display.id.empty()
-                             ? texture_info(display.thumbnail_url)
-                             : texture_info(texture_highres_url(display.thumbnail_url,
-                                                                display.id));
-        if (ti.id == 0)
-            ti = texture_info(display.thumbnail_url);
+        // Same lazy high-resolution art as the immersive view: the best
+        // available cover (maxres -> 640px -> original), falling back while
+        // the upgrade loads.
+        TextureInfo ti = texture_cover_info(display.thumbnail_url, display.id);
         if (ti.id)
         {
             float u0, v0, u1, v1;
@@ -452,6 +448,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                               4.0f);
             if (cover_hovered)
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                ImGui::OpenPopup("TrackContextMenu");
             // Same gesture as the full-screen lyrics button: click the art to
             // dive into the immersive view, click it there to come back.
             if (cover_clicked)
@@ -480,6 +478,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         open_album_from_track(state, t);
     }
     ImGui::PopFont();
+    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        ImGui::OpenPopup("TrackContextMenu");
     if (!display.artist.empty())
     {
         std::string artist_str = ui_ellipsize(g_ui_fonts.body, 26.0f,
@@ -500,6 +500,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         }
         ImGui::PopStyleColor();
     }
+    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        ImGui::OpenPopup("TrackContextMenu");
 
     // Sync status -- shown for both states, so it's obvious whether the lines
     // can highlight / be clicked to seek. Centred as a single row.
@@ -881,6 +883,10 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                                   g_anim.auto_scroll));
         }
     }
+
+    // Right-clicked from the header (art, title or artist): the same menu as
+    // the list rows, drawn inside this panel's window.
+    ui_track_context_menu(state, display, false, false, nullptr, nullptr, nullptr);
 
     ImGui::PopStyleVar(); // lyrics panel enter alpha
     ImGui::EndChild();
