@@ -839,9 +839,9 @@ void draw_playlists_panel(AppState &state)
             s_sum_seconds = ui_tracks_duration(pl.tracks);
         }
         const std::string total = ui_format_duration(s_sum_seconds);
-        if (!total.empty())
-            meta += "  \xC2\xB7  " + total;
-        ui_section_header(pl.name.c_str(), meta.c_str());
+        // The selected playlist is already highlighted in the left list, so the
+        // page header shows its running time instead of repeating the name.
+        ui_section_header(total.empty() ? "Playlist" : total.c_str(), meta.c_str());
         if (!tracks.empty())
         {
             const float gap = m.space_2;
