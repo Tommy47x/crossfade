@@ -931,6 +931,22 @@ float ui_meta_chip(ImDrawList *dl, const UiMetrics &m, const char *text, ImVec2 
 bool ui_pill_button(const char *id, const char *label, UiIcon icon, ImVec2 pos, ImVec2 size,
                        bool primary, float alpha, bool enabled)
 {
+    const UiMetrics &pill_m = ui_m();
+    const float pill_text_w =
+        (label && label[0])
+            ? g_ui_fonts.medium
+                  ->CalcTextSizeA(16.0f * pill_m.text_scale, FLT_MAX, 0.0f, label)
+                  .x
+            : 0.0f;
+    if (size.y <= 0.0f)
+        size.y = pill_m.control_h;
+    if (size.x <= 0.0f)
+    {
+        // Auto width: icon + label with a comfortable capsule padding.
+        size.x = 15.0f * pill_m.layout_scale +
+                 (pill_text_w > 0.0f ? 8.0f * pill_m.layout_scale + pill_text_w : 0.0f) +
+                 size.y * 0.9f;
+    }
     ImGui::SetCursorScreenPos(pos);
     ImGui::PushID(id);
     const ImGuiID uid = ImGui::GetID("##radio_pill");
@@ -993,7 +1009,7 @@ bool ui_pill_button(const char *id, const char *label, UiIcon icon, ImVec2 pos, 
     const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
     const float icon_size = 15.0f * ui_m().layout_scale;
     const float gap = 8.0f * ui_m().layout_scale;
-    const float group_w = icon_size + gap + ts.x;
+    const float group_w = icon_size + (ts.x > 0.0f ? gap + ts.x : 0.0f);
     const float gx = pos.x + (size.x - group_w) * 0.5f;
     const float gy = pos.y + (size.y - ts.y) * 0.5f;
 
@@ -1002,7 +1018,8 @@ bool ui_pill_button(const char *id, const char *label, UiIcon icon, ImVec2 pos, 
     const ImU32 icon_col = primary ? text_col
                                    : ui_with_alpha(hv > 0.5f ? ui_accent_text_u32() : ui_text_muted_u32(), press_a);
     ui_draw_icon(dl, icon, ImVec2(gx + icon_size * 0.5f, centre.y), icon_size, icon_col, 1.7f);
-    dl->AddText(font, fs, ImVec2(gx + icon_size + gap, gy), text_col, label);
+    if (ts.x > 0.0f)
+        dl->AddText(font, fs, ImVec2(gx + icon_size + gap, gy), text_col, label);
 
     if (hovered)
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);

@@ -712,13 +712,19 @@ void draw_artist_panel(AppState &state)
     y += 16.0f * m.text_scale * 1.25f + m.space_3;
 
     ImGui::SetCursorScreenPos(ImVec2(text_x, y));
-    if (ui_primary_button("Play all", ImVec2(112.0f * m.layout_scale, m.button_h)) && !state.artist_songs.empty())
+    const ImVec2 row_pos = ImGui::GetCursorScreenPos();
+    const float bh = m.button_h;
+    float bx = row_pos.x;
+    if (ui_pill_button("artist_play", "Play all", UiIcon::Play, ImVec2(bx, row_pos.y),
+                       ImVec2(0.0f, bh), true, 1.0f, !state.artist_songs.empty()))
         play_artist_track(state, 0);
+    bx = ImGui::GetItemRectMax().x + m.space_2;
     if (!state.artist_browse_id.empty())
     {
-        ImGui::SameLine(0.0f, m.space_2);
         const bool saved = is_artist_saved(state, state.artist_browse_id);
-        if (ui_secondary_button(saved ? "Saved" : "Save artist", ImVec2(132.0f * m.layout_scale, m.button_h)))
+        if (ui_pill_button("artist_save", saved ? "Saved" : "Save artist",
+                           saved ? UiIcon::Check : UiIcon::Artist,
+                           ImVec2(bx, row_pos.y), ImVec2(0.0f, bh), false, 1.0f, true))
         {
             if (saved)
                 remove_saved_artist(state, state.artist_browse_id);
@@ -825,8 +831,9 @@ void draw_artist_panel(AppState &state)
                 ImGui::TextColored(ui_c().text_muted, "Loading more songs...");
                 ImGui::PopFont();
             }
-            else if (ui_ghost_button("Load 5 more songs",
-                                     ImVec2(180.0f * m.layout_scale, m.control_h)))
+            else if (ui_pill_button("artist_more", "Load 5 more songs", UiIcon::ChevronDown,
+                                    ImGui::GetCursorScreenPos(),
+                                    ImVec2(0.0f, m.control_h), false, 1.0f, true))
             {
                 state.artist_songs_loading = true;
                 state.repaint_requested = true;

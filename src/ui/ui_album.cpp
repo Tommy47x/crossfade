@@ -503,24 +503,30 @@ void draw_album_panel(AppState &state)
     y += 16.0f * m.text_scale * 1.25f + m.space_3;
 
     ImGui::SetCursorScreenPos(ImVec2(text_x, y));
-    if (ui_primary_button("Play all", ImVec2(112.0f * m.layout_scale, m.button_h)) && !state.album_tracks.empty())
+    const ImVec2 row_pos = ImGui::GetCursorScreenPos();
+    const float bh = m.button_h;
+    float bx = row_pos.x;
+    if (ui_pill_button("album_play", "Play all", UiIcon::Play, ImVec2(bx, row_pos.y),
+                       ImVec2(0.0f, bh), true, 1.0f, !state.album_tracks.empty()))
         play_album_track(state, 0);
+    bx = ImGui::GetItemRectMax().x + m.space_2;
 
     if (!state.album_browse_id.empty())
     {
-        ImGui::SameLine(0.0f, m.space_2);
         const bool saved = is_album_saved(state, state.album_browse_id);
-        if (ui_secondary_button(saved ? "Saved" : "Save album", ImVec2(132.0f * m.layout_scale, m.button_h)))
+        if (ui_pill_button("album_save", saved ? "Saved" : "Save album",
+                           saved ? UiIcon::Check : UiIcon::Album,
+                           ImVec2(bx, row_pos.y), ImVec2(0.0f, bh), false, 1.0f, true))
         {
             if (saved)
                 remove_saved_album(state, state.album_browse_id);
             else
                 save_current_album(state);
         }
+        bx = ImGui::GetItemRectMax().x + m.space_2;
 
         if (!state.album_tracks.empty())
         {
-            ImGui::SameLine(0.0f, m.space_2);
             bool downloading_this = state.album_downloading && state.album_download_browse_id == state.album_browse_id;
 
             // How much of this album is already on disk. Cheap enough to
@@ -559,9 +565,11 @@ void draw_album_panel(AppState &state)
             static std::string s_delete_armed_id;
             if (is_delete && s_delete_armed_id != state.album_browse_id)
                 label = "Delete download?";
-            if (downloading_this)
-                ImGui::BeginDisabled();
-            if (ui_secondary_button(label.c_str(), ImVec2(132.0f * m.layout_scale, m.button_h)))
+            if (ui_pill_button("album_download", label.c_str(),
+                               downloading_this ? UiIcon::Download
+                                                : (is_delete ? UiIcon::Close : UiIcon::Download),
+                               ImVec2(bx, row_pos.y), ImVec2(0.0f, bh), false, 1.0f,
+                               !downloading_this))
             {
                 if (is_delete)
                 {
@@ -583,9 +591,7 @@ void draw_album_panel(AppState &state)
                     start_album_download(state, state.album_browse_id);
                 }
             }
-            if (downloading_this)
-                ImGui::EndDisabled();
-            else if (!is_delete)
+            if (!downloading_this && !is_delete)
                 s_delete_armed_id.clear();
         }
     }

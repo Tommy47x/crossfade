@@ -422,7 +422,9 @@ void draw_playlists_panel(AppState &state)
         ImGui::PopStyleVar(2);
     }
     ImGui::SameLine(0.0f, m.space_2);
-    if (ui_primary_button("+", ImVec2(m.control_h, m.control_h)))
+    if (ui_pill_button("playlist_add", "", UiIcon::Plus, ImGui::GetCursorScreenPos(),
+                       ImVec2(m.control_h, m.control_h), true, 1.0f,
+                       new_name[0] != '\0'))
     {
         std::string name = new_name;
         auto names = get_playlist_names();
