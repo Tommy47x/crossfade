@@ -423,7 +423,15 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             x = ImGui::GetCursorPosX();
         ImGui::SetCursorPosX(x);
 
-        TextureInfo ti = texture_info(display.thumbnail_url);
+        // Same lazy high-resolution art as the immersive view: request the
+        // upgraded URL first and fall back to the standard thumbnail until it
+        // lands (or if it never does).
+        TextureInfo ti = display.id.empty()
+                             ? texture_info(display.thumbnail_url)
+                             : texture_info(texture_highres_url(display.thumbnail_url,
+                                                                display.id));
+        if (ti.id == 0)
+            ti = texture_info(display.thumbnail_url);
         if (ti.id)
         {
             float u0, v0, u1, v1;
