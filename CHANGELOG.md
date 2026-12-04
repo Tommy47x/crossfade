@@ -2,6 +2,17 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.7.1 - 2026-12-04
+
+### Search
+
+- Playing a song from search now starts a YouTube Music station from that song
+  instead of queueing the rest of the search results, so skipping no longer
+  walks unrelated hits. The search list is queued immediately as a fallback and
+  replaced by the station once it arrives; a newer selection wins, a non-search
+  play cancels the fetch, and a failed or empty station leaves the fallback
+  intact. Albums, playlists, artists, radio and likes keep their own order.
+
 ## 0.7.0 - 2026-12-04
 
 ### Crossfade
