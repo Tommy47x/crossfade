@@ -373,7 +373,7 @@ jobs:
           New-Item -ItemType Directory -Path "$root/share/crossfade/scripts" -Force | Out-Null
           Copy-Item scripts/crossfade-login-helper.py, scripts/crossfade-export-playlist.py "$root/share/crossfade/scripts/"
           Copy-Item assets/fonts "$root/share/crossfade/assets/fonts" -Recurse
-          Copy-Item assets/crossfade-mark-dark-256.png assets/crossfade-mark-light-256.png "$root/share/crossfade/assets/"
+          Copy-Item -Path assets/crossfade-mark-dark-256.png,assets/crossfade-mark-light-256.png -Destination "$root/share/crossfade/assets/"
           Copy-Item win32/crossfade.ico "$root/bin/crossfade.ico"
           Copy-Item README.md, LICENSE "$root/"
           # The one-click installer downloads this exact filename from the
