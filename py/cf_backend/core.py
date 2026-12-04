@@ -1624,6 +1624,38 @@ def get_home_tracks(yt, limit=40):
     same sections shown there (Quick picks, Mixed for you, etc.),
     rather than deriving a radio mix from listening history.
     """
+    def collect(sections, tracks, seen_ids, playlist_ids):
+        for section in sections or []:
+            if not isinstance(section, dict):
+                continue
+            for item in section.get('contents') or []:
+                if not isinstance(item, dict):
+                    # Skip non-track entries (dividers, malformed items, etc.)
+                    continue
+                video_id = item.get('videoId')
+                if not video_id:
+                    # Playlist/album cards on the home page have no videoId,
+                    # but their ids let us pull the first few songs from them.
+                    card_id = item.get('playlistId') or item.get('browseId')
+                    if card_id and card_id not in playlist_ids:
+                        playlist_ids.append(card_id)
+                    continue
+                # Skip non-track items (e.g. whole playlists/albums with no videoId)
+                if video_id in seen_ids:
+                    continue
+                seen_ids.add(video_id)
+                try:
+                    track = track_to_dict(item)
+                except Exception:
+                    # Don't let one malformed track kill the whole batch
+                    continue
+                # Live radios / streams surface with no duration; they are not
+                # songs and make the feed look broken.
+                if not track.get('duration_sec'):
+                    continue
+                tracks.append(track)
+                if len(tracks) >= limit:
+                    return
     try:
         sections = yt.get_home(limit=limit)
     except Exception as e:
@@ -1634,25 +1666,101 @@ def get_home_tracks(yt, limit=40):
 
     tracks = []
     seen_ids = set()
-    for section in sections:
-        if not isinstance(section, dict):
-            continue
-        for item in section.get('contents') or []:
+    playlist_ids = []
+
+    def add_track(item):
+        video_id = item.get('videoId')
+        if not video_id or video_id in seen_ids:
+            return False
+        seen_ids.add(video_id)
+        try:
+            track = track_to_dict(item)
+        except Exception:
+            return False
+        # Live radios / streams surface with no duration; they are not songs
+        # and make the feed look broken.
+        if not track.get('duration_sec'):
+            return False
+        tracks.append(track)
+        return True
+
+    collect(sections, tracks, seen_ids, playlist_ids)
+
+    # A single get_home pass can yield only a handful of individual songs --
+    # most tiles on the page can be playlists, radios or continuation rows.
+    # One retry usually returns the full mix, and it keeps a two-song feed
+    # from being cached for an hour.
+    if len(tracks) < 5:
+        try:
+            retry = yt.get_home(limit=limit)
+        except Exception:
+            retry = None
+        if retry:
+            collect(retry, tracks, seen_ids, playlist_ids)
+
+    # Some accounts get a home page that is almost entirely playlist/album
+    # cards. Pull the first few songs from a handful of them so Home is not
+    # three rows of nothing.
+    if len(tracks) < 10:
+        for card_id in playlist_ids[:8]:
+            if len(tracks) >= limit:
+                break
+            try:
+                if card_id.startswith('MPRE'):
+                    album = yt.get_album(card_id) or {}
+                    items = album.get('tracks') or []
+                else:
+                    playlist = yt.get_playlist(card_id, limit=5) or {}
+                    items = playlist.get('tracks') or []
+            except Exception:
+                continue
+            added = 0
+            for item in items:
+                if not isinstance(item, dict) or not item.get('videoId'):
+                    continue
+                if add_track(item):
+                    added += 1
+                if len(tracks) >= limit or added >= 3:
+                    break
+
+    # Still sparse (some accounts get a home page that is almost entirely
+    # playlist cards): fall back to the listening history, then to a radio
+    # seeded by the newest song, so Home is never three rows of nothing.
+    if len(tracks) < 5:
+        try:
+            history = yt.get_history() or []
+        except Exception:
+            history = []
+        for item in history:
             if not isinstance(item, dict):
-                # Skip non-track entries (dividers, malformed items, etc.)
                 continue
             video_id = item.get('videoId')
-            # Skip non-track items (e.g. whole playlists/albums with no videoId)
             if not video_id or video_id in seen_ids:
                 continue
             seen_ids.add(video_id)
             try:
-                tracks.append(track_to_dict(item))
+                track = track_to_dict(item)
             except Exception:
-                # Don't let one malformed track kill the whole batch
                 continue
+            if not track.get('duration_sec'):
+                continue
+            tracks.append(track)
             if len(tracks) >= limit:
-                return tracks
+                break
+
+    if len(tracks) < 5 and tracks:
+        try:
+            radio = get_radio_tracks(yt, tracks[0].get('id'))
+        except Exception:
+            radio = []
+        for track in radio or []:
+            tid = track.get('id')
+            if not tid or tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            tracks.append(track)
+            if len(tracks) >= limit:
+                break
 
     if not tracks:
         return {'error': 'No individual tracks found in home feed sections (they may be playlists/albums instead of songs).'}

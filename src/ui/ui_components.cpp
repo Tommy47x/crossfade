@@ -420,6 +420,14 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     }
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_menu_alpha);
 
+    // Actions that navigate away from the current track should drop the
+    // full-screen lyrics takeover first; otherwise the album/artist/video page
+    // opens underneath a modal the user cannot see past.
+    auto leave_immersive = [&]() {
+        if (state.lyrics_immersive)
+            state.lyrics_immersive = false;
+    };
+
     // Items go to channel 1; the glass background is emitted last (so it can
     // use the final measured window size) into channel 0 and merged back
     // underneath the items.
@@ -468,6 +476,7 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
 
     if (!local && menu_row("Start Radio", UiIcon::Radio))
     {
+        leave_immersive();
         start_radio_from_track(state, track);
     }
 
@@ -477,10 +486,14 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
         {
             if (menu_row(state.video_active ? "Back to audio" : "Watch video", UiIcon::Video,
                          false, false, state.video_active))
+            {
+                leave_immersive();
                 state.video_toggle_requested = true;
+            }
         }
         else if (menu_row("Play with video", UiIcon::Video))
         {
+            leave_immersive();
             state.video_open_on_start = true;
             ui_play_track(state, track, -1);
         }
@@ -490,7 +503,10 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
         (!track.album_id.empty() || !track.album.empty() || !track.id.empty()))
     {
         if (menu_row("View album", UiIcon::Album))
+        {
+            leave_immersive();
             open_album_from_track(state, track);
+        }
     }
 
     if (!track.album_id.empty())
@@ -516,7 +532,10 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     if (!local && (!track.artist_id.empty() || !track.id.empty()))
     {
         if (menu_row("View artist", UiIcon::Artist))
+        {
+            leave_immersive();
             open_artist_from_track(state, track);
+        }
     }
 
     if (!track.artist_id.empty())
