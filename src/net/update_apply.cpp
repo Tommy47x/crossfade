@@ -667,6 +667,10 @@ bool apply(const Target &target, const std::string &stage_dir,
             add_dir("py/cf_backend", target.root + "/py/cf_backend");
             add_dir("scripts", target.root + "/scripts");
             add_dir("assets-fonts", target.root + "/assets/fonts");
+            add_file("assets/crossfade-mark-dark-256.png",
+                     target.root + "/assets/crossfade-mark-dark-256.png", false);
+            add_file("assets/crossfade-mark-light-256.png",
+                     target.root + "/assets/crossfade-mark-light-256.png", false);
         }
         else // Prefix
         {
@@ -683,6 +687,10 @@ bool apply(const Target &target, const std::string &stage_dir,
             add_file("scripts/fetch-js-runtime.sh",
                      share + "/scripts/fetch-js-runtime.sh", true);
             add_dir("assets-fonts", share + "/assets/fonts");
+            add_file("assets/crossfade-mark-dark-256.png",
+                     share + "/assets/crossfade-mark-dark-256.png", false);
+            add_file("assets/crossfade-mark-light-256.png",
+                     share + "/assets/crossfade-mark-light-256.png", false);
             add_file("crossfade.desktop",
                      target.root + "/share/applications/crossfade.desktop", false);
         }

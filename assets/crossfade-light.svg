@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="red-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF0033" />
+      <stop offset="100%" stop-color="#D91636" />
+    </linearGradient>
+  </defs>
+
+  
+  <g transform="translate(256, 256) scale(1.30) translate(-323, -256)">
+    
+    <path d="M 314 176
+             A 106 106 0 1 0 318 332" fill="none" stroke="#E6192E" stroke-width="24" stroke-linecap="round" />
+    <path d="M 342 208
+             A 106 106 0 0 1 344 298" fill="none" stroke="#E6192E" stroke-width="24" stroke-linecap="round" />
+
+    
+    <path d="M 226 205
+             Q 226 196 234 201
+             L 304 248
+             Q 312 254 304 260
+             L 234 307
+             Q 226 312 226 303 Z" fill="#E6192E" stroke="#E6192E" stroke-width="14" stroke-linejoin="round" />
+
+    
+    <path d="M 254 274
+             C 286 296, 308 334, 344 334
+             C 386 334, 404 206, 474 206
+             C 488 206, 502 202, 508 196
+             L 508 168
+             C 498 166, 486 166, 474 166
+             C 384 166, 366 294, 344 294
+             C 322 294, 304 268, 280 256 Z" fill="#101014" />
+
+    
+    <path d="M 219 250
+             C 264 244, 298 176, 352 176
+             C 388 176, 406 206, 424 228
+             L 402 252
+             C 386 232, 372 214, 352 214
+             C 316 214, 288 278, 219 282 Z" fill="url(#red-grad)" />
+
+    
+    <path d="M 454 260
+             C 472 278, 490 288, 508 290
+             L 508 310
+             C 480 310, 458 296, 440 278 Z" fill="#C81428" />
+  </g>
+</svg>

@@ -2,6 +2,35 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.6.5 - 2026-12-04
+
+### Home feed
+
+- The native Home feed now walks the section-level continuations of the YouTube
+  Music home page, so a feed that used to show only the three cards from the
+  first page fills with songs. Live radios and podcast episodes are dropped.
+- When the home page is mostly playlist/album cards, the first few songs of up
+  to five cards are expanded into the feed instead of showing a near-empty list.
+- The previous session's Home feed is reused at startup (at any age) and
+  refreshed in the background, so songs are on screen immediately.
+- A tiny response from a refresh can no longer replace a healthy feed or its
+  cache; the Python fallback feed got the same filters and card expansion.
+
+### Window chrome and icon
+
+- New app mark: transparent artwork used in the sidebar, the taskbar and the
+  window icon, with dark- and light-background variants picked automatically
+  from the Windows theme.
+- Hidden title-bar icon on light captions (Windows 10) and a frame border that
+  follows the UI theme; Windows 11 gets a caption colour matched to the app.
+- The Windows installer points shortcuts at a shipped `.ico`, so upgrades pick
+  up a changed icon instead of Explorer's cached copy.
+
+### Immersive lyrics
+
+- View album, View artist, Start Radio and video actions now leave immersive
+  mode before navigating.
+
 ## 0.6.4 - 2026-12-03
 
 ### Playlist MP3 export

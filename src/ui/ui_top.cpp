@@ -9,6 +9,8 @@
 #include "ytdlp.h"
 #include "library.h"
 #include "tasks.h"
+#include "texture.h"
+#include "paths.h"
 
 #include <algorithm>
 #include <cmath>
@@ -377,13 +379,31 @@ void draw_sidebar(AppState &state)
     if (rail && brand_click)
         state.sidebar_collapsed = false;
 
-    const float mark = 34.0f * m.layout_scale;
+    const float mark = 42.0f * m.layout_scale;
     const float mark_x = rail ? logo_pos.x + (avail_w - mark) * 0.5f : logo_pos.x + m.space_1;
     const ImVec2 m0(mark_x, logo_pos.y + (logo_h - mark) * 0.5f);
     const ImVec2 m1(m0.x + mark, m0.y + mark);
-    dl->AddRectFilled(m0, m1, ui_accent_u32(1.0f), m.radius_sm);
-    ui_draw_icon(dl, UiIcon::Equalizer, ImVec2((m0.x + m1.x) * 0.5f, (m0.y + m1.y) * 0.5f),
-                 mark * 0.48f, ui_col(ui_c().on_accent), 1.6f);
+    // The app mark, in the variant that reads on the current theme. Falls back
+    // to the accent chip while the asset is missing so the layout never jumps.
+    {
+        const std::string dir = p100_asset_dir();
+        const char *file =
+            ui_theme_is_light() ? "/crossfade-mark-light-256.png" : "/crossfade-mark-dark-256.png";
+        TextureInfo brand_tex = texture_local_file(dir + file);
+        if (brand_tex.id == 0)
+            brand_tex = texture_local_file(dir + "/fonts" + file);
+        if (brand_tex.id != 0)
+        {
+            dl->AddImage((ImTextureID)(intptr_t)brand_tex.id, m0, m1);
+        }
+        else
+        {
+            dl->AddRectFilled(m0, m1, ui_accent_u32(1.0f), m.radius_sm);
+            ui_draw_icon(dl, UiIcon::Equalizer,
+                         ImVec2((m0.x + m1.x) * 0.5f, (m0.y + m1.y) * 0.5f), mark * 0.48f,
+                         ui_col(ui_c().on_accent), 1.6f);
+        }
+    }
     if (!rail)
     {
         const float tx = m1.x + m.space_3;

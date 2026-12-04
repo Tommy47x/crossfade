@@ -8,6 +8,7 @@
 #include <vector>
 #include <array>
 #include <unordered_map>
+#include <unordered_set>
 #include <queue>
 #include <thread>
 #include <atomic>
@@ -490,6 +491,38 @@ static TextureInfo store_texture(const std::string &url, std::vector<unsigned ch
     std::lock_guard<std::mutex> lock(cache_mutex);
     texture_cache[url] = info;
     return info;
+}
+
+// Bundled artwork (the app mark, etc). Decoded once on the main thread and
+// cached under the file path, so it can be drawn like any cover texture.
+TextureInfo texture_local_file(const std::string &path)
+{
+    if (path.empty())
+        return TextureInfo();
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = texture_cache.find(path);
+        if (it != texture_cache.end())
+            return it->second;
+    }
+    // Remember misses so a missing asset does not hit the disk every frame.
+    static std::unordered_set<std::string> missing_files;
+    if (missing_files.count(path))
+        return TextureInfo();
+
+    int width = 0, height = 0, channels = 0;
+    unsigned char *pixels = stbi_load(path.c_str(), &width, &height, &channels, 4);
+    if (!pixels || width <= 0 || height <= 0)
+    {
+        if (pixels)
+            stbi_image_free(pixels);
+        missing_files.insert(path);
+        return TextureInfo();
+    }
+
+    std::vector<unsigned char> buffer(pixels, pixels + (std::size_t)width * height * 4);
+    stbi_image_free(pixels);
+    return store_texture(path, buffer, width, height);
 }
 
 // -----------------------------------------------------------------------

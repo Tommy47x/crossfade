@@ -57,8 +57,11 @@ bool texture_cover_palette(const std::string &url, TextureColor out[3]);
 // Returns false if the box or texture is degenerate.
 bool cover_uv(const TextureInfo &info, float box_w, float box_h,
               float &u0, float &v0, float &u1, float &v1);
-void process_texture_queue();
-// True when at least one decoded thumbnail is waiting for a main-thread GPU
+// Bundled artwork (the app mark, window logo, ...). Decoded once from a disk
+// path on the main thread and cached under that path. Returns id == 0 when the
+// file is missing.
+TextureInfo texture_local_file(const std::string &path);
+void process_texture_queue();// True when at least one decoded thumbnail is waiting for a main-thread GPU
 // upload. The main loop uses it to trigger an immediate repaint instead of
 // waiting out the idle frame interval.
 bool has_pending_textures();
