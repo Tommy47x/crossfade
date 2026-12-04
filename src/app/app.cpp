@@ -1903,6 +1903,22 @@ int app_run(int argc, char **argv)
             // can overlap the two. Also applies the settings value.
             maybe_start_crossfade();
 
+            // Audio predownloads are capped (playback.bg_downloads) and can
+            // fail, and the one-shot pass at track start runs before endless
+            // radio has appended anything. Retry while a track plays so the
+            // next song is cached before the crossfade window: otherwise the
+            // fade is skipped and the transition is a hard cut.
+            {
+                static std::chrono::steady_clock::time_point s_last_predownload{};
+                const auto now = std::chrono::steady_clock::now();
+                if (g_state.playing.load() && !g_state.loading &&
+                    now - s_last_predownload >= std::chrono::seconds(8))
+                {
+                    s_last_predownload = now;
+                    predownload_next_track();
+                }
+            }
+
             // Right-click Download: start the worker requested by the UI.
             if (!g_state.download_request_id.empty())
             {
