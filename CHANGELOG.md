@@ -2,6 +2,17 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.7.0 - 2026-12-04
+
+### Crossfade
+
+- Songs no longer hard-cut at the end of a track when the next one has not
+  been downloaded yet. Tracks appended by endless radio are now predownloaded,
+  the upcoming tracks are retried every few seconds while something plays, and
+  a download is kicked off when the fade window opens without a cached copy.
+  Previously a failed or capped download was retried only at the next track
+  start -- already past the fade window -- so the transition became a cut.
+
 ## 0.6.5 - 2026-12-04
 
 ### Home feed
