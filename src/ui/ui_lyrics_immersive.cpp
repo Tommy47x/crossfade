@@ -78,54 +78,11 @@ float smooth_unit(float t)
     return t * t * (3.0f - 2.0f * t);
 }
 
-// Spectrum needs a taller pocket than Waves: its bars grow up from a baseline
-// near the bottom of the rail, so the whole band has to be deeper to read as
-// tall. Both styles still share the same timestamp-driven loader.
-float energy_band_height(float size, int style)
+// The intro/gap loader is one progress ring. This is its diameter; the same
+// depth is reserved in the lyric pocket so the ring never touches the text.
+float energy_band_height(float size)
 {
-    return style == 1
-               ? clampf(size * 2.25f, ui_px(86.0f), ui_px(210.0f))
-               : clampf(size * 1.75f, ui_px(64.0f), ui_px(156.0f));
-}
-
-float am_bell(float u, float centre, float width)
-{
-    const float d = (u - centre) / width;
-    return std::exp(-d * d);
-}
-
-// Amplitude envelope in the spirit of the Arctic Monkeys "AM" cover: three
-// smooth lobes and a shallow central notch hint at the letterform without ever
-// drawing readable text. Both loader styles share it, so Waves and Spectrum
-// read as the same signal rather than two unrelated visualisers.
-float am_envelope(float u, float phase, float seed)
-{
-    const float a = am_bell(u, 0.26f, 0.15f);
-    const float m_left = am_bell(u, 0.51f, 0.17f);
-    const float m_right = am_bell(u, 0.76f, 0.14f);
-    const float notch = am_bell(u, 0.50f, 0.045f);
-    const float drift =
-        0.88f + 0.12f * std::sin(phase * 0.34f + u * 2.3f + seed);
-    return clampf((0.20f + 0.52f * a + 0.46f * m_left +
-                   0.40f * m_right - 0.12f * notch) *
-                      drift,
-                  0.06f, 1.0f);
-}
-
-// Carrier riding inside that envelope. Two close harmonics keep the signal
-// crisp like an AM waveform, but the slower one dominates so it still reads as
-// a smooth curve rather than a jagged analyser trace.
-float am_carrier(float u, float phase, float seed, float layer,
-                 float freq_scale = 1.0f)
-{
-    const float p = phase + seed * 1.4f + layer * 0.73f;
-    const float scale = (1.0f + 0.12f * layer) * freq_scale;
-    const float c1 =
-        std::sin(u * 6.4f * scale * 6.2831853f + p * 1.35f);
-    const float c2 =
-        std::sin(u * 9.7f * scale * 6.2831853f - p * 0.82f + 1.3f);
-    return (0.80f * c1 + 0.20f * c2) *
-           am_envelope(u, phase, seed + layer * 0.41f);
+    return clampf(size * 1.55f, ui_px(52.0f), ui_px(92.0f));
 }
 
 bool blank(const std::string &s)
@@ -487,36 +444,6 @@ ImU32 lerp_col(ImU32 a, ImU32 b, float t)
                                      ca.y + (cb.y - ca.y) * t,
                                      ca.z + (cb.z - ca.z) * t,
                                      ca.w + (cb.w - ca.w) * t));
-}
-
-// Two-colour quad for the loader's gradient fills. ImGui has no shader hook
-// here, but a four-vertex gradient is cheap and stays in the same draw batch.
-void add_gradient_quad(ImDrawList *dl, const ImVec2 &tl, const ImVec2 &tr,
-                       const ImVec2 &br, const ImVec2 &bl, ImU32 top,
-                       ImU32 bottom)
-{
-    if (!dl)
-        return;
-    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
-    const unsigned int base = dl->VtxBuffer.Size;
-    dl->PrimReserve(6, 4);
-    dl->PrimWriteVtx(tl, uv, top);
-    dl->PrimWriteVtx(tr, uv, top);
-    dl->PrimWriteVtx(br, uv, bottom);
-    dl->PrimWriteVtx(bl, uv, bottom);
-    dl->PrimWriteIdx((ImDrawIdx)(base + 0));
-    dl->PrimWriteIdx((ImDrawIdx)(base + 1));
-    dl->PrimWriteIdx((ImDrawIdx)(base + 2));
-    dl->PrimWriteIdx((ImDrawIdx)(base + 0));
-    dl->PrimWriteIdx((ImDrawIdx)(base + 2));
-    dl->PrimWriteIdx((ImDrawIdx)(base + 3));
-}
-
-void add_gradient_rect(ImDrawList *dl, float x0, float y0, float x1, float y1,
-                       ImU32 top, ImU32 bottom)
-{
-    add_gradient_quad(dl, ImVec2(x0, y0), ImVec2(x1, y0), ImVec2(x1, y1),
-                      ImVec2(x0, y1), top, bottom);
 }
 
 // One karaoke row, drawn glyph by glyph. `reveal` is measured in glyphs, so
@@ -1381,422 +1308,88 @@ EnergyLoader prepare_energy_loader(const AppState &state, MpvPlayer &player,
     return out;
 }
 
-void draw_energy_ribbon(ImDrawList *dl, const EnergyLoader &loader,
-                        const ImVec2 &wp,
-                        float left, float right, float center_y, float pitch,
-                        float size, float view_a, int style, bool motion,
+void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
+                        const ImVec2 &wp, float left, float right,
+                        float center_y, float size, float view_a, bool motion,
                         bool &animating)
 {
     if (!dl || view_a <= 0.003f || left >= right ||
         (!loader.active && !loader.hit))
         return;
 
-    const float x0 = wp.x + left;
-    const float x1 = wp.x + right;
-    const float span = x1 - x0;
+    const float diameter = energy_band_height(size);
+    const float radius = diameter * 0.5f;
     const float text_h = size * 1.26f;
-
-    // The loader is much taller now, but capped by the space we reserved in
-    // `pitch`: intro sits above the first line, gaps sit between two lines.
-    const float wanted_h = energy_band_height(size, style);
-    const float room_h = std::max(ui_px(24.0f), pitch - text_h - ui_px(14.0f));
-    const float band_h = loader.intro ? wanted_h : std::min(wanted_h, room_h);
-    const float half = band_h * 0.5f;
-    const float rail_y = loader.intro
-                             ? wp.y + center_y - text_h * 0.5f - half - ui_px(12.0f)
-                             : wp.y + center_y + pitch * 0.5f;
+    // The ring always sits in the pocket above the focal lyric: above the
+    // first word for the intro, above the upcoming line for a gap.
+    const ImVec2 centre(wp.x + (left + right) * 0.5f,
+                        wp.y + center_y - text_h * 0.5f - radius -
+                            ui_px(14.0f));
     const ImVec4 accent = ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f));
-
-    // Smoothstep keeps the same timestamp-owned endpoints but gives the front
-    // a softer launch and settle instead of a mechanical linear crawl.
-    const float raw_p = clampf(loader.progress, 0.0f, 1.0f);
-    const float p = raw_p * raw_p * (3.0f - 2.0f * raw_p);
-    const float fx = x0 + span * p;
-    const float energy = loader.rms;
-    const float bass = loader.bass;
-    const float mid = loader.mid;
-    const float treble = loader.treble;
-    const float instrument = loader.instrument;
-    const float beat = loader.beat;
-    const float pluck = loader.pluck;
-    const float density = loader.density;
-    const float phase = loader.phase;
-    // Height comes from stable absolute loudness/density, not the per-track
-    // normalised instrument level. That normaliser rises during a loader and
-    // would otherwise make the waves shrink as the axis grows. Spectrum keeps
-    // its own bar math.
-    const float wave_level =
-        clampf(std::max(energy * 1.6f, density * 1.15f), 0.0f, 1.0f);
-    const float gate = smooth_unit((wave_level - 0.03f) / 0.22f);
-
-    // Frosted-glass rail. It belongs to the live loader only: once the gap
-    // finishes, the container must vanish instead of lingering over the next
-    // lyric while the short NOW flash fades.
-    if (loader.active)
-    {
-        const ImVec2 rail0(x0, rail_y - half * 1.12f);
-        const ImVec2 rail1(x1, rail_y + half * 1.12f);
-        const float rail_round = ui_px(std::max(6.0f, half * 0.42f));
-        dl->AddRectFilled(rail0, rail1,
-                          ui_with_alpha(ui_overlay_u32(1.0f), 0.052f * view_a),
-                          rail_round);
-        dl->AddRectFilled(rail0, rail1, ui_accent_u32(0.020f * view_a),
-                          rail_round);
-        dl->AddRect(rail0, rail1, ui_accent_u32(0.065f * view_a), rail_round,
-                    ui_px(1.0f));
-    }
-
-    dl->PushClipRect(ImVec2(x0, rail_y - half * 1.34f),
-                     ImVec2(x1, rail_y + half * 1.34f), true);
+    const float thickness = std::max(ui_px(2.5f), radius * 0.11f);
+    constexpr float kTau = 6.2831853f;
+    constexpr float kTop = -1.5707963f;
+    // Linear, not eased: the arc position is the real time remaining until the
+    // next lyric starts.
+    const float p = clampf(loader.progress, 0.0f, 1.0f);
 
     if (loader.active)
     {
-        // Faint track, solid filled portion. This is the unrolled loading
-        // ring: everything alive is behind the travelling front.
-        dl->AddLine(ImVec2(x0, rail_y), ImVec2(x1, rail_y),
-                    ui_accent_u32(0.035f * view_a), ui_px(1.0f));
-        add_gradient_rect(dl, x0, rail_y - half * 0.34f, fx,
-                          rail_y + half * 0.34f,
-                          ui_with_alpha(ui_accent_text_u32(),
-                                        (0.048f + 0.022f * energy) * view_a),
-                          ui_accent_u32(0.008f * view_a));
-
-        // Short afterglow behind the front; it fades out over ~6% of the span
-        // so the leading edge feels warm without smearing the whole track.
-        const float tail = std::min(span * 0.07f, ui_px(90.0f));
-        for (int i = 5; i >= 1; --i)
+        // Theme-coloured track and clockwise fill from twelve o'clock.
+        soft_glow(dl, centre, radius * 1.15f, accent,
+                  (0.060f + 0.035f * loader.beat +
+                   0.020f * loader.pluck) * view_a, 4, 48);
+        dl->AddCircleFilled(centre, radius, ui_accent_u32(0.016f * view_a), 64);
+        dl->AddCircle(centre, radius, ui_accent_u32(0.13f * view_a), 64,
+                      thickness);
+        if (p > 0.001f)
         {
-            const float f = (float)i / 5.0f;
-            const float ax = fx - tail * f;
-            const float aw = tail * 0.28f;
-            add_gradient_rect(dl, ax - aw, rail_y - half * 0.95f, ax + aw,
-                              rail_y + half * 0.95f,
-                              ui_with_alpha(ui_accent_text_u32(),
-                                            (0.006f + 0.016f * (1.0f - f)) * view_a),
-                              ui_accent_u32(0.0f));
+            dl->PathArcTo(centre, radius, kTop, kTop + kTau * p, 64);
+            dl->PathStroke(ui_with_alpha(ui_accent_text_u32(), 0.92f * view_a),
+                           0, thickness);
+            const float head = kTop + kTau * p;
+            dl->AddCircleFilled(
+                ImVec2(centre.x + std::cos(head) * radius,
+                       centre.y + std::sin(head) * radius),
+                thickness * 0.62f,
+                ui_with_alpha(ui_accent_text_u32(), 0.95f * view_a), 12);
         }
-
-        soft_glow(dl, ImVec2(x1, rail_y), half * 1.45f, accent,
-                  (0.022f + 0.028f * beat) * view_a, 4, 24);
-        dl->AddLine(ImVec2(x1, rail_y - half * 0.92f),
-                    ImVec2(x1, rail_y + half * 0.92f),
-                    ui_accent_u32((0.11f + 0.06f * beat) * view_a), ui_px(1.4f));
-
-        if (style == 1)
-        {
-            // Spectrum AM variant: bar heights follow the shared AM envelope,
-            // so the silhouette reads like the "AM" carrier instead of a
-            // generic EQ. Live bands only push the envelope up and down;
-            // timing is still owned by the lyrics timestamps.
-            const int bars = 28;
-            const float step = span / (float)bars;
-            const float baseline = rail_y + half * 0.98f;
-            // The bars still jump, but the shape behind them drifts slowly.
-            // Only the spectrum gets this slowed clock; Waves keeps its own.
-            const float slow_phase = phase * 0.32f;
-            float prev_amp = 0.0f;
-            for (int i = 0; i < bars; ++i)
-            {
-                const float u = ((float)i + 0.5f) / (float)bars;
-                if (u > p)
-                    break;
-                const float env = am_envelope(u, slow_phase, loader.seed);
-                const float shimmer =
-                    0.5f + 0.5f * std::sin(slow_phase * 0.9f + u * 19.0f +
-                                           loader.seed);
-                // Per-bar transient: spectrum should snap upward like a real
-                // analyser, not sway like the wave ribbon. The golden-angle
-                // offset keeps neighbouring bars from rising in lockstep, but
-                // the clock is slowed so the backdrop does not strobe.
-                const float jitter =
-                    0.5f + 0.5f * std::sin(slow_phase * 1.7f +
-                                           (float)i * 2.399f + loader.seed);
-                const float spike =
-                    std::pow(jitter, 6.0f) *
-                    (0.22f + 0.24f * beat + 0.16f * treble +
-                     0.26f * instrument + 0.34f * pluck);
-                const float du = u - p;
-                const float front = std::exp(-du * du * 150.0f);
-                const float drive = 0.50f + 0.10f * bass + 0.14f * mid +
-                                    0.10f * treble + 0.08f * beat +
-                                    0.38f * instrument + 0.40f * pluck +
-                                    0.08f * energy;
-                const float raw = clampf(
-                    0.06f + env * (drive + 0.08f * shimmer) + 0.22f * front +
-                        spike,
-                    0.04f, 1.60f);
-                // Fast attack, almost no smoothing; peaks may pass the rail
-                // limit before settling, so this stays visibly jumpy.
-                const float amp = 0.92f * raw + 0.08f * prev_amp;
-                prev_amp = amp;
-                // Bars now grow from near the bottom of the taller rail and
-                // can reach almost to its top, instead of occupying a shallow
-                // strip around the centre line.
-                const float bh = half * (0.08f + amp * 1.34f);
-                const float bw = step * 0.30f;
-                const float bx = x0 + u * span;
-                const float top_y = baseline - bh;
-
-                add_gradient_rect(dl, bx - bw, top_y, bx + bw, baseline,
-                                  ui_with_alpha(ui_accent_text_u32(),
-                                                (0.13f + 0.12f * amp +
-                                                 0.10f * front +
-                                                 0.08f * pluck) * view_a),
-                                  ui_accent_u32((0.022f + 0.038f * amp) * view_a));
-                dl->AddRectFilled(
-                    ImVec2(bx - bw, top_y),
-                    ImVec2(bx + bw, top_y + std::max(ui_px(2.0f), bh * 0.07f)),
-                    ui_with_alpha(ui_accent_text_u32(),
-                                  (0.30f + 0.16f * front) * view_a),
-                    ui_px(1.2f));
-                add_gradient_rect(dl, bx - bw, baseline, bx + bw,
-                                  baseline + bh * 0.28f,
-                                  ui_accent_u32((0.035f + 0.035f * amp) * view_a),
-                                  ui_accent_u32(0.0f));
-            }
-            dl->AddLine(ImVec2(x0, baseline), ImVec2(x1, baseline),
-                        ui_accent_u32(0.045f * view_a), ui_px(1.0f));
-        }
-        else
-        {
-            // Waves AM variant: a slim accent-tinted carrier rides the shared
-            // amplitude envelope, with two quieter carrier layers behind it.
-            // Loudness opens the waveform and waveform density sets how many
-            // low-to-high points it draws; near silence collapses to a still
-            // line instead of carrying on with a fixed decorative sine.
-            const int samples = 192;
-            ImVec2 spine[samples + 1];
-            float thick[samples + 1];
-            ImVec2 points[samples + 1];
-            const float low = clampf(bass * 1.8f, 0.0f, 1.0f);
-            const float middle = clampf(mid * 1.8f, 0.0f, 1.0f);
-            const float high = clampf(treble * 1.8f, 0.0f, 1.0f);
-            const float detail =
-                clampf(0.42f * wave_level + 0.58f * density, 0.0f, 1.0f);
-            // The carrier is drawn in a local 0..1 coordinate behind the
-            // front dot, which stretches a fixed number of peaks as the bar
-            // grows. Drive the peak count from the actual filled pixel width
-            // instead, so a longer axis literally has more waves. Audio only
-            // adds a modest density/bass multiplier on top of that width.
-            const float filled_px = span * p;
-            const float base_cycles = clampf(
-                filled_px / std::max(1.0f, ui_px(34.0f)), 3.0f, 32.0f);
-            const float audio_cycles =
-                0.85f + 0.25f * detail + 0.30f * low + 0.25f * beat;
-            const float carrier_scale =
-                std::min(4.0f, base_cycles * audio_cycles / 6.4f);
-            // Spectrum's intro "bangs" are discrete vertical bars. Waves get
-            // the same low-to-high energy as a few broad, smooth swells across
-            // the filled span: bass/beat lift the whole shape, while a small
-            // centred quiver keeps it alive without throwing the ribbon off
-            // the rail. The swell count is deliberately low so it stays
-            // smooth rather than turning into a dense analyser.
-            const float wave_phase = phase * 0.30f;
-            const float bang = smooth_unit(clampf(
-                0.48f * low + 0.40f * beat + 0.18f * instrument +
-                    0.10f * pluck,
-                0.0f, 1.0f));
-            const float lobe_count = clampf(base_cycles * 0.32f, 2.0f, 5.0f);
-            const float lobe_phase = wave_phase * 0.58f + loader.seed * 0.7f;
-            auto wave_gain = [&](float u, float local, float layer) {
-                const float swell =
-                    0.55f + 0.45f * (0.5f + 0.5f * std::sin(
-                        lobe_phase + u * lobe_count * 6.28318f +
-                        layer * 0.55f));
-                const float vibrate =
-                    0.055f * std::sin(wave_phase * 3.2f + local * 4.0f +
-                                      loader.seed + layer * 0.9f) *
-                    (0.35f + 0.65f * bang);
-                return (0.78f + 0.22f * swell + 0.48f * bang * swell) *
-                       (1.0f + vibrate);
-            };
-            // Keep a little bass bounce, but let the smooth swells carry most
-            // of the pulse instead of the old hard kick.
-            const float bounce = 0.06f * low + 0.07f * beat;
-            const float amps[kWaveLayers] = {
-                half * gate * (0.40f + 0.10f * low + 0.38f * wave_level + bounce),
-                half * gate * (0.28f + 0.20f * middle + 0.36f * wave_level +
-                               0.85f * bounce),
-                half * gate * (0.22f + 0.16f * high + 0.34f * wave_level +
-                               0.70f * bounce),
-                half * gate * (0.16f + 0.24f * middle + 0.14f * high +
-                               0.55f * bounce),
-                half * gate * (0.10f + 0.20f * high + 0.16f * density +
-                               0.40f * bounce)};
-
-            // The front dot is the pen that draws the ribbon. Work in a
-            // coordinate measured back from that dot so the AM shape stays
-            // anchored to it instead of drifting along the absolute X axis.
-            const float front_span = std::max(0.001f, p);
-            const float front_pad = std::max(0.02f, p * 0.18f);
-            const float front_carrier =
-                am_carrier(0.0f, wave_phase, loader.seed, 0.0f,
-                           carrier_scale);
-
-            int count = 0;
-            for (int s = 0; s <= samples; ++s)
-            {
-                const float u = (float)s / (float)samples;
-                if (u > p)
-                    break;
-                const float local = (p - u) / front_span;
-                const float anchor = smooth_unit(local / front_pad);
-                const float left_fade =
-                    smooth_unit(u / std::max(0.001f, p * 0.10f));
-                const float breathe =
-                    0.90f + 0.10f * std::sin(wave_phase * 0.70f +
-                                             local * 1.6f + loader.seed);
-                const float envelope = anchor * left_fade * breathe;
-                // Subtracting the carrier at the front pins the line to the
-                // circle's centre; the surrounding samples still move on Y.
-                const float wave =
-                    (am_carrier(local, wave_phase, loader.seed, 0.0f,
-                                carrier_scale) -
-                     front_carrier) *
-                    wave_gain(u, local, 0.0f);
-                spine[count] = ImVec2(x0 + span * u,
-                                      rail_y + wave * amps[0] * envelope);
-                const float quiver =
-                    1.0f + 0.09f * std::sin(wave_phase * 4.3f +
-                                            local * 6.5f + loader.seed);
-                thick[count] =
-                    half * gate *
-                    (0.10f + 0.05f * low + 0.06f * wave_level) *
-                    envelope * quiver;
-                ++count;
-            }
-
-            for (int k = 1; k < count; ++k)
-            {
-                const float du = (float)k / (float)samples - p;
-                const float front = std::exp(-du * du * 150.0f);
-                add_gradient_quad(
-                    dl,
-                    ImVec2(spine[k - 1].x, spine[k - 1].y - thick[k - 1]),
-                    ImVec2(spine[k].x, spine[k].y - thick[k]),
-                    ImVec2(spine[k].x, spine[k].y + thick[k]),
-                    ImVec2(spine[k - 1].x, spine[k - 1].y + thick[k - 1]),
-                    ui_with_alpha(ui_accent_text_u32(),
-                                  (0.10f + 0.09f * front +
-                                   0.07f * wave_level) *
-                                      view_a),
-                    ui_accent_u32((0.008f + 0.018f * energy) * view_a));
-            }
-
-            // Mirrored, faint echo below the rail. It stays inside the clipped
-            // band but gives the ribbon a soft reflection instead of a hard cut.
-            const float axis = rail_y + half * 0.70f;
-            for (int k = 1; k < count; ++k)
-            {
-                const float y0 = axis + (axis - spine[k - 1].y) * 0.42f;
-                const float y1 = axis + (axis - spine[k].y) * 0.42f;
-                const float t0 = thick[k - 1] * 0.42f;
-                const float t1 = thick[k] * 0.42f;
-                add_gradient_quad(
-                    dl, ImVec2(spine[k - 1].x, y0 - t0),
-                    ImVec2(spine[k].x, y1 - t1), ImVec2(spine[k].x, y1 + t1),
-                    ImVec2(spine[k - 1].x, y0 + t0),
-                    ui_accent_u32(0.026f * view_a), ui_accent_u32(0.0f));
-            }
-
-            if (count >= 2)
-                dl->AddPolyline(spine, count,
-                                ui_with_alpha(ui_accent_text_u32(),
-                                              (0.12f + 0.12f * gate +
-                                               0.10f * wave_level) *
-                                                  view_a),
-                                ui_px(1.8f));
-
-            for (int layer = 1; layer < kWaveLayers; ++layer)
-            {
-                const float layer_front =
-                    am_carrier(0.0f, wave_phase, loader.seed, (float)layer,
-                               carrier_scale);
-                int n = 0;
-                for (int s = 0; s <= samples; ++s)
-                {
-                    const float u = (float)s / (float)samples;
-                    if (u > p)
-                        break;
-                    const float local = (p - u) / front_span;
-                    const float anchor = smooth_unit(local / front_pad);
-                    const float left_fade =
-                        smooth_unit(u / std::max(0.001f, p * 0.10f));
-                    const float breathe =
-                        0.90f + 0.10f * std::sin(wave_phase * 0.70f +
-                                                 local * 1.6f + loader.seed +
-                                                 (float)layer);
-                    const float wave =
-                        (am_carrier(local, wave_phase, loader.seed,
-                                    (float)layer, carrier_scale) -
-                         layer_front) *
-                        wave_gain(u, local, (float)layer);
-                    points[n++] =
-                        ImVec2(x0 + span * u,
-                               rail_y + wave * amps[layer] * anchor *
-                                            left_fade * breathe);
-                }
-                if (n >= 2)
-                    dl->AddPolyline(points, n,
-                                    ui_accent_u32((0.06f + 0.06f * gate -
-                                                   0.015f * (float)layer +
-                                                   0.07f * wave_level) *
-                                      view_a),
-                                    ui_px(1.3f));
-            }
-        }
-
-        soft_glow(dl, ImVec2(fx, rail_y), half * 1.25f, accent,
-                  (0.035f + 0.055f * gate + 0.035f * instrument +
-                   0.045f * pluck + 0.045f * beat) * view_a, 4, 24);
-        dl->AddLine(ImVec2(fx, rail_y - half * 0.88f),
-                    ImVec2(fx, rail_y + half * 0.88f),
-                    ui_with_alpha(ui_accent_text_u32(),
-                                  (0.34f + 0.30f * beat) * view_a),
-                    ui_px(1.8f));
-        dl->AddCircleFilled(ImVec2(fx, rail_y),
-                            ui_px(2.6f) + half * 0.045f,
-                            ui_with_alpha(ui_accent_text_u32(), 0.88f * view_a), 14);
+        // A small audio-reactive core keeps the ring alive without turning it
+        // back into a spectrum.
+        const float core =
+            radius * (0.10f + 0.035f * loader.beat + 0.020f * loader.pluck);
+        dl->AddCircleFilled(
+            centre, core,
+            ui_with_alpha(ui_accent_text_u32(),
+                          (0.30f + 0.25f * loader.beat) * view_a), 24);
     }
 
     if (loader.hit)
     {
-        soft_glow(dl, ImVec2(x1, rail_y), half * 1.75f, accent,
-                  (0.16f * loader.flash + 0.05f * beat) * view_a, 4, 24);
-        dl->AddCircle(
-            ImVec2(x1, rail_y),
-            half * (0.25f + 0.90f * (1.0f - loader.flash)),
-            ui_with_alpha(ui_accent_text_u32(), 0.18f * loader.flash * view_a),
-            32, ui_px(2.0f));
-        dl->AddLine(ImVec2(x1, rail_y - half * 1.05f),
-                    ImVec2(x1, rail_y + half * 1.05f),
-                    ui_accent_u32((0.48f * loader.flash + 0.08f * beat) * view_a),
-                    ui_px(2.4f));
-        dl->AddCircleFilled(
-            ImVec2(x1, rail_y), ui_px(2.8f) + half * 0.06f,
-            ui_with_alpha(ui_accent_text_u32(), 0.95f * loader.flash * view_a), 14);
-    }
-
-    if (span > ui_px(240.0f))
-    {
-        const float label_s = clampf(size * 0.22f, 11.0f, 15.0f);
+        // The track and fill vanish at completion; only this short expansion
+        // and the NOW label remain, then they fade too.
+        const float flash = loader.flash;
+        soft_glow(dl, centre, radius * (1.10f + 0.50f * (1.0f - flash)),
+                  accent, (0.16f * flash + 0.04f * loader.beat) * view_a, 4,
+                  48);
+        dl->AddCircle(centre, radius * (0.60f + 0.50f * (1.0f - flash)),
+                      ui_with_alpha(ui_accent_text_u32(),
+                                    0.75f * flash * view_a),
+                      64, thickness);
         const char *label = "NOW";
+        const float label_s = clampf(size * 0.24f, 11.0f, 15.0f);
         const float label_w = measure(g_ui_fonts.body, label_s, label);
         dl->AddText(g_ui_fonts.body, label_s,
-                    ImVec2(x1 - label_w - ui_px(6.0f),
-                           rail_y - half * 1.18f),
+                    ImVec2(centre.x - label_w * 0.5f,
+                           centre.y - label_s * 0.55f),
                     ui_with_alpha(ui_accent_text_u32(),
-                                  (0.14f + 0.40f * loader.flash +
-                                   0.12f * beat) * view_a),
+                                  0.95f * flash * view_a),
                     label);
     }
-
-    dl->PopClipRect();
 
     if (motion && loader.moving)
         animating = true;
 }
-
 
 } // namespace
 
@@ -2701,7 +2294,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 // Style 2 turns the whole intro/gap effect off: no rail, no
                 // animation, and no extra row spacing for a hidden loader.
                 const bool effects_enabled =
-                    state.settings.lyrics_effect_style != 2;
+                    state.settings.lyrics_effect_style != 1;
                 const bool want_pocket =
                     effects_enabled && (energy.active || energy.hit);
                 if (!effects_enabled)
@@ -2722,11 +2315,9 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 float pitch = uniform_size * 1.92f;
                 if (g_imm.energy_pocket > 0.0f)
                 {
-                    // Open a real pocket between lyric rows so the taller
-                    // loader never sits on top of the text. The spectrum's
-                    // taller band is reserved here as well, not just drawn.
-                    const float wanted_h = energy_band_height(
-                        uniform_size, state.settings.lyrics_effect_style);
+                    // Open a real pocket between lyric rows so the ring never
+                    // sits on top of the text.
+                    const float wanted_h = energy_band_height(uniform_size);
                     const float full_pitch =
                         std::max(pitch, wanted_h + uniform_size * 1.26f +
                                             ui_px(22.0f));
@@ -2756,11 +2347,10 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 // Drawn before the glyphs and translation card, inside the
                 // pitch pocket reserved above. "Off" skips it entirely.
                 if (effects_enabled)
-                    draw_energy_ribbon(dl, energy, wp,
+                    draw_energy_circle(dl, energy, wp,
                                        lyrics_x + pad * 0.45f, w - pad * 0.65f,
-                                       focal.y, pitch, uniform_size, view_a,
-                                       state.settings.lyrics_effect_style,
-                                       motion, animating);
+                                       focal.y, uniform_size, view_a, motion,
+                                       animating);
 
                 const double tplay = lyrics_playback_time(state, player) -
                                      state.settings.lyrics_offset;

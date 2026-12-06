@@ -233,8 +233,8 @@ struct Settings
     // shown later), negative advances it. Applied to both the active-line
     // search and click-to-seek.
     float lyrics_offset = 0.0f;
-    // Immersive-lyrics loader style: 0 = layered waves, 1 = spectrum bars,
-    // 2 = disabled. Waves and Spectrum share the same intro/gap timing rules.
+    // Immersive-lyrics intro/gap loader: 0 = clockwise progress ring,
+    // 1 = disabled.
     int lyrics_effect_style = 0;
     // Horizontal width of the lyrics panel in logical units (persisted).
     // Multiplied by the layout scale and clamped at runtime; dragged by the

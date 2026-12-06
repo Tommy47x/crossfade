@@ -183,7 +183,7 @@ void save_settings(const Settings &settings)
         << "\"auth_mode\":\"" << (settings.auth_mode == "oauth" ? "oauth" : "browser") << "\","
         << "\"lyrics_offset\":" << settings.lyrics_offset << ","
         << "\"lyrics_effect_style\":"
-        << std::max(0, std::min(2, settings.lyrics_effect_style)) << ","
+        << std::max(0, std::min(1, settings.lyrics_effect_style)) << ","
         << "\"lyrics_panel_open\":" << (settings.lyrics_panel_open ? "true" : "false") << ","
         << "\"lyrics_panel_width\":" << settings.lyrics_panel_width << ","
         << "\"ui_scale\":" << settings.ui_scale << ","
@@ -528,8 +528,11 @@ Settings load_settings()
             s.lyrics_offset = 5.0f;
         if (s.lyrics_offset < -5.0f)
             s.lyrics_offset = -5.0f;
-        s.lyrics_effect_style =
-            std::max(0, std::min(2, (int)std::lround(get_float("lyrics_effect_style"))));
+        // Older builds stored 0=Waves and 1=Spectrum. Both are now the ring;
+        // 2 (Off) is the only legacy value that must stay Off.
+        const int legacy_effect =
+            (int)std::lround(get_float("lyrics_effect_style"));
+        s.lyrics_effect_style = legacy_effect == 2 ? 1 : 0;
         // Keep the struct default (open) when the key is absent from an
         // older settings file -- get_bool would report false for a missing key.
         if (json.find("\"lyrics_panel_open\"") != std::string::npos)
@@ -2830,15 +2833,15 @@ void draw_settings_panel(AppState &state)
 
         settings_group_label("Immersive lyrics");
         {
-            static const char *effect_styles[] = {"Waves", "Spectrum", "Off"};
+            static const char *effect_styles[] = {"Circle", "Off"};
             const int style =
-                std::max(0, std::min(2, state.settings.lyrics_effect_style));
+                std::max(0, std::min(1, state.settings.lyrics_effect_style));
             settings_row_label("Intro / gap effect", effect_styles[style],
-                               "Visual style for the loader before the first word and between instrumental lyric rows. Timing is identical for Waves and Spectrum.");
+                               "Theme-coloured ring that fills clockwise until the next lyric starts. Shown before the first word and between instrumental lyric rows.");
             ImGui::SetNextItemWidth(field_w);
             if (ImGui::Combo("##lyrics_effect_style",
                              &state.settings.lyrics_effect_style,
-                             effect_styles, 3))
+                             effect_styles, 2))
                 save = true;
         }
     }
