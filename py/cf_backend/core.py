@@ -1902,11 +1902,11 @@ def get_lyrics(yt, video_id):
         if not result:
             continue
         if result.get('synced'):
-            return _translate_lyrics(result, timeout=per_call)
+            return _translate_lyrics(result, timeout=per_call, video_id=video_id)
         if plain_fallback is None:
             plain_fallback = result
     if plain_fallback:
-        return _translate_lyrics(plain_fallback, timeout=per_call)
+        return _translate_lyrics(plain_fallback, timeout=per_call, video_id=video_id)
     return {'none': True}
 
 
@@ -2014,7 +2014,7 @@ def _plain_result(source, text):
     return {'synced': False, 'source': source, 'lines': lines} if lines else None
 
 
-def _translate_lyrics(result, timeout=None):
+def _translate_lyrics(result, timeout=None, video_id=''):
     """
     Add English translations (and romanization) to a line-level payload.
 
@@ -2023,15 +2023,22 @@ def _translate_lyrics(result, timeout=None):
     nothing to draw under the original line. The endpoint auto-detects the
     language; English lines come back without a translation, so they keep
     showing only the original text.
+
+    `translation_state` is part of the payload so the cache can tell a failed
+    translation request apart from English lyrics that legitimately need no
+    translation. A failed pass must never be cached as fresh forever.
     """
     lines = (result or {}).get('lines') or []
     if not lines:
+        result['translation_state'] = 'not_needed'
         return result
     unique = []
     by_text = {}
     for line in lines:
         text = (line.get('text') or '').strip()
-        if not text:
+        # Musical symbols and punctuation alone make the endpoint return 400
+        # and never produce a translation.
+        if not text or not any(ch.isalnum() for ch in text):
             continue
         if text not in by_text:
             by_text[text] = len(unique)
@@ -2040,37 +2047,98 @@ def _translate_lyrics(result, timeout=None):
     owners = []
     for line in lines:
         text = (line.get('text') or '').strip()
-        owners.append(by_text.get(text, -1) if text else -1)
+        owners.append(by_text.get(text, -1)
+                      if text and any(ch.isalnum() for ch in text) else -1)
     if not unique:
+        result['translation_state'] = 'not_needed'
         return result
 
-    body = json.dumps({'lines': unique, 'to': 'en'}).encode('utf-8')
     headers = {
         'User-Agent': _BROWSER_UA,
         'Content-Type': 'application/json',
         'Accept': 'application/json',
         'Origin': 'https://unison.betterlyrics.org',
     }
-    req = urllib.request.Request('https://unison.betterlyrics.org/translate',
-                                 data=body, headers=headers, method='POST')
-    try:
+
+    def request(chunk):
+        body = json.dumps({'lines': chunk, 'to': 'en'}).encode('utf-8')
+        req = urllib.request.Request('https://unison.betterlyrics.org/translate',
+                                     data=body, headers=headers, method='POST')
         with urllib.request.urlopen(req, timeout=timeout or 5) as resp:
-            payload = json.loads(resp.read().decode('utf-8', 'replace'))
-    except Exception:
-        return result
-    if (payload.get('detectedLang') or '').lower() == 'en':
-        return result
-    rows = payload.get('lines') or []
+            return json.loads(resp.read().decode('utf-8', 'replace'))
+
+    rows_by_index = {}
+    detected = []
+    responded = False
+    last_error = None
+    payload = None
+    for attempt in range(2):
+        try:
+            payload = request(unique)
+            break
+        except Exception as exc:
+            last_error = exc
+    if payload is not None:
+        responded = True
+        detected.append(payload.get('detectedLang'))
+        for i, row in enumerate((payload.get('lines') or [])[:len(unique)]):
+            rows_by_index[i] = row or {}
+    elif getattr(last_error, 'code', None) == 400:
+        # The service rejects the whole list with "Could not detect source
+        # language" for some payloads (homoglyph-heavy lyrics, a handful of
+        # very short lines) even though the lines translate fine on their own.
+        # Retry in chunks so one ambiguous line cannot sink the whole song.
+        # Only 4xx payload errors get this treatment: chunking a network
+        # outage would just multiply timeouts.
+        chunk_size = 8
+        for start in range(0, len(unique), chunk_size):
+            chunk = unique[start:start + chunk_size]
+            chunk_payload = None
+            for attempt in range(2):
+                try:
+                    chunk_payload = request(chunk)
+                    break
+                except Exception as exc:
+                    last_error = exc
+            if chunk_payload is None:
+                continue
+            responded = True
+            detected.append(chunk_payload.get('detectedLang'))
+            for i, row in enumerate((chunk_payload.get('lines') or [])[:len(chunk)]):
+                rows_by_index[start + i] = row or {}
+        print(f"[lyrics] {video_id} translate retried in chunks "
+              f"({len(unique)} lines)", file=sys.stderr, flush=True)
+
+    applied = 0
     for i, owner in enumerate(owners):
-        if owner < 0 or owner >= len(rows):
+        if owner < 0 or owner not in rows_by_index:
             continue
-        row = rows[owner] or {}
+        row = rows_by_index[owner]
         translation = row.get('translation')
         if translation and translation != unique[owner]:
             lines[i]['translation'] = translation
+            applied += 1
         roman = row.get('romanization')
         if roman and roman != unique[owner]:
             lines[i]['roman'] = roman
+    # Do not trust detectedLang alone: it sometimes labels foreign lyrics as
+    # English. If the service actually returned usable translations, use them.
+    if applied:
+        result['translation_state'] = 'done'
+    elif not responded:
+        if getattr(last_error, 'code', None) == 400:
+            # Detection failed for every chunk: retrying will not improve it.
+            # Cache the result so the track stops being refetched forever.
+            result['translation_state'] = 'not_needed'
+        else:
+            result['translation_state'] = 'failed'
+            print(f"[lyrics] {video_id} translate failed: {last_error}",
+                  file=sys.stderr, flush=True)
+    elif 'en' in ((lang or '').lower() for lang in detected) or not rows_by_index:
+        result['translation_state'] = 'not_needed'
+    else:
+        # Rows came back but none were usable. Retrying later may help.
+        result['translation_state'] = 'failed'
     return result
 
 

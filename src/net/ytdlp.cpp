@@ -1733,7 +1733,17 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
     if (json.empty() || json.find("\"error\"") != std::string::npos)
         return false;
 
+    // A Lyrics object can be reused by a retry after a stale cache read;
+    // never append to the previous payload's lines.
     out.ok = true;
+    out.none = false;
+    out.synced = false;
+    out.source.clear();
+    out.language.clear();
+    out.translation_state.clear();
+    out.times.clear();
+    out.lines.clear();
+    out.rich.clear();
     out.version = json_get_int(json, "version");
     if (json_get_bool(json, "none"))
     {
@@ -1744,6 +1754,7 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
     out.synced = json_get_bool(json, "synced");
     out.source = json_get_string(json, "source");
     out.language = json_get_string(json, "language");
+    out.translation_state = json_get_string(json, "translation_state");
 
     size_t lines_key = json.find("\"lines\":");
     if (lines_key == std::string::npos)

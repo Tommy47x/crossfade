@@ -13,6 +13,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -2531,14 +2533,77 @@ std::string clean_song_title(const std::string &title)
     return trim(out);
 }
 
-void unison_translate(std::vector<RawLyricLine> &lines, const std::string &language)
+// Decode one UTF-8 code point at `i`, advancing it. Invalid bytes are
+// returned as their raw value and consumed one byte at a time.
+std::uint32_t utf8_next(const std::string &text, std::size_t &i)
 {
+    const unsigned char lead = (unsigned char)text[i++];
+    if (lead < 0x80)
+        return lead;
+    const int extra = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
+    std::uint32_t cp = extra == 3   ? (lead & 0x07)
+                       : extra == 2 ? (lead & 0x0F)
+                       : extra == 1 ? (lead & 0x1F)
+                                    : lead;
+    for (int k = 0; k < extra && i < text.size(); ++k)
+    {
+        const unsigned char c = (unsigned char)text[i];
+        if ((c & 0xC0) != 0x80)
+            break;
+        cp = (cp << 6) | (c & 0x3F);
+        ++i;
+    }
+    return cp;
+}
+
+// True when the line has something a translator can work with. Letters and
+// digits count, including non-Latin scripts; punctuation, musical notes and
+// emoji do not. A symbol-only line (typically "♪") makes Unison reject the
+// entire request with HTTP 400, so a high byte alone cannot mean "letter".
+bool lyric_text_meaningful(const std::string &text)
+{
+    for (std::size_t i = 0; i < text.size();)
+    {
+        const unsigned char c = (unsigned char)text[i];
+        if (c < 0x80)
+        {
+            if (std::isalnum(c))
+                return true;
+            ++i;
+            continue;
+        }
+        const std::uint32_t cp = utf8_next(text, i);
+        // Keep the blocklist narrow so Cyrillic, CJK, Arabic, Devanagari,
+        // Hangul and every other letter script still count as text.
+        const bool symbol =
+            (cp >= 0x00A0 && cp <= 0x00BF && cp != 0x00AA && cp != 0x00B5 &&
+             cp != 0x00BA) ||
+            cp == 0x00D7 || cp == 0x00F7 ||
+            (cp >= 0x2000 && cp <= 0x2BFF) ||   // punctuation, symbols, arrows
+            (cp >= 0x2E00 && cp <= 0x2E7F) ||   // supplemental punctuation
+            (cp >= 0x3000 && cp <= 0x303F) ||   // CJK punctuation
+            (cp >= 0xFE00 && cp <= 0xFE6F) ||   // selectors / compatibility
+            (cp >= 0x1F000 && cp <= 0x1FAFF) || // emoji
+            (cp >= 0xE0000 && cp <= 0xE007F);
+        if (!symbol)
+            return true;
+    }
+    return false;
+}
+
+// Returns false only when the request/parse failed. `applied` reports whether
+// the service returned any usable translation, which lets callers distinguish
+// a failed pass from English lyrics that need no translation.
+bool unison_translate(std::vector<RawLyricLine> &lines,
+                      const std::string &language, bool &applied)
+{
+    applied = false;
     std::vector<std::string> unique;
     std::vector<std::vector<std::size_t>> indices;
     for (std::size_t i = 0; i < lines.size(); ++i)
     {
         const std::string text = trim(lines[i].text);
-        if (text.empty())
+        if (!lyric_text_meaningful(text))
             continue;
         std::size_t which = unique.size();
         for (std::size_t u = 0; u < unique.size(); ++u)
@@ -2555,46 +2620,113 @@ void unison_translate(std::vector<RawLyricLine> &lines, const std::string &langu
         indices[which].push_back(i);
     }
     if (unique.empty())
-        return;
-    std::string body = "{\"lines\":[";
-    for (std::size_t i = 0; i < unique.size(); ++i)
-    {
-        if (i)
-            body += ",";
-        body += "\"" + escape(unique[i]) + "\"";
-    }
-    body += "],\"to\":\"en\"";
-    if (!language.empty())
-        body += ",\"from\":\"" + escape(language) + "\"";
-    body += "}";
+        // Nothing translatable (blank/symbol-only lyrics): this is a success
+        // with no translations, not a failed request.
+        return true;
+
     std::vector<HttpHeader> headers = {
         {"User-Agent", web_user_agent()},
         {"Accept", "application/json"},
         {"Origin", "https://unison.betterlyrics.org"},
     };
     std::string jar;
-    const HttpResult res = http_post_json("https://unison.betterlyrics.org/translate", body,
-                                          headers, jar);
-    if (!res.ok)
-        return;
-    jsonv::Value root;
-    std::string parse_error;
-    if (!jsonv::Value::parse(res.body, root, parse_error))
-        return;
-    const jsonv::Value &rows = root["lines"];
-    for (std::size_t u = 0; u < indices.size() && u < rows.size(); ++u)
-    {
-        const jsonv::Value &row = rows.at(u);
-        const std::string translation = row.str("translation");
-        const std::string roman = row.str("romanization");
-        for (std::size_t idx : indices[u])
+
+    auto post = [&](const std::vector<std::string> &chunk, jsonv::Value &root,
+                    int &status) -> bool {
+        std::string body = "{\"lines\":[";
+        for (std::size_t i = 0; i < chunk.size(); ++i)
         {
-            if (!translation.empty())
-                lines[idx].translation = translation;
-            if (!roman.empty() && roman != unique[u])
-                lines[idx].romanization = roman;
+            if (i)
+                body += ",";
+            body += "\"" + escape(chunk[i]) + "\"";
+        }
+        body += "],\"to\":\"en\"";
+        if (!language.empty())
+            body += ",\"from\":\"" + escape(language) + "\"";
+        body += "}";
+        const HttpResult res =
+            http_post_json("https://unison.betterlyrics.org/translate", body, headers, jar);
+        status = res.status;
+        if (!res.ok)
+            return false;
+        std::string parse_error;
+        if (!jsonv::Value::parse(res.body, root, parse_error))
+            return false;
+        return root["lines"].is_array();
+    };
+
+    auto apply_rows = [&](std::size_t offset, const std::vector<std::string> &chunk,
+                          const jsonv::Value &rows) {
+        for (std::size_t u = 0; u < chunk.size() && u < rows.size(); ++u)
+        {
+            const jsonv::Value &row = rows.at(u);
+            const std::string translation = row.str("translation");
+            const std::string roman = row.str("romanization");
+            for (std::size_t idx : indices[offset + u])
+            {
+                if (!translation.empty())
+                {
+                    lines[idx].translation = translation;
+                    applied = true;
+                }
+                if (!roman.empty() && roman != chunk[u])
+                {
+                    lines[idx].romanization = roman;
+                    applied = true;
+                }
+            }
+        }
+    };
+
+    bool any_ok = false;
+    int last_status = 0;
+    jsonv::Value root;
+    if (post(unique, root, last_status))
+    {
+        any_ok = true;
+        apply_rows(0, unique, root["lines"]);
+    }
+    else if (last_status == 400)
+    {
+        // The service rejects some whole lists with "Could not detect source
+        // language" (homoglyph-heavy lyrics, a handful of very short lines)
+        // even though the lines translate fine in smaller groups. Chunk only
+        // on a payload error: chunking a network outage would just multiply
+        // timeouts.
+        constexpr std::size_t kChunk = 8;
+        for (std::size_t start = 0; start < unique.size(); start += kChunk)
+        {
+            const std::size_t end = std::min(unique.size(), start + kChunk);
+            const std::vector<std::string> chunk(unique.begin() + start,
+                                                 unique.begin() + end);
+            jsonv::Value chunk_root;
+            int chunk_status = 0;
+            bool chunk_ok = false;
+            for (int attempt = 0; attempt < 2 && !chunk_ok; ++attempt)
+            {
+                chunk_ok = post(chunk, chunk_root, chunk_status);
+                if (!chunk_ok && chunk_status != 400)
+                    break; // transport failure: stop hammering the endpoint
+            }
+            if (chunk_ok)
+            {
+                any_ok = true;
+                apply_rows(start, chunk, chunk_root["lines"]);
+            }
+            else
+            {
+                last_status = chunk_status;
+                if (chunk_status != 400)
+                    break;
+            }
         }
     }
+    if (any_ok)
+        return true;
+    // A 400 means the service could not detect/translate this text; retrying
+    // will not help, so treat it as "nothing to translate" instead of leaving
+    // the track in a permanent failed/refetch loop.
+    return last_status == 400;
 }
 
 // Add translation/romanization to a line-level payload (YouTube timed, LRCLIB,
@@ -2627,13 +2759,21 @@ std::string translate_payload(const std::string &payload)
                                                    return true;
                                            return false;
                                        });
+    std::string translation_state = "not_needed";
     if (language.empty() || language != "en" || non_latin)
-        unison_translate(lines, language);
+    {
+        bool applied = false;
+        if (!unison_translate(lines, language, applied))
+            translation_state = "failed";
+        else
+            translation_state = applied ? "done" : "not_needed";
+    }
 
     std::string out = "{\"version\":2,\"synced\":";
     out += root.boolean("synced") ? "true" : "false";
     out += ",\"source\":\"" + escape(root.str("source")) + "\",\"language\":\"" +
-           escape(language) + "\",\"lines\":[";
+           escape(language) + "\",\"translation_state\":\"" +
+           escape(translation_state) + "\",\"lines\":[";
     for (std::size_t i = 0; i < lines.size(); ++i)
     {
         if (i)
@@ -2700,11 +2840,20 @@ std::string unison_lyrics(const std::string &video_id, const std::string &title,
                                                    return true;
                                            return false;
                                        });
+    std::string translation_state = "not_needed";
     if (synced && (language.empty() || language != "en" || non_latin))
-        unison_translate(lines, language);
+    {
+        bool applied = false;
+        if (!unison_translate(lines, language, applied))
+            translation_state = "failed";
+        else
+            translation_state = applied ? "done" : "not_needed";
+    }
     std::string out = "{\"version\":2,\"synced\":";
     out += synced ? "true" : "false";
-    out += ",\"source\":\"Unison\",\"language\":\"" + escape(language) + "\",\"lines\":[";
+    out += ",\"source\":\"Unison\",\"language\":\"" + escape(language) +
+           "\",\"translation_state\":\"" + escape(translation_state) +
+           "\",\"lines\":[";
     for (std::size_t i = 0; i < lines.size(); ++i)
     {
         if (i)

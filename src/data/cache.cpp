@@ -46,11 +46,14 @@ bool load_lyrics_cache(const std::string &video_id, Lyrics &out)
     in.close();
     if (!parse_lyrics_json(json, out))
         return false;
-    // Version 3 caches predate the Python backend's translation pass and can
-    // still be from a provider that never supplied word timings. Refetch once
-    // so the immersive view can pick up translations. The caller keeps this
-    // payload as a fallback if the refetch fails.
-    return out.version >= 4;
+    // Version 4 caches could be written even when the translation request
+    // failed, leaving foreign lyrics permanently untranslated. Version 5 also
+    // records that status, so a failed pass is retried while English/symbol-
+    // only lyrics stay cached. The caller keeps this payload as a fallback if
+    // the refetch fails.
+    if (out.version < 5)
+        return false;
+    return out.translation_state != "failed";
 }
 
 void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
@@ -63,15 +66,20 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
     std::ofstream out(lyrics_cache_path(video_id));
     if (!out)
         return;
+    const std::string state = lyrics.translation_state.empty()
+                                  ? "not_needed"
+                                  : lyrics.translation_state;
     if (lyrics.none)
     {
-        out << "{\"version\":4,\"none\":true}";
+        out << "{\"version\":5,\"none\":true,\"translation_state\":\""
+            << json_escape(state) << "\"}";
         out.close();
         return;
     }
-    out << "{\"version\":4,\"synced\":" << (lyrics.synced ? "true" : "false")
+    out << "{\"version\":5,\"synced\":" << (lyrics.synced ? "true" : "false")
         << ",\"source\":\"" << json_escape(lyrics.source) << "\",\"language\":\""
-        << json_escape(lyrics.language) << "\",\"lines\":[";
+        << json_escape(lyrics.language) << "\",\"translation_state\":\""
+        << json_escape(state) << "\",\"lines\":[";
     const size_t count = std::max(lyrics.lines.size(), lyrics.rich.size());
     for (size_t i = 0; i < count; ++i)
     {

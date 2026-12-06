@@ -1340,9 +1340,8 @@ EnergyLoader prepare_energy_loader(const AppState &state, MpvPlayer &player,
                 continue;
             if (t >= end)
             {
-                // The next real line is now focal, so the finished gap sits
-                // *above* it. Keeping the old below-focal anchor here is what
-                // made the completion flash appear over the lyrics underneath.
+                // The next real line is focal, so the finished gap stays
+                // *above* it instead of flashing over the lyrics underneath.
                 out.intro = true;
                 finish(key);
                 continue;
@@ -1350,7 +1349,12 @@ EnergyLoader prepare_energy_loader(const AppState &state, MpvPlayer &player,
             if (t >= start)
             {
                 out.active = true;
-                out.intro = false;
+                // The blank note row is the active row, and the renderer skips
+                // blanks, so the *next* real line is already focal throughout
+                // this gap. Anchor the live loader in the pocket above that
+                // line; anchoring it below put it over the following lyric
+                // and made the final flash collide there too.
+                out.intro = true;
                 loader_key = key;
                 progress = (t - start) / (end - start);
                 break;
@@ -1581,10 +1585,34 @@ void draw_energy_ribbon(ImDrawList *dl, const EnergyLoader &loader,
                 0.85f + 0.25f * detail + 0.30f * low + 0.25f * beat;
             const float carrier_scale =
                 std::min(4.0f, base_cycles * audio_cycles / 6.4f);
-            // Bring back a gentle bass-driven bounce: enough to feel alive,
-            // far below the old kick/pluck spikes that made the line jump.
+            // Spectrum's intro "bangs" are discrete vertical bars. Waves get
+            // the same low-to-high energy as a few broad, smooth swells across
+            // the filled span: bass/beat lift the whole shape, while a small
+            // centred quiver keeps it alive without throwing the ribbon off
+            // the rail. The swell count is deliberately low so it stays
+            // smooth rather than turning into a dense analyser.
             const float wave_phase = phase * 0.30f;
-            const float bounce = 0.10f * low + 0.12f * beat;
+            const float bang = smooth_unit(clampf(
+                0.48f * low + 0.40f * beat + 0.18f * instrument +
+                    0.10f * pluck,
+                0.0f, 1.0f));
+            const float lobe_count = clampf(base_cycles * 0.32f, 2.0f, 5.0f);
+            const float lobe_phase = wave_phase * 0.58f + loader.seed * 0.7f;
+            auto wave_gain = [&](float u, float local, float layer) {
+                const float swell =
+                    0.55f + 0.45f * (0.5f + 0.5f * std::sin(
+                        lobe_phase + u * lobe_count * 6.28318f +
+                        layer * 0.55f));
+                const float vibrate =
+                    0.055f * std::sin(wave_phase * 3.2f + local * 4.0f +
+                                      loader.seed + layer * 0.9f) *
+                    (0.35f + 0.65f * bang);
+                return (0.78f + 0.22f * swell + 0.48f * bang * swell) *
+                       (1.0f + vibrate);
+            };
+            // Keep a little bass bounce, but let the smooth swells carry most
+            // of the pulse instead of the old hard kick.
+            const float bounce = 0.06f * low + 0.07f * beat;
             const float amps[kWaveLayers] = {
                 half * gate * (0.40f + 0.10f * low + 0.38f * wave_level + bounce),
                 half * gate * (0.28f + 0.20f * middle + 0.36f * wave_level +
@@ -1622,15 +1650,19 @@ void draw_energy_ribbon(ImDrawList *dl, const EnergyLoader &loader,
                 // Subtracting the carrier at the front pins the line to the
                 // circle's centre; the surrounding samples still move on Y.
                 const float wave =
-                    am_carrier(local, wave_phase, loader.seed, 0.0f,
-                               carrier_scale) -
-                    front_carrier;
+                    (am_carrier(local, wave_phase, loader.seed, 0.0f,
+                                carrier_scale) -
+                     front_carrier) *
+                    wave_gain(u, local, 0.0f);
                 spine[count] = ImVec2(x0 + span * u,
                                       rail_y + wave * amps[0] * envelope);
+                const float quiver =
+                    1.0f + 0.09f * std::sin(wave_phase * 4.3f +
+                                            local * 6.5f + loader.seed);
                 thick[count] =
                     half * gate *
                     (0.10f + 0.05f * low + 0.06f * wave_level) *
-                    envelope;
+                    envelope * quiver;
                 ++count;
             }
 
@@ -1695,9 +1727,10 @@ void draw_energy_ribbon(ImDrawList *dl, const EnergyLoader &loader,
                                                  local * 1.6f + loader.seed +
                                                  (float)layer);
                     const float wave =
-                        am_carrier(local, wave_phase, loader.seed, (float)layer,
-                                   carrier_scale) -
-                        layer_front;
+                        (am_carrier(local, wave_phase, loader.seed,
+                                    (float)layer, carrier_scale) -
+                         layer_front) *
+                        wave_gain(u, local, (float)layer);
                     points[n++] =
                         ImVec2(x0 + span * u,
                                rail_y + wave * amps[layer] * anchor *

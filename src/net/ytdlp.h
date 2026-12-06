@@ -63,7 +63,10 @@ struct Lyrics
     bool synced = false;
     std::string source;
     std::string language;
-    int version = 0; // 2 = rich word timings/translations
+    // "done" = translations applied, "not_needed" = English/symbol-only,
+    // "failed" = the translation request failed and must be retried.
+    std::string translation_state;
+    int version = 0; // 5 = translation status tracked
     std::vector<int> times;
     std::vector<std::string> lines;
     std::vector<RichLyricLine> rich;
