@@ -219,7 +219,19 @@ void draw_youtube_panel(AppState &state)
     smooth_scroll_child();
     ui_scroll_top_begin();
 
+    const std::string first_yt = state.youtube_playlists.empty()
+                                     ? std::string()
+                                     : state.youtube_playlists.front().title;
+    const std::string last_yt = state.youtube_playlists.empty()
+                                    ? std::string()
+                                    : state.youtube_playlists.back().title;
+    const double list_start = ui_anim_list_reveal("yt_playlist_library", 0,
+                                                  state.youtube_playlists.size(),
+                                                  first_yt, last_yt);
+    const UiEntrance head_in = ui_entrance(list_start, -1);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, head_in.alpha);
     ui_section_header("Your YouTube Playlists", nullptr);
+    ImGui::PopStyleVar();
     for (int i = 0; i < (int)state.youtube_playlists.size(); ++i)
     {
         const YouTubePlaylist &pl = state.youtube_playlists[i];
@@ -245,26 +257,38 @@ void draw_youtube_panel(AppState &state)
             state.youtube_playlist_failed_id.clear(); // retry any earlier failure
             state.youtube_playlist_error_msg.clear();
         }
+        const UiEntrance in = ui_entrance(list_start, i);
+        const ImVec2 dp(pos.x + in.dx, pos.y);
         ImDrawList *dl = ImGui::GetWindowDrawList();
         if (active)
-            dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.13f), m.radius_sm);
+            dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                              ui_with_alpha(ui_accent_u32(0.13f), in.alpha), m.radius_sm);
         else if (hovered)
-            dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_overlay_u32(0.045f), m.radius_sm);
-        ui_draw_icon(dl, UiIcon::Playlist, ImVec2(pos.x + m.space_3 + 9.0f * m.layout_scale, pos.y + h * 0.5f),
-                     18.0f * m.layout_scale, active ? ui_accent_text_u32() : ui_text_muted_u32(), 1.5f);
-        const float tx = pos.x + m.space_3 + 22.0f * m.layout_scale;
-        const float tw = w - (tx - pos.x) - m.space_2;
+            dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                              ui_with_alpha(ui_overlay_u32(0.045f), in.alpha), m.radius_sm);
+        ui_draw_icon(dl, UiIcon::Playlist,
+                     ImVec2(dp.x + m.space_3 + 9.0f * m.layout_scale, dp.y + h * 0.5f),
+                     18.0f * m.layout_scale,
+                     ui_with_alpha(active ? ui_accent_text_u32() : ui_text_muted_u32(),
+                                   in.alpha),
+                     1.5f);
+        const float tx = dp.x + m.space_3 + 22.0f * m.layout_scale;
+        const float tw = w - (tx - dp.x) - m.space_2;
         std::string name = ui_ellipsize(g_ui_fonts.medium, 19.0f, pl.title.empty() ? "Untitled" : pl.title, tw);
         dl->AddText(g_ui_fonts.medium, 19.0f * m.text_scale,
-                    ImVec2(tx, pos.y + (h - 19.0f * m.text_scale * 1.2f) * 0.5f),
-                    active ? ui_accent_text_u32() : (hovered ? ui_text_u32() : ui_text_dim_u32()), name.c_str());
+                    ImVec2(tx, dp.y + (h - 19.0f * m.text_scale * 1.2f) * 0.5f),
+                    ui_with_alpha(active ? ui_accent_text_u32()
+                                         : (hovered ? ui_text_u32() : ui_text_dim_u32()),
+                                  in.alpha),
+                    name.c_str());
         if (pl.count > 0)
         {
             std::string c = std::to_string(pl.count);
             ImVec2 ts = g_ui_fonts.body->CalcTextSizeA(14.0f * m.text_scale, FLT_MAX, 0.0f, c.c_str());
             dl->AddText(g_ui_fonts.body, 14.0f * m.text_scale,
-                        ImVec2(pos.x + w - ts.x - m.space_2, pos.y + (h - 14.0f * m.text_scale * 1.2f) * 0.5f),
-                        ui_text_muted_u32(), c.c_str());
+                        ImVec2(dp.x + w - ts.x - m.space_2,
+                               dp.y + (h - 14.0f * m.text_scale * 1.2f) * 0.5f),
+                        ui_with_alpha(ui_text_muted_u32(), in.alpha), c.c_str());
         }
         ImGui::PopID();
     }

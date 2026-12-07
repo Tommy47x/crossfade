@@ -1157,7 +1157,9 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
     {
         int &sort_mode = downloads ? state.downloads_sort : state.liked_sort;
         static const char *sort_items[] = {"Default", "Title", "Artist", "Duration", "Most played"};
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, hero_tab ? ll_clamp01f(anim.stagger(0.5f, 0.5f)) : 1.0f);
+        // Cards land right behind the hero; the list below is held back by
+        // list_entry_delay so the entrance reads hero -> cards -> songs.
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, hero_tab ? ll_clamp01f(anim.stagger(0.22f, 0.36f)) : 1.0f);
         // Sort selector as home-style pill chips instead of a combo box.
         const float chip_gap = m.space_1;
         for (int i = 0; i < 5; ++i)
@@ -1344,6 +1346,10 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
     }
 
     std::string pending_delete_id;
+    // Liked/Downloads put sort cards between the hero and the list. Delay the
+    // first rows until the cards have settled (hero -> cards -> songs) instead
+    // of letting the list race ahead of them.
+    const double list_entry_delay = (liked || downloads) ? 0.46 : 0.0;
     const float start_y = ImGui::GetCursorPosY();
     ImGuiListClipper clipper;
     clipper.Begin(count, pitch);
@@ -1368,7 +1374,8 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
                 row_reveal = s_home_append_start;
             else if (search_appended)
                 row_reveal = s_search_append_start;
-            opt.reveal_start = row_reveal;
+            opt.reveal_start =
+                row_reveal > 0.0 ? row_reveal + list_entry_delay : row_reveal;
             // Stagger from the first row currently on screen (or from the start
             // of the appended batch) instead of the absolute list position:
             // a scrolled viewport would otherwise clamp every visible row to

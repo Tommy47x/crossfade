@@ -36,26 +36,34 @@ void ui_copy_to_clipboard(const std::string &text)
 // Queue operations
 // ----------------------------------------------------------------------
 
-void queue_add_next(AppState &state, const Track &track)
+static bool queue_contains(const AppState &state, const std::string &id)
 {
-    if (track.id.empty())
-        return;
+    return std::any_of(state.play_queue.begin(), state.play_queue.end(),
+                       [&](const Track &t) { return t.id == id; });
+}
+
+bool queue_add_next(AppState &state, const Track &track)
+{
+    if (track.id.empty() || queue_contains(state, track.id))
+        return false;
     Track pinned = track;
     pinned.from_queue_source = false;
     state.play_queue.insert(state.play_queue.begin(), pinned);
     state.queue_dirty = true;
     state.repaint_requested = true;
+    return true;
 }
 
-void queue_add_end(AppState &state, const Track &track)
+bool queue_add_end(AppState &state, const Track &track)
 {
-    if (track.id.empty())
-        return;
+    if (track.id.empty() || queue_contains(state, track.id))
+        return false;
     Track added = track;
     added.from_queue_source = false;
     state.play_queue.push_back(added);
     state.queue_dirty = true;
     state.repaint_requested = true;
+    return true;
 }
 
 void queue_remove_at(AppState &state, int index)
@@ -819,6 +827,33 @@ double ui_anim_track_list_reveal(const char *key, const std::vector<Track> &trac
         return -1.0;
     return ui_anim_list_reveal(key, token, tracks.size(),
                                tracks.front().id, tracks.back().id);
+}
+
+UiEntrance ui_entrance(double start, int index, float delay_step, float base_delay,
+                       float slide_x)
+{
+    UiEntrance out;
+    if (!ui_animations_enabled() || start <= 0.0)
+        return out;
+
+    const float step = ui_anim_delay(delay_step);
+    const float delay = ui_anim_delay(base_delay) +
+                        step * (float)(index < 0 ? 0 : std::min(index, 15));
+    const float dur = std::max(0.001f, ui_anim_duration(0.24f));
+    float t = (float)((ImGui::GetTime() - start - delay) / dur);
+    t = ui_anim_clamp01f(t);
+    if (t >= 1.0f)
+        return out;
+
+    // Alpha eases out fast; the slide uses a back curve so the row lands with
+    // a tiny overshoot. Icon and text share the same offset, so the gap
+    // between them never changes during the motion.
+    out.alpha = ui_anim_ease_out(t);
+    const float punch = ui_anim_ease_out_back(t);
+    out.dx = -slide_x * ui_px(1.0f) * (1.0f - punch);
+    out.animating = true;
+    ui_anim_request();
+    return out;
 }
 
 static std::unordered_map<std::string, double> g_texture_reveals;

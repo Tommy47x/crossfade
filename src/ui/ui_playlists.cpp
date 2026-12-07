@@ -390,6 +390,18 @@ void draw_playlists_panel(AppState &state)
     smooth_scroll_child();
     ui_scroll_top_begin();
 
+    // Library entrance: the header leads, then the playlist rows cascade in
+    // from the left. ui_anim_list_reveal restarts on a tab switch or when the
+    // set of playlists changes, so adding one replays the stagger.
+    const std::string first_pl =
+        state.playlists.empty() ? std::string() : state.playlists.front().name;
+    const std::string last_pl =
+        state.playlists.empty() ? std::string() : state.playlists.back().name;
+    const double list_start = ui_anim_list_reveal("playlist_library", 0,
+                                                  state.playlists.size(), first_pl, last_pl);
+    const UiEntrance head_in = ui_entrance(list_start, -1);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, head_in.alpha);
+
     ui_section_header("Your Library", nullptr);
     {
         const float field_pad_y =
@@ -455,6 +467,7 @@ void draw_playlists_panel(AppState &state)
         ImGui::SetCursorScreenPos(
             ImVec2(pill_pos.x, pill_pos.y + pill_size.y));
     }
+    ImGui::PopStyleVar(); // head_in.alpha
     if (state.spotify_open_import_requested.exchange(false))
         ImGui::OpenPopup("##spotify_import");
     // Same frosted window as the MP3 export dialog.
@@ -680,22 +693,34 @@ void draw_playlists_panel(AppState &state)
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
             ImGui::OpenPopup("##playlist_ctx");
 
+        const UiEntrance in = ui_entrance(list_start, i);
+        const ImVec2 dp(pos.x + in.dx, pos.y);
         ImDrawList *dl = ImGui::GetWindowDrawList();
         if (active)
-            dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.13f), m.radius_sm);
+            dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                              ui_with_alpha(ui_accent_u32(0.13f), in.alpha), m.radius_sm);
         else if (hovered)
-            dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_overlay_u32(0.045f), m.radius_sm);
+            dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                              ui_with_alpha(ui_overlay_u32(0.045f), in.alpha), m.radius_sm);
         if (active)
-            dl->AddRectFilled(ImVec2(pos.x, pos.y + m.space_1), ImVec2(pos.x + 3.0f * m.layout_scale, pos.y + h - m.space_1),
-                              ui_accent_u32(1.0f), 1.5f);
-        ui_draw_icon(dl, UiIcon::Playlist, ImVec2(pos.x + m.space_3 + 9.0f * m.layout_scale, pos.y + h * 0.5f),
-                     18.0f * m.layout_scale, active ? ui_accent_text_u32() : ui_text_muted_u32(), 1.5f);
-        const float tx = pos.x + m.space_3 + 22.0f * m.layout_scale;
-        const float tw = w - (tx - pos.x) - m.space_2;
+            dl->AddRectFilled(ImVec2(dp.x, dp.y + m.space_1),
+                              ImVec2(dp.x + 3.0f * m.layout_scale, dp.y + h - m.space_1),
+                              ui_with_alpha(ui_accent_u32(1.0f), in.alpha), 1.5f);
+        ui_draw_icon(dl, UiIcon::Playlist,
+                     ImVec2(dp.x + m.space_3 + 9.0f * m.layout_scale, dp.y + h * 0.5f),
+                     18.0f * m.layout_scale,
+                     ui_with_alpha(active ? ui_accent_text_u32() : ui_text_muted_u32(),
+                                   in.alpha),
+                     1.5f);
+        const float tx = dp.x + m.space_3 + 22.0f * m.layout_scale;
+        const float tw = w - (tx - dp.x) - m.space_2;
         std::string name = ui_ellipsize(g_ui_fonts.medium, 19.0f, pl.name, tw);
         dl->AddText(g_ui_fonts.medium, 19.0f * m.text_scale,
-                    ImVec2(tx, pos.y + (h - 19.0f * m.text_scale * 1.2f) * 0.5f),
-                    active ? ui_accent_text_u32() : (hovered ? ui_text_u32() : ui_text_dim_u32()), name.c_str());
+                    ImVec2(tx, dp.y + (h - 19.0f * m.text_scale * 1.2f) * 0.5f),
+                    ui_with_alpha(active ? ui_accent_text_u32()
+                                         : (hovered ? ui_text_u32() : ui_text_dim_u32()),
+                                  in.alpha),
+                    name.c_str());
 
         static double s_ctx_start = -1.0;
         static uint64_t s_ctx_frame = 0;
