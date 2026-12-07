@@ -711,6 +711,55 @@ bool search_artists(const std::string &query, int limit, std::string &json,
     return true;
 }
 
+bool watch_next(const std::string &video_id, std::string &json, std::string &error)
+{
+    if (video_id.size() != 11)
+    {
+        error = "Invalid video id";
+        return false;
+    }
+    if (!http_available())
+    {
+        error = "native backend needs TLS (OpenSSL)";
+        return false;
+    }
+    ResolveTrace trace;
+    trace.video_id = video_id;
+    if (!session_fresh(g_session) && !refresh_session(trace))
+    {
+        error = trace.error;
+        return false;
+    }
+    std::string cookies, visitor;
+    {
+        std::lock_guard<std::mutex> lock(g_session_mutex);
+        cookies = g_session.cookies;
+        visitor = g_session.visitor;
+    }
+    std::vector<HttpHeader> headers = {
+        {"User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"},
+        {"X-YouTube-Client-Name", "1"},
+        {"X-YouTube-Client-Version", "2.20241111.01.00"},
+        {"X-Goog-Visitor-Id", visitor},
+        {"Origin", "https://www.youtube.com"},
+        {"Referer", "https://www.youtube.com/watch?v=" + video_id},
+        {"Accept-Language", "en"},
+    };
+    const std::string body =
+        "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20241111.01.00\","
+        "\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":\"" +
+        visitor + "\"}},\"videoId\":\"" + video_id + "\"}";
+    const HttpResult res = http_post_json(
+        "https://www.youtube.com/youtubei/v1/next?prettyPrint=false", body, headers, cookies);
+    if (!res.ok)
+    {
+        error = "next: " + (res.error.empty() ? std::to_string(res.status) : res.error);
+        return false;
+    }
+    json = res.body;
+    return !json.empty();
+}
+
 bool fetch_meta(const std::string &video_id, std::string &json, std::string &error)
 {
     if (video_id.size() != 11)
@@ -773,7 +822,9 @@ bool fetch_meta(const std::string &video_id, std::string &json, std::string &err
            "\",\"thumbUrl\":\"" + json_escape(thumb) + "\"" +
            ",\"description\":\"" + json_escape(vd.str("shortDescription")) + "\"" +
            ",\"viewCount\":\"" +
-           json_escape(root["microformat"]["playerMicroformatRenderer"].str("viewCount")) +
+           json_escape(root["microformat"]["playerMicroformatRenderer"].str("viewCount").empty()
+                           ? vd.str("viewCount")
+                           : root["microformat"]["playerMicroformatRenderer"].str("viewCount")) +
            "\",\"publishDate\":\"" +
            json_escape(root["microformat"]["playerMicroformatRenderer"].str("publishDate")) +
            "\",\"category\":\"" +

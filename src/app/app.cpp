@@ -1762,6 +1762,7 @@ int app_run(int argc, char **argv)
                     else if (hit("toggle_sidebar"))
                     {
                         g_state.sidebar_collapsed = !g_state.sidebar_collapsed;
+                        g_state.sidebar_force_expanded = !g_state.sidebar_collapsed;
                         g_state.repaint_requested = true;
                     }
                     else if (hit("queue"))

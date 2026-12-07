@@ -1943,6 +1943,8 @@ void ui_artist_picker_popup(AppState &state, const char *popup_id,
     ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ui_popup_bg());
     ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(320.0f * m.layout_scale, 0.0f),
+                                        ImVec2(460.0f * m.layout_scale, FLT_MAX));
     if (ImGui::BeginPopup(popup_id))
     {
         ui_push_micro();

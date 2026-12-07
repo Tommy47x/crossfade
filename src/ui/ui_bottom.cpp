@@ -191,6 +191,11 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         // The immersive takeover covers the bar; its foreground-draw-list knob
         // and hover wave would otherwise render on top of the lyrics.
         const bool bar_hidden = state.lyrics_immersive;
+        // The knob and hover waves live in the foreground draw list, which
+        // would paint them over any open popup/menu. Hide them while one is
+        // up; the seek hitbox itself stays alive.
+        const bool popup_open = ImGui::IsPopupOpen(
+            "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         float edge_pos = show_incoming ? (float)state.crossfade_position
                                        : (float)player.cached_time_pos();
         float edge_dur = show_incoming ? (float)state.crossfade_duration
@@ -341,7 +346,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         // rather than a single wobbly line. ~5 sampled curves of 48 segments
         // -- a few hundred vertices, all stateless.
         const float wave_amp = 3.0f * m.layout_scale * s_hover_amt;
-        if (!bar_hidden && wave_amp > 0.15f)
+        if (!bar_hidden && !popup_open && wave_amp > 0.15f)
         {
             const float tt = (float)now;
             const float mid_y = wp.y + edge_h * 0.5f;
@@ -410,7 +415,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
             }
         }
 
-        if (!bar_hidden && s_knob_r > 0.25f)
+        if (!bar_hidden && !popup_open && s_knob_r > 0.25f)
         {
             const ImVec2 knob_c(wp.x + ws.x * display_frac, wp.y + edge_h * 0.5f);
             // Halo fades in as the knob grows past its resting size.

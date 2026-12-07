@@ -521,11 +521,12 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             else
             {
                 // Every credit is visible: make each name its own link.
-                float x = ImGui::GetCursorPosX();
+                const ImVec2 row_start = ImGui::GetCursorScreenPos();
+                float x = row_start.x;
                 if (total < avail)
                     x += (avail - total) * 0.5f;
                 const float base_x = x;
-                const float y = ImGui::GetCursorScreenPos().y;
+                const float y = row_start.y;
                 const float line_h = ImGui::GetTextLineHeight();
                 ImDrawList *dl = ImGui::GetWindowDrawList();
                 std::vector<bool> hovered(names.size(), false);

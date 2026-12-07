@@ -19,7 +19,8 @@ AppLayout ui_compute_layout(const AppState &state, const ImGuiIO &io)
     l.window_w = io.DisplaySize.x;
     l.window_h = io.DisplaySize.y;
     l.narrow = l.window_w < 1040.0f;
-    const bool want_rail = state.sidebar_collapsed || l.window_w < 1120.0f;
+    const bool want_rail = state.sidebar_collapsed ||
+                           (l.window_w < 1120.0f && !state.sidebar_force_expanded);
     l.sidebar_rail = want_rail;
 
     const float title_line = 34.0f * m.text_scale;

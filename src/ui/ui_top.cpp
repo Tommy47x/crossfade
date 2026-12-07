@@ -398,7 +398,10 @@ void draw_sidebar(AppState &state)
     const bool brand_hover = ImGui::IsItemHovered();
     const bool brand_click = ImGui::IsItemClicked();
     if (rail && brand_click)
+    {
         state.sidebar_collapsed = false;
+        state.sidebar_force_expanded = true;
+    }
 
     const float mark = 42.0f * m.layout_scale;
     const float mark_x = rail ? logo_pos.x + (avail_w - mark) * 0.5f : logo_pos.x + m.space_1;

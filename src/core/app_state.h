@@ -17,6 +17,9 @@ struct AppState
     // Current tab
     Tab current_tab = Tab::Home;
     bool sidebar_collapsed = false;
+    // Set when the user explicitly expands the rail on a narrow window, where
+    // the width heuristic would otherwise force the rail back on.
+    bool sidebar_force_expanded = false;
     // True when the window's bottom edge sits at the screen bottom. Used to
     // keep interactive controls out of shell/dock autohide input zones.
     bool window_at_screen_bottom = false;

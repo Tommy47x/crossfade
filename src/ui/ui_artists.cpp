@@ -1127,6 +1127,9 @@ void draw_artist_panel(AppState &state)
                 open_artist_view(state, a.browse_id, a.name);
             ImGui::PopID();
         }
+        // ui_media_card parks the cursor below the last card; the child needs
+        // one final item so its auto-size bounds account for that move.
+        ImGui::Dummy(ImVec2(1.0f, 1.0f));
         ImGui::EndChild();
     }
 

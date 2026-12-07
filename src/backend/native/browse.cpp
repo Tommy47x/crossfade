@@ -2871,6 +2871,74 @@ bool lyrics(const std::string &video_id, std::string &json, std::string &error)
 // Song "About" panel data: the player response already carries the video
 // details plus the watch microformat (views, publish date, category), so this
 // is the existing meta lookup with the extra fields kept.
+static void extract_watch_extras(const jsonv::Value &root, std::string &likes,
+                                 std::vector<std::string> &comments)
+{
+    std::function<void(const jsonv::Value &)> find_like = [&](const jsonv::Value &v) {
+        if (!likes.empty() || !v.is_object())
+            return;
+        const jsonv::Value &lc = v["likeCount"];
+        if (!lc.is_null() && lc.as_int() > 0)
+            likes = std::to_string(lc.as_int());
+        for (const auto &kv : v.members())
+            find_like(kv.second);
+    };
+    find_like(root);
+
+    std::string token;
+    std::function<void(const jsonv::Value &)> find_token = [&](const jsonv::Value &v) {
+        if (!token.empty() || !v.is_object())
+            return;
+        if (v["panelIdentifier"].as_string() == "comment-item-section")
+        {
+            std::function<void(const jsonv::Value &)> find_cont =
+                [&](const jsonv::Value &node) {
+                    if (!token.empty() || !node.is_object())
+                        return;
+                    const jsonv::Value &cc = node["continuationCommand"];
+                    if (!cc.is_null())
+                        token = cc.str("token");
+                    for (const auto &kv : node.members())
+                        find_cont(kv.second);
+                };
+            find_cont(v);
+        }
+        for (const auto &kv : v.members())
+            find_token(kv.second);
+    };
+    find_token(root);
+    if (token.empty())
+        return;
+
+    WebReply page;
+    std::string page_error;
+    if (!web_call("next", "\"continuation\":\"" + escape(token) + "\"", page,
+                  page_error))
+        return;
+
+    std::vector<const jsonv::Value *> threads;
+    util::collect_renderer(page.root, "commentThreadRenderer", threads);
+    for (const jsonv::Value *thread : threads)
+    {
+        if (comments.size() >= 5)
+            break;
+        const jsonv::Value &c = (*thread)["comment"]["commentRenderer"];
+        if (c.is_null())
+            continue;
+        const std::string author = trim(runs_text(c["authorText"]["runs"]));
+        const std::string text = trim(runs_text(c["contentText"]["runs"]));
+        if (text.empty())
+            continue;
+        const std::string likes_text = trim(runs_text(c["voteCount"]["runs"]));
+        const std::string when = trim(runs_text(c["publishedTimeText"]["runs"]));
+        std::string item = "{\"author\":\"" + escape(author) +
+                           "\",\"text\":\"" + escape(text) +
+                           "\",\"likes\":\"" + escape(likes_text) +
+                           "\",\"when\":\"" + escape(when) + "\"}";
+        comments.push_back(std::move(item));
+    }
+}
+
 bool song_about(const std::string &video_id, std::string &json, std::string &error)
 {
     if (video_id.size() != 11)
@@ -2878,91 +2946,26 @@ bool song_about(const std::string &video_id, std::string &json, std::string &err
         error = "Missing video_id";
         return false;
     }
-
-    // Start from the player/microformat reply (title, description, views).
     std::string meta;
     if (!fetch_meta(video_id, meta, error))
         return false;
 
-    // The watch-next page adds the like count and the top comments. It is
-    // best-effort: a music video may not expose either, and the panel still
-    // has the description.
     std::string likes;
     std::vector<std::string> comments;
-    WebReply next;
+    // The Music watch-next page carries the like count; the WEB page also has
+    // the comments continuation. Try both, best-effort.
+    WebReply music_next;
     std::string next_error;
-    if (web_call("next", "\"videoId\":\"" + escape(video_id) + "\"", next, next_error))
+    if (web_call("next", "\"videoId\":\"" + escape(video_id) + "\"", music_next,
+                 next_error))
+        extract_watch_extras(music_next.root, likes, comments);
+    if (likes.empty() || comments.empty())
     {
-        // Like count: the first positive `likeCount` integer anywhere in the
-        // payload (the segmented like/dislike button is the usual home).
-        std::function<void(const jsonv::Value &)> find_like = [&](const jsonv::Value &v) {
-            if (!likes.empty() || !v.is_object())
-                return;
-            const jsonv::Value &lc = v["likeCount"];
-            if (!lc.is_null() && lc.as_int() > 0)
-                likes = std::to_string(lc.as_int());
-            for (const auto &kv : v.members())
-                find_like(kv.second);
-        };
-        find_like(next.root);
-
-        // Comments continuation: the engagement panel carrying the comments
-        // usually holds the first continuation token in the reply.
-        std::string token;
-        std::function<void(const jsonv::Value &)> find_token = [&](const jsonv::Value &v) {
-            if (!token.empty() || !v.is_object())
-                return;
-            if (v["panelIdentifier"].as_string() == "comment-item-section")
-            {
-                std::function<void(const jsonv::Value &)> find_cont =
-                    [&](const jsonv::Value &node) {
-                        if (!token.empty() || !node.is_object())
-                            return;
-                        const jsonv::Value &cc = node["continuationCommand"];
-                        if (!cc.is_null())
-                            token = cc.str("token");
-                        for (const auto &kv : node.members())
-                            find_cont(kv.second);
-                    };
-                find_cont(v);
-            }
-            for (const auto &kv : v.members())
-                find_token(kv.second);
-        };
-        find_token(next.root);
-
-        if (!token.empty())
-        {
-            WebReply page;
-            std::string page_error;
-            if (web_call("next", "\"continuation\":\"" + escape(token) + "\"", page,
-                         page_error))
-            {
-                std::vector<const jsonv::Value *> threads;
-                util::collect_renderer(page.root, "commentThreadRenderer", threads);
-                for (const jsonv::Value *thread : threads)
-                {
-                    if (comments.size() >= 5)
-                        break;
-                    const jsonv::Value &c = (*thread)["comment"]["commentRenderer"];
-                    if (c.is_null())
-                        continue;
-                    const std::string author = trim(runs_text(c["authorText"]["runs"]));
-                    const std::string text = trim(runs_text(c["contentText"]["runs"]));
-                    if (text.empty())
-                        continue;
-                    const std::string likes_text =
-                        trim(runs_text(c["voteCount"]["runs"]));
-                    const std::string when =
-                        trim(runs_text(c["publishedTimeText"]["runs"]));
-                    std::string item = "{\"author\":\"" + escape(author) +
-                                       "\",\"text\":\"" + escape(text) +
-                                       "\",\"likes\":\"" + escape(likes_text) +
-                                       "\",\"when\":\"" + escape(when) + "\"}";
-                    comments.push_back(std::move(item));
-                }
-            }
-        }
+        std::string watch_json, watch_error, parse_error;
+        jsonv::Value watch_root;
+        if (watch_next(video_id, watch_json, watch_error) &&
+            jsonv::Value::parse(watch_json, watch_root, parse_error))
+            extract_watch_extras(watch_root, likes, comments);
     }
 
     std::string comments_json = "[";
@@ -2973,8 +2976,6 @@ bool song_about(const std::string &video_id, std::string &json, std::string &err
         comments_json += comments[i];
     }
     comments_json += "]";
-
-    // Splice the extras into the meta object.
     if (!meta.empty() && meta.back() == '}')
         meta.pop_back();
     meta += ",\"likes\":\"" + escape(likes) + "\",\"comments\":" + comments_json + "}";
