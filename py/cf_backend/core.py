@@ -346,7 +346,7 @@ def get_song_extras(video_id):
         'ignore_no_formats_error': True,
         'format': 'bestaudio/best',
         'extractor_args': {'youtube': {'comment_sort': ['top'],
-                                       'max_comments': ['30,5']}},
+                                       'max_comments': ['50,10']}},
     }
     if browser:
         opts['cookiesfrombrowser'] = (browser,)
@@ -357,7 +357,7 @@ def get_song_extras(video_id):
     except Exception as e:
         return {'error': str(e)[:200], 'kind': 'network'}
     comments = []
-    for c in (info.get('comments') or [])[:30]:
+    for c in (info.get('comments') or [])[:50]:
         comments.append({
             'id': c.get('id') or '',
             'parent': c.get('parent') or '',

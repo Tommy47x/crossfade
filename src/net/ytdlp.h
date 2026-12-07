@@ -298,6 +298,9 @@ struct SongAboutData
     std::string error;
 };
 SongAboutData backend_song_about(const std::string &video_id);
+// Slow part of the About card (yt-dlp): likes, upload date and comments.
+// Call it after backend_song_about so the description can render first.
+SongAboutData backend_song_extras(const std::string &video_id);
 
 // Parse the pairs out of a `playlist` backend response (ytmusicapi's
 // get_playlist JSON). Exposed separately so it can be unit-tested without a

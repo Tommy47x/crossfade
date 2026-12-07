@@ -3220,33 +3220,33 @@ SongAboutData backend_song_about(const std::string &video_id)
         if (!c.text.empty())
             out.comments.push_back(std::move(c));
     });
-    // The anonymous watch payload rarely carries the like count or comments;
-    // yt-dlp does. This uses the persistent Python backend when enabled and
-    // the disposable one-shot backend otherwise.
-    if (out.likes.empty() || out.comments.empty())
-    {
-        const std::string extra = send_command("song_extras " + video_id);
-        if (!extra.empty() && extra.find("\"error\"") == std::string::npos)
-        {
-            if (out.likes.empty())
-                out.likes = json_get_string(extra, "likes");
-            if (out.upload_date.empty())
-                out.upload_date = json_get_string(extra, "upload_date");
-            if (out.comments.empty())
-                for_each_json_object(extra, "comments", [&](const std::string &obj) {
-                    SongComment c;
-                    c.id = json_get_string(obj, "id");
-                    c.parent = json_get_string(obj, "parent");
-                    c.author = json_get_string(obj, "author");
-                    c.avatar = json_get_string(obj, "avatar");
-                    c.text = json_get_string(obj, "text");
-                    c.likes = json_get_string(obj, "likes");
-                    c.when = json_get_string(obj, "when");
-                    if (!c.text.empty())
-                        out.comments.push_back(std::move(c));
-                });
-        }
-    }
+    return out;
+}
+
+
+SongAboutData backend_song_extras(const std::string &video_id)
+{
+    SongAboutData out;
+    if (video_id.size() != 11)
+        return out;
+    const std::string extra = send_command("song_extras " + video_id);
+    if (extra.empty() || extra.find("\"error\"") != std::string::npos)
+        return out;
+    out.ok = true;
+    out.likes = json_get_string(extra, "likes");
+    out.upload_date = json_get_string(extra, "upload_date");
+    for_each_json_object(extra, "comments", [&](const std::string &obj) {
+        SongComment c;
+        c.id = json_get_string(obj, "id");
+        c.parent = json_get_string(obj, "parent");
+        c.author = json_get_string(obj, "author");
+        c.avatar = json_get_string(obj, "avatar");
+        c.text = json_get_string(obj, "text");
+        c.likes = json_get_string(obj, "likes");
+        c.when = json_get_string(obj, "when");
+        if (!c.text.empty())
+            out.comments.push_back(std::move(c));
+    });
     return out;
 }
 

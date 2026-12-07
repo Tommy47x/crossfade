@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <string>
 
@@ -168,6 +169,24 @@ void draw_song_about(AppState &state)
                         g_view.upload_date = data.upload_date;
                         g_view.comments = data.comments;
                     }
+                }
+                state.repaint_requested = true;
+
+                // Likes and comments need the slow yt-dlp pass; fetch them
+                // after the description is already on screen.
+                const SongAboutData extra = backend_song_extras(id);
+                if (!extra.ok)
+                    return;
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    if (epoch != g_epoch)
+                        return;
+                    if (!extra.likes.empty())
+                        g_view.likes = extra.likes;
+                    if (!extra.upload_date.empty())
+                        g_view.upload_date = extra.upload_date;
+                    if (!extra.comments.empty())
+                        g_view.comments = extra.comments;
                 }
                 state.repaint_requested = true;
             });
@@ -431,16 +450,28 @@ void draw_song_about(AppState &state)
         {
             ImGui::Dummy(ImVec2(0.0f, m.space_4));
             ui_section_header("Comments", nullptr);
-            const int total_comments = (int)view.comments.size();
-            const int shown = std::min(view.visible_comments, total_comments);
-            const float av = 30.0f * ls;
-            for (int ci = 0; ci < shown; ++ci)
+
+            std::vector<const SongComment *> tops;
+            std::map<std::string, std::vector<const SongComment *>> replies;
+            for (const SongComment &c : view.comments)
             {
-                const SongComment &c = view.comments[ci];
-                ImGui::PushID(ci);
-                const bool reply = !c.parent.empty() && c.parent != "root";
-                const float indent = reply ? 24.0f * ls : 0.0f;
-                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + indent);
+                if (c.parent.empty() || c.parent == "root")
+                    tops.push_back(&c);
+                else
+                    replies[c.parent].push_back(&c);
+            }
+            static std::map<std::string, int> s_reply_shown;
+            static uint64_t s_reply_epoch = 0;
+            if (s_reply_epoch != g_epoch)
+            {
+                s_reply_epoch = g_epoch;
+                s_reply_shown.clear();
+            }
+            const float av = 30.0f * ls;
+            int uid = 0;
+            auto draw_comment = [&](const SongComment &c, bool reply) {
+                ImGui::PushID(uid++);
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (reply ? 30.0f * ls : 0.0f));
                 const float cav = reply ? av * 0.72f : av;
                 const ImVec2 cp = ImGui::GetCursorScreenPos();
                 draw_cover(ImGui::GetWindowDrawList(), c.avatar, cp,
@@ -466,17 +497,41 @@ void draw_song_about(AppState &state)
                     ImGui::PopFont();
                 }
                 ImGui::EndGroup();
-                ImGui::Dummy(ImVec2(0.0f, m.space_3));
+                ImGui::Dummy(ImVec2(0.0f, m.space_2));
                 ImGui::PopID();
+            };
+
+            const int shown = std::min(view.visible_comments, (int)tops.size());
+            for (int i = 0; i < shown; ++i)
+            {
+                const SongComment &c = *tops[i];
+                draw_comment(c, false);
+                auto it = replies.find(c.id);
+                if (it == replies.end())
+                    continue;
+                int &rv = s_reply_shown[c.id];
+                if (rv == 0)
+                    rv = 2;
+                const int rn = std::min(rv, (int)it->second.size());
+                for (int r = 0; r < rn; ++r)
+                    draw_comment(*it->second[r], true);
+                if (rn < (int)it->second.size())
+                {
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 30.0f * ls);
+                    if (ui_ghost_button("Show more replies",
+                                        ImVec2(0.0f, m.control_h * 0.8f)))
+                    {
+                        rv += 3;
+                        state.repaint_requested = true;
+                    }
+                }
             }
-            // Fetch-more-as-you-scroll: once the bottom of the body is in
-            // view, reveal the next five comments from the fetched batch.
-            if (shown < total_comments &&
+            if (shown < (int)tops.size() &&
                 ImGui::GetScrollY() + ImGui::GetWindowHeight() >=
                     ImGui::GetScrollMaxY() - 24.0f)
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
-                g_view.visible_comments = std::min(total_comments, shown + 5);
+                g_view.visible_comments = std::min((int)tops.size(), shown + 5);
                 state.repaint_requested = true;
             }
         }
