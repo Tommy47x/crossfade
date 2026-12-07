@@ -5,6 +5,7 @@
 #include "texture.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ytdlp.h"
 #include "local_audio.h"
@@ -983,8 +984,8 @@ void draw_radio_panel(AppState &state)
         // Stagger from the first visible row. With the absolute index, a
         // scrolled station made every visible row wait out the full stagger
         // before appearing (see ui_reveal_base()).
-        const int reveal_base = ui_reveal_base(
-            ImGui::GetCursorScreenPos().y, ui_track_row_pitch(ui_elem("list_thumb", 46.0f)));
+        const float radio_pitch = ui_track_row_pitch(ui_elem("list_thumb", 46.0f));
+        const int reveal_base = ui_reveal_base(ImGui::GetCursorScreenPos().y, radio_pitch);
 
         // The seed-card intro gate only applies while the station is below the
         // fold. Returning to a station that is already scrolled down must show
@@ -999,6 +1000,8 @@ void draw_radio_panel(AppState &state)
             }
         }
 
+        auto kbd_list = ui_kbd::list_begin("radio_station", (int)tracks->size(),
+                                           radio_pitch, 1);
         for (int i = 0; i < (int)tracks->size(); ++i)
         {
             const Track &track = (*tracks)[i];

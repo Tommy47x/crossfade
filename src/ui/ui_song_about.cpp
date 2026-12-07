@@ -1,0 +1,519 @@
+// Song "About" dialog: a cover-tinted card with the track's YouTube Music
+// description, view count, publish date and category. Opened from the track
+// context menu (lists, bottom bar and immersive lyrics all share it).
+//
+// The metadata arrives asynchronously from the backend while the card is
+// already on screen, so long descriptions or a slow network never block the
+// menu click that opened it.
+
+#include "tasks.h"
+#include "ui.h"
+#include "ytdlp.h"
+#include "texture.h"
+#include "ui_backdrop.h"
+#include "ui_components.h"
+#include "ui_icons.h"
+#include "ui_theme.h"
+#include "power.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+
+namespace
+{
+struct AboutView
+{
+    Track track;
+    bool loading = false;
+    bool failed = false;
+    std::string error;
+    std::string description;
+    std::string view_count;
+    std::string publish_date;
+    std::string category;
+    std::string likes;
+    std::vector<SongComment> comments;
+    bool local = false;
+};
+
+std::mutex g_mutex;
+AboutView g_view;
+Track g_pending;
+bool g_has_pending = false;
+bool g_open = false;
+uint64_t g_epoch = 0;
+double g_opened_at = -1.0;
+
+std::string format_count(const std::string &raw)
+{
+    long long value = std::atoll(raw.c_str());
+    if (value <= 0)
+        return {};
+    char buf[48];
+    if (value >= 1000000000LL)
+        std::snprintf(buf, sizeof(buf), "%.1fB", value / 1000000000.0);
+    else if (value >= 1000000LL)
+        std::snprintf(buf, sizeof(buf), "%.1fM", value / 1000000.0);
+    else if (value >= 1000LL)
+        std::snprintf(buf, sizeof(buf), "%.1fK", value / 1000.0);
+    else
+        std::snprintf(buf, sizeof(buf), "%lld", value);
+    return buf;
+}
+
+void draw_cover(ImDrawList *dl, const std::string &url, ImVec2 pmin, ImVec2 pmax,
+                float rounding, float alpha)
+{
+    const ImVec4 surface = ui_c().surface_hover;
+    dl->AddRectFilled(pmin, pmax,
+                      ImGui::GetColorU32(ImVec4(surface.x, surface.y, surface.z, alpha)),
+                      rounding);
+    if (url.empty())
+        return;
+    const TextureInfo ti = texture_info(url);
+    if (!ti.id)
+        return;
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+    if (!cover_uv(ti, pmax.x - pmin.x, pmax.y - pmin.y, u0, v0, u1, v1))
+    {
+        u0 = v0 = 0.0f;
+        u1 = v1 = 1.0f;
+    }
+    dl->AddImageRounded((ImTextureID)(intptr_t)ti.id, pmin, pmax, ImVec2(u0, v0),
+                        ImVec2(u1, v1),
+                        IM_COL32(255, 255, 255, (int)(255.0f * alpha)), rounding);
+    dl->AddRect(pmin, pmax,
+                ui_with_alpha(IM_COL32(255, 255, 255, 255), 0.08f * alpha), rounding, 0,
+                1.0f);
+}
+
+void close_dialog()
+{
+    g_open = false;
+    ++g_epoch; // ignore an in-flight reply
+    ImGui::CloseCurrentPopup();
+}
+} // namespace
+
+void ui_song_about_request(const Track &track)
+{
+    g_pending = track;
+    g_has_pending = true;
+}
+
+void draw_song_about(AppState &state)
+{
+    if (!g_has_pending && !g_open)
+        return;
+
+    const UiMetrics &m = ui_m();
+    const float ls = m.layout_scale;
+
+    // Dedicated host: gives OpenPopup/BeginPopupModal a stable ID scope and
+    // guarantees the dialog sits above the panels, toasts and the immersive
+    // lyrics takeover.
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin("##SongAboutHost", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
+                     ImGuiWindowFlags_NoFocusOnAppearing |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImGui::PopStyleVar(2);
+
+    if (g_has_pending)
+    {
+        g_has_pending = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_view = AboutView{};
+            g_view.track = g_pending;
+            g_view.local = g_pending.id.rfind("local:", 0) == 0;
+            g_view.loading = !g_view.local && g_pending.id.size() == 11;
+        }
+        g_open = true;
+        g_opened_at = ImGui::GetTime();
+        ui_anim_request();
+        ImGui::OpenPopup("About this song###SongAbout");
+
+        if (g_pending.id.size() == 11)
+        {
+            const uint64_t epoch = ++g_epoch;
+            const std::string id = g_pending.id;
+            tasks::spawn([&state, id, epoch]() {
+                const SongAboutData data = backend_song_about(id);
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    if (epoch != g_epoch)
+                        return;
+                    g_view.loading = false;
+                    g_view.failed = !data.ok;
+                    g_view.error = data.error;
+                    if (data.ok)
+                    {
+                        g_view.description = data.description;
+                        g_view.view_count = data.view_count;
+                        g_view.publish_date = data.publish_date;
+                        g_view.category = data.category;
+                        g_view.likes = data.likes;
+                        g_view.comments = data.comments;
+                    }
+                }
+                state.repaint_requested = true;
+            });
+        }
+    }
+
+    const ImVec2 size(660.0f * ls, std::min(620.0f * ls, ImGui::GetIO().DisplaySize.y * 0.86f));
+    ImGui::SetNextWindowSize(size, ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, m.radius_lg);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ui_c().surface);
+    ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.62f));
+
+    const bool open = ImGui::BeginPopupModal("About this song###SongAbout", nullptr,
+                                             ImGuiWindowFlags_NoResize |
+                                                 ImGuiWindowFlags_NoMove |
+                                                 ImGuiWindowFlags_NoTitleBar |
+                                                 ImGuiWindowFlags_NoSavedSettings |
+                                                 ImGuiWindowFlags_NoScrollbar |
+                                                 ImGuiWindowFlags_NoScrollWithMouse);
+    if (!open)
+    {
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar(3);
+        ImGui::End();
+        return;
+    }
+
+    // Entrance: the whole card fades in over ~0.16 s.
+    float anim = 1.0f;
+    if (ui_animations_enabled() && g_opened_at >= 0.0)
+    {
+        const float t = (float)std::min(
+            1.0, (ImGui::GetTime() - g_opened_at) / ui_anim_duration(0.16));
+        anim = 1.0f - std::exp2(-10.0f * t); // expo-out
+        if (t < 1.0f)
+            ui_anim_request();
+    }
+
+    AboutView view;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        view = g_view;
+    }
+
+    const ImVec2 win_pos = ImGui::GetWindowPos();
+    const ImVec2 win_size = ImGui::GetWindowSize();
+    const ImVec2 win_max(win_pos.x + win_size.x, win_pos.y + win_size.y);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+
+    // Cover-blur backdrop, the same cached texture the hero card uses.
+    if (ui_animations_enabled() && anim < 0.999f)
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, anim);
+    if (!view.track.thumbnail_url.empty() && !power::low_power())
+    {
+        ui_hero_blur_request(view.track.thumbnail_url);
+        const GLuint blur = ui_hero_blur_texture(view.track.thumbnail_url);
+        int bw = 0, bh = 0;
+        if (blur && ui_hero_blur_size(view.track.thumbnail_url, bw, bh))
+        {
+            const TextureInfo info{blur, bw, bh};
+            float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+            const ImVec2 box(win_size.x, win_size.y);
+            if (!cover_uv(info, box.x, box.y, u0, v0, u1, v1))
+            {
+                u0 = v0 = 0.0f;
+                u1 = v1 = 1.0f;
+            }
+            dl->AddImageRounded((ImTextureID)(intptr_t)blur, win_pos, win_max,
+                                ImVec2(u0, v0), ImVec2(u1, v1),
+                                IM_COL32(255, 255, 255, 90), m.radius_lg);
+        }
+    }
+    // Dark scrim so the copy stays legible over any artwork, plus a faint
+    // accent wash from the top edge.
+    dl->AddRectFilled(win_pos, win_max, IM_COL32(10, 10, 13, 208), m.radius_lg);
+    dl->AddRectFilledMultiColor(
+        win_pos, ImVec2(win_max.x, win_pos.y + win_size.y * 0.55f),
+        ui_accent_u32(0.24f), ui_accent_u32(0.08f), 0, 0);
+    dl->AddLine(ImVec2(win_pos.x + m.radius_lg, win_pos.y + 1.0f),
+                ImVec2(win_max.x - m.radius_lg, win_pos.y + 1.0f),
+                ui_with_alpha(ui_accent_u32(1.0f), 0.55f), 1.0f);
+
+    const float pad = m.space_5;
+    const float art = 150.0f * ls;
+    const ImVec2 art_min(win_pos.x + pad, win_pos.y + pad);
+    const ImVec2 art_max(art_min.x + art, art_min.y + art);
+
+    // Soft accent glow behind the sleeve.
+    dl->AddCircleFilled(ImVec2((art_min.x + art_max.x) * 0.5f, (art_min.y + art_max.y) * 0.5f),
+                        art * 0.78f, ui_accent_u32(0.16f), 48);
+    draw_cover(dl, view.track.thumbnail_url, art_min, art_max, m.radius_md, anim);
+
+    // The sleeve opens the album.
+    ImGui::SetCursorScreenPos(art_min);
+    ImGui::InvisibleButton("##about_cover_hit", ImVec2(art, art));
+    const bool cover_click = ImGui::IsItemClicked();
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::SetTooltip("Open album");
+    }
+
+    const float text_x = art_max.x + m.space_5;
+    const float text_w = std::max(120.0f, win_max.x - pad - text_x);
+
+    float ty = win_pos.y + pad + 2.0f * ls;
+    const std::string title = view.track.title.empty() ? "Unknown Title" : view.track.title;
+    ui_push_medium(30.0f);
+    ImGui::SetCursorScreenPos(ImVec2(text_x, ty));
+    ImGui::InvisibleButton("##about_title_hit", ImVec2(text_w, 34.0f * m.text_scale));
+    const bool title_click = ImGui::IsItemClicked();
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::SetTooltip("Open album");
+    }
+    ImGui::SetCursorScreenPos(ImVec2(text_x, ty));
+    ImGui::PushTextWrapPos(text_x + text_w);
+    ImGui::TextColored(ui_c().text, "%s", title.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopFont();
+    ty = ImGui::GetItemRectMax().y + m.space_2;
+
+    ui_push_medium(20.0f);
+    ImGui::SetCursorScreenPos(ImVec2(text_x, ty));
+    ImGui::InvisibleButton("##about_artist_hit", ImVec2(text_w, 22.0f * m.text_scale));
+    const bool artist_click = ImGui::IsItemClicked();
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::SetTooltip("Open artist");
+    }
+    ImGui::SetCursorScreenPos(ImVec2(text_x, ty));
+    ImGui::TextColored(ui_c().text_muted, "%s", view.track.artist.c_str());
+    ImGui::PopFont();
+    ty = ImGui::GetItemRectMax().y + m.space_2;
+
+    const std::vector<std::string> header_names = split_artist_names(view.track.artist);
+    if (artist_click)
+    {
+        if (header_names.size() > 1)
+            ImGui::OpenPopup("##about_artist_pick");
+        else
+        {
+            Track t = view.track;
+            close_dialog();
+            if (state.lyrics_immersive)
+                state.lyrics_immersive = false;
+            open_artist_from_track(state, t);
+        }
+    }
+    if (cover_click || title_click)
+    {
+        Track t = view.track;
+        close_dialog();
+        if (state.lyrics_immersive)
+            state.lyrics_immersive = false;
+        open_album_from_track(state, t);
+    }
+
+    // Stats line: views · likes · published · category.
+    std::string stats;
+    const std::string views = format_count(view.view_count);
+    if (!views.empty())
+        stats = views + " views";
+    const std::string likes = format_count(view.likes);
+    if (!likes.empty())
+    {
+        if (!stats.empty())
+            stats += "  ·  ";
+        stats += likes + " likes";
+    }
+    if (!view.publish_date.empty())
+    {
+        if (!stats.empty())
+            stats += "  ·  ";
+        stats += view.publish_date;
+    }
+    if (!view.category.empty())
+    {
+        if (!stats.empty())
+            stats += "  ·  ";
+        stats += view.category;
+    }
+    if (!view.track.album.empty())
+    {
+        if (!stats.empty())
+            stats += "  ·  ";
+        stats += view.track.album;
+    }
+    ui_push_small();
+    ImGui::SetCursorScreenPos(ImVec2(text_x, ty));
+    ImGui::PushTextWrapPos(text_x + text_w);
+    ImGui::TextColored(ui_c().text_dim, "%s", stats.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopFont();
+    ty = ImGui::GetItemRectMax().y + m.space_3;
+
+    // Local files have no YouTube metadata; say so instead of an empty panel.
+    const float body_top = std::max(art_max.y, ty) + m.space_4;
+    const float body_bottom = win_max.y - 78.0f * ls;
+    ImGui::SetCursorScreenPos(ImVec2(win_pos.x + pad, body_top));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::BeginChild("##song_about_body", ImVec2(win_size.x - pad * 2.0f,
+                                                 std::max(80.0f * ls, body_bottom - body_top)),
+                      ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    smooth_scroll_child();
+    if (view.local)
+    {
+        ui_push_small();
+        ImGui::TextColored(ui_c().text_muted,
+                           "This is a local file, so there are no YouTube stats for it.");
+        ImGui::PopFont();
+    }
+    else if (view.loading)
+    {
+        ui_push_small();
+        ImGui::TextColored(ui_c().text_muted, "Reading the sleeve notes...");
+        ImGui::PopFont();
+    }
+    else if (view.failed)
+    {
+        ui_push_small();
+        ImGui::TextColored(ui_c().text_muted, "%s",
+                           view.error.empty() ? "Couldn't load song details."
+                                              : view.error.c_str());
+        ImGui::PopFont();
+    }
+    else
+    {
+        if (!view.description.empty())
+        {
+            ui_section_header("About");
+            ui_push_small();
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
+                                   ImGui::GetContentRegionAvail().x);
+            ImGui::TextColored(ui_c().text_muted, "%s", view.description.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopFont();
+        }
+        else
+        {
+            ui_push_small();
+            ImGui::TextColored(ui_c().text_muted, "No description for this track.");
+            ImGui::PopFont();
+        }
+
+        if (!view.comments.empty())
+        {
+            ImGui::Dummy(ImVec2(0.0f, m.space_4));
+            ui_section_header("Comments", nullptr);
+            for (const SongComment &c : view.comments)
+            {
+                ImGui::PushID(&c);
+                ui_push_small();
+                ImGui::TextColored(ui_c().text, "%s",
+                                   c.author.empty() ? "YouTube listener" : c.author.c_str());
+                ImGui::PopFont();
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
+                                       ImGui::GetContentRegionAvail().x);
+                ImGui::TextColored(ui_c().text_muted, "%s", c.text.c_str());
+                ImGui::PopTextWrapPos();
+                std::string meta = c.when;
+                if (!c.likes.empty() && c.likes != "0")
+                    meta += (meta.empty() ? "" : "  ·  ") + c.likes + " likes";
+                if (!meta.empty())
+                {
+                    ui_push_small();
+                    ImGui::TextColored(ui_c().text_dim, "%s", meta.c_str());
+                    ImGui::PopFont();
+                }
+                ImGui::Dummy(ImVec2(0.0f, m.space_3));
+                ImGui::PopID();
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    // Footer actions, using the same pill buttons as the artist page.
+    const float bh = m.control_h;
+    ImGui::SetCursorScreenPos(
+        ImVec2(win_pos.x + pad, win_max.y - bh - m.space_4));
+    if (!view.track.id.empty() || !view.track.artist_id.empty())
+    {
+        if (ui_pill_button("about_artist_btn", "View artist", UiIcon::Artist,
+                           ImGui::GetCursorScreenPos(), ImVec2(0.0f, bh), false, 1.0f,
+                           true))
+        {
+            Track t = view.track;
+            const std::vector<std::string> names = split_artist_names(t.artist);
+            if (names.size() > 1)
+            {
+                // Stay in the dialog and let the user pick the credit.
+                ImGui::OpenPopup("##about_artist_pick");
+            }
+            else
+            {
+                close_dialog();
+                if (state.lyrics_immersive)
+                    state.lyrics_immersive = false;
+                open_artist_from_track(state, t);
+            }
+        }
+        ImGui::SameLine(0.0f, m.space_2);
+    }
+    if (!view.track.album_id.empty() || !view.track.album.empty())
+    {
+        if (ui_pill_button("about_album_btn", "View album", UiIcon::Album,
+                           ImGui::GetCursorScreenPos(), ImVec2(0.0f, bh), false, 1.0f,
+                           true))
+        {
+            Track t = view.track;
+            close_dialog();
+            if (state.lyrics_immersive)
+                state.lyrics_immersive = false;
+            open_album_from_track(state, t);
+        }
+        ImGui::SameLine(0.0f, m.space_2);
+    }
+    if (view.track.id.size() == 11)
+    {
+        if (ui_pill_button("about_yt_btn", "YouTube", UiIcon::Expand,
+                           ImGui::GetCursorScreenPos(), ImVec2(0.0f, bh), false, 1.0f,
+                           true))
+            ui_open_external_url("https://www.youtube.com/watch?v=" + view.track.id);
+        ImGui::SameLine(0.0f, m.space_2);
+    }
+    if (ui_pill_button("about_done_btn", "Done", UiIcon::Check,
+                       ImGui::GetCursorScreenPos(), ImVec2(100.0f * ls, bh), true, 1.0f,
+                       true))
+        close_dialog();
+
+    ui_artist_picker_popup(state, "##about_artist_pick",
+                           split_artist_names(view.track.artist),
+                           view.track.artist_id);
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+        close_dialog();
+
+    if (ui_animations_enabled() && anim < 0.999f)
+        ImGui::PopStyleVar(); // alpha
+
+    ImGui::EndPopup();
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(3);
+    ImGui::End();
+}

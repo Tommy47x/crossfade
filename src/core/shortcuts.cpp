@@ -49,12 +49,39 @@ const std::vector<ShortcutDef> &build_defs()
         // ---- Panels --------------------------------------------------
         SC("toggle_lyrics", "Panels", "Toggle lyrics", SDLK_l, 0),
         SC("immersive_lyrics", "Panels", "Full-screen lyrics", SDLK_RETURN, 0),
+        // Enter is the vim "activate" key once a cursor exists, so the
+        // full-screen takeover also gets a non-conflicting binding.
+        SC("immersive_lyrics_alt", "Panels", "Full-screen lyrics (alt)", SDLK_l,
+           SHORTCUT_MOD_SHIFT),
         SC("toggle_video", "Panels", "Toggle music video", SDLK_v, 0),
         SC("video_theater", "Panels", "Video theater mode", SDLK_f, 0),
         SC("toggle_sidebar", "Panels", "Toggle sidebar", SDLK_s, 0),
         SC("queue", "Panels", "Open up-next queue", SDLK_q, 0),
         SC("party", "Panels", "Open party mode", SDLK_p, 0),
         SC("low_power", "Playback", "Toggle low power mode", SDLK_p, SHORTCUT_MOD_SHIFT),
+
+        // ---- Vim navigation (act on the focused row) -----------------
+        // These only fire while the vim cursor (Settings -> Shortcuts) is
+        // active and a track row has focus, so they never shadow the plain
+        // shortcuts above.
+        SC("row_like", "Vim navigation", "Focused row: like / unlike", SDLK_f,
+           SHORTCUT_MOD_SHIFT),
+        SC("row_queue", "Vim navigation", "Focused row: add to queue", SDLK_e, 0),
+        SC("row_playlist", "Vim navigation", "Focused row: add to playlist", SDLK_a, 0),
+        SC("row_radio", "Vim navigation", "Focused row: start radio", SDLK_r, 0),
+        SC("row_album", "Vim navigation", "Focused row: view album", SDLK_o, 0),
+        SC("row_artist", "Vim navigation", "Focused row: view artist", SDLK_o,
+           SHORTCUT_MOD_SHIFT),
+        SC("row_copy", "Vim navigation", "Focused row: copy link", SDLK_y, 0),
+        SC("row_download", "Vim navigation", "Focused row: download", SDLK_d, 0),
+        SC("row_delete", "Vim navigation", "Focused row: delete", SDLK_d,
+           SHORTCUT_MOD_SHIFT),
+        SC("row_select", "Vim navigation", "Focused row: select", SDLK_x, 0),
+        SC("row_move_down", "Vim navigation", "Focused row: move down", SDLK_j,
+           SHORTCUT_MOD_SHIFT),
+        SC("row_move_up", "Vim navigation", "Focused row: move up", SDLK_k,
+           SHORTCUT_MOD_SHIFT),
+        SC("row_menu", "Vim navigation", "Focused row: menu", SDLK_m, 0),
 
         // ---- Developer -----------------------------------------------
         SC("backend_debug", "Developer", "Backend debug window", SDLK_F2, 0),

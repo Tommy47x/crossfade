@@ -3,6 +3,7 @@
 #include "ui.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_notify.h"
 #include "ui_theme.h"
 #include "ytdlp.h"
@@ -493,8 +494,10 @@ void draw_youtube_panel(AppState &state)
             {
                 const double reveal_start = ui_anim_track_list_reveal("yt_playlist", *tracks);
                 const float row_pitch = ui_track_row_pitch(ui_elem("list_thumb", 44.0f));
+                auto kbd_list = ui_kbd::list_begin("youtube_tracks", count, row_pitch, 1);
                 ImGuiListClipper clipper;
                 clipper.Begin(count, row_pitch);
+                ui_kbd::list_include(clipper);
                 while (clipper.Step())
                 for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
                 {

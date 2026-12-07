@@ -264,8 +264,13 @@ void update_accent(const Settings &settings)
         base = ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
     }
 
-    g_accent = base;
-    g_accent_hover = accent_mix_white(base, 0.18f);
-    g_accent_active = accent_mix_white(base, 0.32f);
-    g_accent_text = accent_mix_white(base, 0.45f);
+    accent_set_base(base);
+}
+
+void accent_set_base(const ImVec4 &base)
+{
+    g_accent = ImVec4(base.x, base.y, base.z, 1.0f);
+    g_accent_hover = accent_mix_white(g_accent, 0.18f);
+    g_accent_active = accent_mix_white(g_accent, 0.32f);
+    g_accent_text = accent_mix_white(g_accent, 0.45f);
 }

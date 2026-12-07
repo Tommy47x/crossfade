@@ -16,6 +16,10 @@ struct Settings;
 // ui.h. Safe to call from the main loop when the day rolls over.
 void update_accent(const Settings &settings);
 
+// Set the accent directly from an RGB colour (used by the "accent follows the
+// cover" option). Derives the hover/active/text variants like update_accent.
+void accent_set_base(const ImVec4 &base);
+
 // Parse/serialise the "#rrggbb" form used by P100_ACCENT and settings.json.
 bool accent_parse_hex(const char *text, ImVec4 &out);
 std::string accent_to_hex(const ImVec4 &color);

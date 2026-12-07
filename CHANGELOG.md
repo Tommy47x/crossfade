@@ -2,6 +2,43 @@
 
 All notable changes to crossfade are documented here.
 
+## Unreleased
+
+### Vim-style keyboard navigation
+
+- Settings → Shortcuts has a new **Vim-style navigation** switch (off by
+  default). It adds a visible keyboard cursor: `j`/`k` move through track
+  rows, card grids and the sidebar, `h`/`l` move between columns and panes,
+  `Enter` plays or opens the focused item, `gg`/`G` jump to the ends,
+  `Ctrl+D`/`Ctrl+U` move half a page and `Tab`/`Shift+Tab` cycle the sidebar,
+  content and bottom bar. `Ctrl+1`…`Ctrl+9` jump straight to a tab.
+- Focused track rows get single-key actions (`f` like, `e` queue, `a` add to
+  playlist, `r` radio, `o` album, `Shift+O` artist, `y` copy link, `d`
+  download, `Shift+D` delete, `x` select, `m` menu), all rebindable in the
+  shortcut editor. Context menus and combo boxes keep using ImGui's arrow-key
+  navigation, and text fields keep normal typing.
+- **Hint mode** (`f`) labels every visible control, row and card with a short
+  key sequence, Vimium-style; typing the label clicks it and `Esc` cancels.
+  Over 26 targets the labels automatically become two letters.
+- **Command palette** (`:`): `home`, `downloads`, `search <query>`, `play`,
+  `pause`, `next`, `like`, `lyrics`, `theme`, `vim`, and the rest of the tabs.
+- **Settings, lyrics and editing:** settings rails/toggles/sliders/text fields
+  and combo boxes are reachable by keyboard (`h`/`l` adjusts a focused slider),
+  lyric lines can be focused and seeked with `Enter`, `Shift+J`/`Shift+K`
+  reorders queue and playlist rows, and `Shift+V` starts a visual range
+  selection.
+- The mode is disabled in Studio so songwriting keeps its own single-letter
+  editing keys. `Shift+L` is the new full-screen lyrics binding while vim
+  navigation is on (Enter activates the cursor). Like moved to `Shift+F` so
+  `f` can be the Vimium hint key.
+
+### Shortcuts
+
+- Modifier shortcuts are compared correctly again: SDL's modifier bits are
+  converted to the shortcut table's mask instead of being compared directly.
+  Bindings such as `Ctrl+F`, `Ctrl+←/→`, `Shift+←/→` and `Shift+P` work as
+  documented, and rebinding a modifier combination stores the right mask.
+
 ## 0.7.1 - 2026-12-04
 
 ### Search

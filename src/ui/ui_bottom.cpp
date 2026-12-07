@@ -3,6 +3,7 @@
 #include "ui_backdrop.h"
 #include "ui_icons.h"
 #include "ui_components.h"
+#include "ui_kbd.h"
 #include "ui_layout.h"
 #include "ui_theme.h"
 #include "mpvplayer.h"
@@ -77,9 +78,10 @@ static void draw_round_control(AppState &state, const char *id, UiIcon icon, flo
 {
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton(id, ImVec2(size, size));
-    const bool hovered = ImGui::IsItemHovered();
+    const ui_kbd::ItemResult kb = ui_kbd::item(size * 0.5f);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
     const bool pressed = ImGui::IsItemActive();
-    const bool clicked = ImGui::IsItemClicked();
+    const bool clicked = ImGui::IsItemClicked() || kb.activated;
 
     ui_prune_hover_map(g_control_hover);
     float &hover_t = g_control_hover[ImGui::GetItemID()];
@@ -646,13 +648,15 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         }
         ImGui::SetCursorScreenPos(ImVec2(info_x, artist_y));
         ImGui::InvisibleButton("##bottom_artist_link", ImVec2(std::max(1.0f, artist_w), artist_line));
+        const std::vector<std::string> artist_names = split_artist_names(s_cur_artist);
+        const bool multi_artist = artist_names.size() > 1;
         const bool artist_hovered = !display_track.id.empty() &&
                                     !display_track.artist.empty() && ImGui::IsItemHovered();
         const bool artist_clicked = artist_hovered && ImGui::IsItemClicked();
         if (artist_hovered)
         {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            ImGui::SetTooltip("Open artist");
+            ImGui::SetTooltip(multi_artist ? "Choose artist" : "Open artist");
         }
 
         dl->AddText(g_ui_fonts.medium, title_base * m.text_scale,
@@ -675,9 +679,13 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         {
             if (title_clicked)
                 open_album_from_track(state, display_track);
+            else if (artist_names.size() > 1)
+                ImGui::OpenPopup("##bottom_artist_pick");
             else
                 open_artist_from_track(state, display_track);
         }
+        ui_artist_picker_popup(state, "##bottom_artist_pick", artist_names,
+                               display_track.artist_id);
 
         float heart_x = info_x + text_w + m.space_2;
         heart_x = std::min(heart_x, info_x + info_w - heart_size);

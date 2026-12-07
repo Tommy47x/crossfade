@@ -105,6 +105,12 @@ bool start_backend();
 bool backend_is_guest();
 // Whether start_backend() also launches the play/prefetch workers.
 void set_optional_backends_enabled(bool enabled);
+// Spawn (or, when false, never spawn) the Python helper processes. Off means
+// no Python process, pipes or reader threads at all; every command must be
+// answered by the native backend. Applied by start_backend(), so callers must
+// set it before starting (or restart) the backend.
+void set_python_backend_enabled(bool enabled);
+bool python_backend_enabled();
 // While parked, commands fail fast instead of waiting for a backend that is
 // intentionally not running yet.
 void set_backend_deferred(bool deferred);
@@ -267,6 +273,28 @@ bool backend_move_playlist_item(const std::string &playlist_id,
 std::vector<std::pair<std::string, std::string>> backend_playlist_items(
     const std::string &playlist_id);
 
+// Extra metadata for the song "About" panel. Blocking; call from a worker.
+struct SongComment
+{
+    std::string author;
+    std::string text;
+    std::string likes;
+    std::string when;
+};
+
+struct SongAboutData
+{
+    bool ok = false;
+    std::string description;
+    std::string view_count;   // raw digits, e.g. "1234567"
+    std::string publish_date; // "YYYY-MM-DD"
+    std::string category;
+    std::string likes;        // raw digits, empty when not exposed
+    std::vector<SongComment> comments;
+    std::string error;
+};
+SongAboutData backend_song_about(const std::string &video_id);
+
 // Parse the pairs out of a `playlist` backend response (ytmusicapi's
 // get_playlist JSON). Exposed separately so it can be unit-tested without a
 // live backend: the response nests artists/album/thumbnails before
@@ -325,6 +353,16 @@ struct ArtistAlbum
     std::string type;
 };
 
+struct ArtistInfo;
+
+struct ArtistSummary
+{
+    std::string browse_id;
+    std::string name;
+    std::string thumbnail_url;
+    std::string subscribers;
+};
+
 struct ArtistInfo
 {
     std::string browse_id;
@@ -336,14 +374,8 @@ struct ArtistInfo
     std::vector<Track> songs;
     std::string songs_browse_id; // full songs shelf (pass to artist_songs)
     std::vector<ArtistAlbum> albums;
-};
-
-struct ArtistSummary
-{
-    std::string browse_id;
-    std::string name;
-    std::string thumbnail_url;
-    std::string subscribers;
+    // "Fans might also like" (YouTube Music's related artists).
+    std::vector<ArtistSummary> related;
 };
 
 struct AlbumSummary

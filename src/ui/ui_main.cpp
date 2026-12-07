@@ -4,6 +4,7 @@
 #include "ui_backdrop.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_layout.h"
 #include "ui_theme.h"
 #include "mpvplayer.h"
@@ -36,10 +37,6 @@ static TrackListPtr source_for_tab(AppState &state)
         // the live vector keeps feeding playback order.
         if (state.history_view)
             return state.history_view;
-        return alias_of(state.playback_history);
-    case Tab::Smart:
-        if (state.smart_view)
-            return state.smart_view;
         return alias_of(state.playback_history);
     default:
         return nullptr;
@@ -103,8 +100,9 @@ static bool search_chip(const char *label, bool active, float width = 0.0f)
 
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##search_chip", ImVec2(width, h));
-    const bool hovered = ImGui::IsItemHovered();
-    const bool clicked = ImGui::IsItemClicked();
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
+    const bool clicked = ImGui::IsItemClicked() || kb.activated;
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 pmax(pos.x + width, pos.y + h);
@@ -383,6 +381,8 @@ static void draw_search_album_grid(AppState &state)
     cols = std::min(cols, 6);
     const float col_w = (available - gap * (cols - 1)) / cols;
     const float art = std::min(col_w, 210.0f * m.layout_scale);
+    auto kbd_grid = ui_kbd::list_begin("search_albums", (int)results->size(),
+                                       art + 96.0f * m.layout_scale, cols);
 
     for (int i = 0; i < (int)results->size(); ++i)
     {
@@ -398,7 +398,8 @@ static void draw_search_album_grid(AppState &state)
         if (!album.year.empty())
             meta += (meta.empty() ? "" : "  ·  ") + album.year;
         MediaCardResult r = ui_media_card("##search_album", album.title, meta,
-                                          album.thumbnail_url, col_w, art, false, false);
+                                          album.thumbnail_url, col_w, art, false, false,
+                                          1.0f, i);
         if (r.clicked && !r.double_clicked)
             open_album_view(state, album.browse_id);
         if (r.right_clicked)
@@ -442,6 +443,8 @@ static void draw_search_artist_grid(AppState &state)
     cols = std::min(cols, 6);
     const float col_w = (available - gap * (cols - 1)) / cols;
     const float art = std::min(col_w, 190.0f * m.layout_scale);
+    auto kbd_grid = ui_kbd::list_begin("search_artists", (int)results->size(),
+                                       art + 96.0f * m.layout_scale, cols);
 
     for (int i = 0; i < (int)results->size(); ++i)
     {
@@ -455,7 +458,8 @@ static void draw_search_artist_grid(AppState &state)
         ImGui::PushID(i);
         MediaCardResult r = ui_media_card("##search_artist", artist.name,
                                           artist.subscribers.empty() ? "Artist" : artist.subscribers,
-                                          artist.thumbnail_url, col_w, art, true, false);
+                                          artist.thumbnail_url, col_w, art, true, false,
+                                          1.0f, i);
         if (r.clicked && !r.double_clicked)
             open_artist_view(state, artist.browse_id, artist.name);
         if (r.right_clicked)
@@ -500,6 +504,8 @@ static void draw_search_playlist_grid(AppState &state)
     cols = std::min(cols, 6);
     const float col_w = (available - gap * (cols - 1)) / cols;
     const float art = std::min(col_w, 210.0f * m.layout_scale);
+    auto kbd_grid = ui_kbd::list_begin("search_playlists", (int)matches.size(),
+                                       art + 96.0f * m.layout_scale, cols);
 
     for (int n = 0; n < (int)matches.size(); ++n)
     {
@@ -516,7 +522,8 @@ static void draw_search_playlist_grid(AppState &state)
         const std::string total = ui_format_duration(ui_tracks_duration(pl.tracks));
         if (!total.empty())
             meta += "  \xC2\xB7  " + total;
-        MediaCardResult r = ui_media_card("##search_playlist", pl.name, meta, "", col_w, art, false, false);
+        MediaCardResult r = ui_media_card("##search_playlist", pl.name, meta, "", col_w, art,
+                                          false, false, 1.0f, n);
         if (r.clicked && !r.double_clicked)
         {
             ui_invalidate_forward(state);
@@ -935,8 +942,6 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
         section = "Liked Songs";
     else if (history)
         section = "Recently Played";
-    else if (state.current_tab == Tab::Smart)
-        section = state.smart_mode == 0 ? "On Repeat" : "Recently Played";
 
     int count = tracks ? (int)tracks->size() : 0;
     if (home_search && state.search_filter == 1)
@@ -993,35 +998,6 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
         ImGui::PopStyleVar();
         ImGui::PopID();
         return;
-    }
-
-    if (state.current_tab == Tab::Smart)
-    {
-        // Segmented view switcher: rebuild the frozen snapshot on switch so
-        // the click lands on the list the user asked for.
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
-        const float seg_w = 150.0f * m.layout_scale;
-        if (state.smart_mode == 0 ? ui_primary_button("On Repeat", ImVec2(seg_w, m.control_h))
-                                  : ui_ghost_button("On Repeat", ImVec2(seg_w, m.control_h)))
-        {
-            if (state.smart_mode != 0)
-            {
-                state.smart_mode = 0;
-                build_smart_view(state);
-            }
-        }
-        ImGui::SameLine(0.0f, m.space_2);
-        if (state.smart_mode == 1 ? ui_primary_button("Recently Played", ImVec2(seg_w, m.control_h))
-                                  : ui_ghost_button("Recently Played", ImVec2(seg_w, m.control_h)))
-        {
-            if (state.smart_mode != 1)
-            {
-                state.smart_mode = 1;
-                build_smart_view(state);
-            }
-        }
-        ImGui::Dummy(ImVec2(0.0f, m.space_3));
-        ImGui::PopStyleVar();
     }
 
     if (home_search)
@@ -1345,8 +1321,14 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
 
     std::string pending_delete_id;
     const float start_y = ImGui::GetCursorPosY();
+    std::string kbd_list_id = "tracks_";
+    kbd_list_id += std::to_string((int)state.current_tab);
+    if (is_local_search_list(state))
+        kbd_list_id += "_search";
+    auto kbd_list = ui_kbd::list_begin(kbd_list_id.c_str(), count, pitch, 1);
     ImGuiListClipper clipper;
     clipper.Begin(count, pitch);
+    ui_kbd::list_include(clipper);
     while (clipper.Step())
     {
         ImGui::SetCursorPosY(start_y + clipper.DisplayStart * pitch);
@@ -1801,6 +1783,11 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
 
+    // Deferred playlist context-menu actions (sidebar and Playlists tab) run
+    // in this window so rename/export popups share its ID scope.
+    ui_playlist_context_tick(state);
+    ui_artist_open_tick(state);
+
     // While a video is on screen it owns the main area, not the whole body: a
     // docked lyrics panel keeps its place beside the picture, so a music video
     // and its lyrics can be watched together. Theater mode still takes the
@@ -1842,7 +1829,9 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
             if (layout.lyrics_open && layout.lyrics_docked)
             {
                 ImGui::SetCursorPos(ImVec2(layout.body_size.x - lyrics_w, 0.0f));
+                ui_kbd::scope_begin("lyrics");
                 draw_lyrics_panel(state, player, layout.lyrics_w, layout.body_size.y);
+                ui_kbd::scope_end();
             }
         }
         ImGui::End();
@@ -1970,12 +1959,16 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
         if (lyrics_only)
         {
             ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
+            ui_kbd::scope_begin("lyrics");
             draw_lyrics_panel(state, player, layout.body_size.x, layout.body_size.y);
+            ui_kbd::scope_end();
         }
         else
         {
             ImGui::SetCursorPos(ImVec2(layout.body_size.x - lyrics_w, 0.0f));
+            ui_kbd::scope_begin("lyrics");
             draw_lyrics_panel(state, player, layout.lyrics_w, layout.body_size.y);
+            ui_kbd::scope_end();
         }
     }
 

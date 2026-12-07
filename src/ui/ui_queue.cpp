@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_layout.h"
 #include "ui_theme.h"
 
@@ -47,8 +48,12 @@ void draw_queue_panel(AppState &state)
         ui_anim_track_list_reveal("queue", state.play_queue, (uint64_t)(uintptr_t)&state.play_queue);
 
     const float start_y = ImGui::GetCursorPosY();
+    auto kbd_list = ui_kbd::list_begin("queue", count, pitch, 1);
     ImGuiListClipper clipper;
     clipper.Begin(count, pitch);
+    ui_kbd::list_include(clipper);
+    int pending_move_from = -1;
+    int pending_move_to = -1;
     while (clipper.Step())
     {
         ImGui::SetCursorPosY(start_y + clipper.DisplayStart * pitch);
@@ -68,9 +73,24 @@ void draw_queue_panel(AppState &state)
             TrackRowResult row = ui_track_row(state, track, i, opt);
             if (row.drop_received)
                 queue_move(state, row.drag_from, row.drop_to);
-            if (row.double_clicked || (row.clicked && ui_touch_tap_recent()))
+            if (row.move_by != 0)
+            {
+                const int to = i + row.move_by;
+                if (to >= 0 && to < count)
+                {
+                    pending_move_from = i;
+                    pending_move_to = to;
+                }
+            }
+            if (row.double_clicked || row.activated ||
+                (row.clicked && ui_touch_tap_recent()))
                 state.queue_play_index = i;
         }
+    }
+    if (pending_move_from >= 0)
+    {
+        queue_move(state, pending_move_from, pending_move_to);
+        ui_kbd::row_clicked(pending_move_to);
     }
 
     ImGui::Dummy(ImVec2(0.0f, m.space_4));

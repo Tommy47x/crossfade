@@ -47,11 +47,6 @@ struct AppState
     // entered, so a click's move-to-front doesn't reshuffle the visible list
     // mid-visit. Refreshed on the next tab (re-)entry.
     std::shared_ptr<const std::vector<Track>> history_view;
-    // Smart playlists ("On Repeat" / "Recently Played"): computed from play
-    // counts / play log when the tab is entered, same frozen-snapshot idiom
-    // as history_view. smart_mode: 0 = On Repeat, 1 = Recently Played.
-    std::shared_ptr<const std::vector<Track>> smart_view;
-    int smart_mode = 0;
     // Albums the user explicitly saved. Main-thread only; persisted
     // immediately whenever the list changes.
     std::vector<SavedAlbum> saved_albums;
@@ -192,6 +187,8 @@ struct AppState
     std::string artist_thumbnail_url;
     std::vector<Track> artist_songs;
     std::vector<SavedAlbum> artist_albums;
+    // YouTube Music's "Fans might also like" shelf for this artist.
+    std::vector<SavedArtist> artist_related;
     std::string artist_songs_browse_id;
     bool artist_songs_loading = false;
     bool artist_songs_has_more = false;
@@ -524,6 +521,9 @@ struct AppState
     bool podcast_search_loading = false;
     bool podcast_search_dirty = false;
     bool auth_refresh_requested = false;
+    // Settings toggled the Python backend on/off: stop or start the helper
+    // processes on the next loop tick (never from the UI thread).
+    bool backend_restart_requested = false;
     // Sign-in helper state (Settings -> YouTube Music). The helper runs as a
     // detached child and writes login-result.txt; the UI polls that and
     // login.log so a webview window can stay open without blocking the loop.

@@ -34,7 +34,6 @@ const char *playlist_source_name(PlaylistSource source)
     case PlaylistSource::PODCAST: return "podcast";
     case PlaylistSource::HISTORY: return "history";
     case PlaylistSource::STATS: return "stats";
-    case PlaylistSource::SMART: return "smart";
     case PlaylistSource::YOUTUBE_PLAYLIST: return "youtube_playlist";
     case PlaylistSource::STUDIO: return "studio";
     }
@@ -48,7 +47,7 @@ PlaylistSource playlist_source_from_name(const std::string &name)
                              PlaylistSource::LIKED, PlaylistSource::PLAYLIST,
                              PlaylistSource::ALBUM, PlaylistSource::ARTIST,
                              PlaylistSource::PODCAST, PlaylistSource::HISTORY,
-                             PlaylistSource::STATS, PlaylistSource::SMART,
+                             PlaylistSource::STATS,
                              PlaylistSource::YOUTUBE_PLAYLIST,
                              PlaylistSource::STUDIO})
     {

@@ -159,6 +159,10 @@ extern bool g_video_follow_track;
 
 void show_notification(const std::string &title, const std::string &body,
                        const std::string &icon_path = "");
+#ifndef P100_WINDOWS
+// Stop the notification worker before libnotify is torn down.
+void stop_notifications();
+#endif
 
 // ---- Background workers (app_workers.cpp) ----
 void cover_sweep_worker(std::vector<Track> tracks);

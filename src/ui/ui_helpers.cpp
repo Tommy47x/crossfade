@@ -11,11 +11,84 @@
 #include <SDL.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <cmath>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+std::vector<std::string> split_artist_names(const std::string &artist)
+{
+    std::vector<std::string> out;
+    auto push = [&](size_t a, size_t b) {
+        while (a < b && std::isspace((unsigned char)artist[a]))
+            ++a;
+        while (b > a && std::isspace((unsigned char)artist[b - 1]))
+            --b;
+        if (b <= a)
+            return;
+        std::string name = artist.substr(a, b - a);
+        if (std::find(out.begin(), out.end(), name) == out.end())
+            out.push_back(std::move(name));
+    };
+    // Separators used by YouTube Music credits: commas/semicolons, " & ",
+    // "feat."/"ft."/"featuring", "with", and the " x " collab form. The
+    // spaces around "&" and "x" keep names like "Charli xcx" intact.
+    auto lower_at = [&](size_t i) {
+        return (char)std::tolower((unsigned char)artist[i]);
+    };
+    auto matches = [&](size_t i, const char *word) {
+        size_t n = std::strlen(word);
+        if (i + n > artist.size())
+            return false;
+        for (size_t k = 0; k < n; ++k)
+            if (lower_at(i + k) != word[k])
+                return false;
+        return true;
+    };
+    size_t start = 0;
+    for (size_t i = 0; i < artist.size(); ++i)
+    {
+        const char c = artist[i];
+        if (c == ',' || c == ';')
+        {
+            push(start, i);
+            start = i + 1;
+            continue;
+        }
+        auto at_word = [&](const char *word, size_t &skip) {
+            if (!matches(i, word))
+                return false;
+            const size_t end = i + std::strlen(word);
+            const bool left_ok = i > 0 && std::isspace((unsigned char)artist[i - 1]);
+            const bool right_ok = end < artist.size() &&
+                                  (std::isspace((unsigned char)artist[end]) ||
+                                   artist[end] == '.');
+            if (!left_ok || !right_ok)
+                return false;
+            skip = end;
+            return true;
+        };
+        size_t skip = 0;
+        if (at_word("&", skip) || at_word("x", skip) || at_word("with", skip) ||
+            at_word("feat.", skip) || at_word("feat", skip) || at_word("ft.", skip) ||
+            at_word("ft", skip) || at_word("featuring", skip))
+        {
+            push(start, i);
+            start = skip;
+            while (start < artist.size() &&
+                   (std::isspace((unsigned char)artist[start]) || artist[start] == '.'))
+                ++start;
+            i = start > 0 ? start - 1 : 0;
+        }
+    }
+    push(start, artist.size());
+    if (out.empty())
+        out.push_back(artist);
+    return out;
+}
 
 // Open a URL in the user's browser (song pages, links copied from a track).
 bool ui_open_external_url(const std::string &url)
@@ -218,81 +291,6 @@ std::string local_track_url(const AppState &state, const std::string &id)
     return "";
 }
 
-void build_smart_view(AppState &state)
-{
-    ensure_local_tracks_loaded(state);
-    // Track metadata comes from the play log (title/artist/thumbnail per
-    // play event); play counts only know ids. Newest entry per id wins.
-    std::unordered_map<std::string, const PlayEvent *> meta;
-    meta.reserve(state.play_log.size());
-    for (const PlayEvent &ev : state.play_log)
-        meta.emplace(ev.id, &ev); // log is newest-first: first hit is newest
-
-    std::vector<Track> out;
-    if (state.smart_mode == 0)
-    {
-        // On Repeat: most-played tracks, all time, top 50.
-        std::vector<std::pair<int, const PlayEvent *>> ranked;
-        ranked.reserve(meta.size());
-        for (const auto &[id, ev] : meta)
-        {
-            int plays = 1;
-            auto it = state.play_counts.find(id);
-            if (it != state.play_counts.end() && it->second > 0)
-                plays = it->second;
-            ranked.emplace_back(plays, ev);
-        }
-        std::sort(ranked.begin(), ranked.end(),
-                  [](const auto &a, const auto &b) { return a.first > b.first; });
-        for (const auto &[plays, ev] : ranked)
-        {
-            if ((int)out.size() >= 50)
-                break;
-            Track t;
-            t.id = ev->id;
-            t.title = ev->title;
-            t.artist = ev->artist;
-            t.thumbnail_url = ev->thumbnail_url;
-            if (ev->id.rfind("local:", 0) == 0)
-            {
-                t.url = local_track_url(state, ev->id);
-                if (t.url.empty())
-                    continue; // local file no longer indexed
-            }
-            else
-                t.url = "https://www.youtube.com/watch?v=" + ev->id;
-            out.push_back(std::move(t));
-        }
-    }
-    else
-    {
-        // Recently Played: most recent distinct tracks, top 100.
-        std::unordered_set<std::string> seen;
-        for (const PlayEvent &ev : state.play_log)
-        {
-            if ((int)out.size() >= 100)
-                break;
-            if (!seen.insert(ev.id).second)
-                continue;
-            Track t;
-            t.id = ev.id;
-            t.title = ev.title;
-            t.artist = ev.artist;
-            t.thumbnail_url = ev.thumbnail_url;
-            if (ev.id.rfind("local:", 0) == 0)
-            {
-                t.url = local_track_url(state, ev.id);
-                if (t.url.empty())
-                    continue; // local file no longer indexed
-            }
-            else
-                t.url = "https://www.youtube.com/watch?v=" + ev.id;
-            out.push_back(std::move(t));
-        }
-    }
-    state.smart_view = std::make_shared<const std::vector<Track>>(std::move(out));
-}
-
 // ----------------------------------------------------------------------
 // Playlist source helper. Returns an immutable snapshot; network-fed
 // lists are shared_ptrs swapped atomically by worker threads, and
@@ -322,7 +320,6 @@ PlaylistSource playlist_source_for_tab(Tab tab)
     case Tab::Podcasts: return PlaylistSource::PODCAST;
     case Tab::Settings: return PlaylistSource::HOME;
     case Tab::YouTube: return PlaylistSource::YOUTUBE_PLAYLIST;
-    case Tab::Smart: return PlaylistSource::SMART;
     case Tab::Party: return PlaylistSource::HOME;
     case Tab::Studio: return PlaylistSource::STUDIO;
     }
@@ -366,10 +363,6 @@ TrackListPtr get_playlist(const AppState &state)
         return alias_of(state.playback_history);
     case PlaylistSource::STATS:
         return alias_of(state.stats.tracks);
-    case PlaylistSource::SMART:
-        if (state.smart_view)
-            return state.smart_view;
-        return alias_of(state.playback_history);
     default:
         return nullptr;
     }

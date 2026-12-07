@@ -29,7 +29,9 @@ bool search_all(const std::string &query, int limit, std::string &json,
                 std::string &error);
 bool library_playlists(std::string &json, std::string &error);
 bool lyrics(const std::string &video_id, std::string &json, std::string &error);
-
+// Song "About" data: description, view count, publish date and category from
+// the same player/microformat response as the meta lookup.
+bool song_about(const std::string &video_id, std::string &json, std::string &error);
 // Speculative prefetch: resolve several ids concurrently on the native path.
 // Produces the Python reply's bare [{"id","url"}] array.
 bool prefetch_urls(const std::vector<std::string> &video_ids, std::string &json,

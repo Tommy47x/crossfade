@@ -770,7 +770,15 @@ bool fetch_meta(const std::string &video_id, std::string &json, std::string &err
            "\",\"artist\":\"" + json_escape(author) +
            "\",\"durationSec\":" + std::to_string(length) +
            ",\"videoType\":\"" + json_escape(vd.str("musicVideoType")) +
-           "\",\"thumbUrl\":\"" + json_escape(thumb) + "\"}";
+           "\",\"thumbUrl\":\"" + json_escape(thumb) + "\"" +
+           ",\"description\":\"" + json_escape(vd.str("shortDescription")) + "\"" +
+           ",\"viewCount\":\"" +
+           json_escape(root["microformat"]["playerMicroformatRenderer"].str("viewCount")) +
+           "\",\"publishDate\":\"" +
+           json_escape(root["microformat"]["playerMicroformatRenderer"].str("publishDate")) +
+           "\",\"category\":\"" +
+           json_escape(root["microformat"]["playerMicroformatRenderer"].str("category")) +
+           "\"}";
     record(trace);
     return true;
 }
