@@ -54,6 +54,7 @@ size_t g_seen_comments = 0;
 double g_comments_start = -1.0;
 double g_typing_start = -1.0;
 double g_body_start = -1.0;
+double g_desc_start = -1.0;
 bool g_closing = false;
 double g_close_start = -1.0;
 double g_opened_at = -1.0;
@@ -163,6 +164,7 @@ void draw_song_about(AppState &state)
             g_comments_start = -1.0;
             g_typing_start = -1.0;
             g_body_start = -1.0;
+            g_desc_start = -1.0;
         }
         g_open = true;
         g_opened_at = ImGui::GetTime();
@@ -505,13 +507,32 @@ void draw_song_about(AppState &state)
         if (!view.description.empty())
         {
             ui_section_header("About");
+            if (g_desc_start < 0.0)
+                g_desc_start = ImGui::GetTime();
+            const std::string &full = view.description;
+            const double dur =
+                std::max(0.45, std::min(3.5, (double)full.size() / 120.0));
+            const float dt = (float)std::min(
+                1.0, (ImGui::GetTime() - g_desc_start) / dur);
+            size_t n = (size_t)((double)full.size() * dt);
+            while (n < full.size() && ((unsigned char)full[n] & 0xC0) == 0x80)
+                ++n;
+            std::string shown = full.substr(0, n);
+            const bool typing = dt < 1.0f;
+            if (typing)
+            {
+                shown += "\xE2\x96\x8C"; // caret
+                ui_anim_request();
+                state.repaint_requested = true;
+            }
             ui_push_small();
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
                                    ImGui::GetContentRegionAvail().x);
-            ImGui::TextColored(ui_c().text_muted, "%s", view.description.c_str());
+            ImGui::TextColored(ui_c().text_muted, "%s", shown.c_str());
             ImGui::PopTextWrapPos();
             ImGui::PopFont();
-            ui_draw_text_links(view.description);
+            if (!typing)
+                ui_draw_text_links(full);
         }
         else
         {

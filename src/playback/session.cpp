@@ -92,7 +92,7 @@ std::string session_json(const AppState &state, double position, int volume)
         << "\"position\":" << position << ","
         << "\"volume\":" << volume << ","
         << "\"playing\":" << (state.playing ? "true" : "false") << ","
-        << "\"search_query\":\"" << esc(state.search_buffer) << "\""
+        << "\"search_query\":\"\""
         << "}";
     return out.str();
 }

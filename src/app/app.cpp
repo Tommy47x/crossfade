@@ -1273,6 +1273,10 @@ int app_run(int argc, char **argv)
     {
         const auto &r = g_state.session_restore;
         g_state.current_playlist_source = playlist_source_from_name(r.source);
+        // A search is a transient view, not a place to return to: always land
+        // on Home instead of replaying the last query.
+        if (g_state.current_playlist_source == PlaylistSource::SEARCH)
+            g_state.current_playlist_source = PlaylistSource::HOME;
     if (g_state.current_playlist_source == PlaylistSource::PLAYLIST && !r.playlist_name.empty())
     {
         for (int i = 0; i < (int)g_state.playlists.size(); ++i)
@@ -1282,8 +1286,7 @@ int app_run(int argc, char **argv)
                 break;
             }
     }
-        if (!r.search_query.empty())
-            strncpy(g_state.search_buffer, r.search_query.c_str(), sizeof(g_state.search_buffer) - 1);
+        g_state.search_buffer[0] = '\0';
         g_state.current_title = r.track_title;
         g_state.current_artist = r.track_artist;
         g_state.current_thumbnail_url = r.track_thumbnail;

@@ -2,7 +2,7 @@
 
 All notable changes to crossfade are documented here.
 
-## Unreleased
+## 0.7.2 - 2026-12-07
 
 ### Vim-style keyboard navigation
 
