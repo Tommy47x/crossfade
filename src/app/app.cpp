@@ -802,6 +802,25 @@ static void apply_cover_accent(AppState &state)
             target = ImVec4(cover.r, cover.g, cover.b, 1.0f);
             have = true;
         }
+        // During an automatic crossfade the incoming cover is already
+        // published, so blending the two dominant colours over the same
+        // 34-66% window as the backdrop keeps the accent moving with the
+        // audio instead of snapping at the hand-off.
+        if (have && state.crossfade_active && state.crossfade_seconds > 0.15f &&
+            !state.crossfade_from_track.thumbnail_url.empty())
+        {
+            const TextureColor from =
+                texture_dominant_color(state.crossfade_from_track.thumbnail_url);
+            if (from.ready && from.valid)
+            {
+                float t = (state.crossfade_progress - 0.34f) / 0.32f;
+                t = std::max(0.0f, std::min(1.0f, t));
+                t = t * t * (3.0f - 2.0f * t); // smoothstep
+                target.x = from.r + (cover.r - from.r) * t;
+                target.y = from.g + (cover.g - from.g) * t;
+                target.z = from.b + (cover.b - from.b) * t;
+            }
+        }
     }
     if (!have)
     {
