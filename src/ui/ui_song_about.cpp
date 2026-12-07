@@ -504,6 +504,9 @@ void draw_song_about(AppState &state)
     }
     else
     {
+        // The comments line waits for the About copy to finish typing (and the
+        // body fade to settle) so it is never pushed down mid-reveal.
+        bool desc_typing = false;
         if (!view.description.empty())
         {
             ui_section_header("About");
@@ -519,6 +522,7 @@ void draw_song_about(AppState &state)
                 ++n;
             std::string shown = full.substr(0, n);
             const bool typing = dt < 1.0f;
+            desc_typing = typing;
             if (typing)
             {
                 shown += "\xE2\x96\x8C"; // caret
@@ -541,31 +545,40 @@ void draw_song_about(AppState &state)
             ImGui::PopFont();
         }
 
-        if (view.extras_loading)
+        if (view.extras_loading && !desc_typing && body_t >= 0.999f)
         {
             ImGui::Dummy(ImVec2(0.0f, m.space_3));
-            if (g_typing_start < 0.0)
-                g_typing_start = ImGui::GetTime();
-            const std::string msg = "Loading comments and likes";
-            const double elapsed = ImGui::GetTime() - g_typing_start;
-            const int n = (int)std::min((double)msg.size(), elapsed * 24.0);
-            std::string shown = msg.substr(0, (size_t)std::max(0, n));
-            if (n < (int)msg.size())
-                shown += "|";
-            else
+            // Start typing only once the line is actually on screen, so the
+            // reveal is there to be seen instead of finishing off-stage.
+            const ImVec2 line_pos = ImGui::GetCursorScreenPos();
+            const bool line_visible = ImGui::IsRectVisible(
+                line_pos, ImVec2(line_pos.x + ImGui::GetContentRegionAvail().x,
+                                 line_pos.y + ImGui::GetTextLineHeight() * 1.4f));
+            if (line_visible)
             {
-                const int dots = 1 + ((int)(elapsed * 2.5) % 3);
-                shown += std::string((size_t)dots, '.');
-            }
-            ui_push_small();
-            ImGui::TextColored(ImVec4(ui_c().text_muted.x, ui_c().text_muted.y,
-                                      ui_c().text_muted.z, 0.95f),
-                               "%s", shown.c_str());
-            ImGui::PopFont();
-            if (ui_animations_enabled())
-            {
-                ui_anim_request();
-                state.repaint_requested = true;
+                if (g_typing_start < 0.0)
+                    g_typing_start = ImGui::GetTime();
+                const std::string msg = "Loading comments and likes";
+                const double elapsed = ImGui::GetTime() - g_typing_start;
+                const int n = (int)std::min((double)msg.size(), elapsed * 24.0);
+                std::string shown = msg.substr(0, (size_t)std::max(0, n));
+                if (n < (int)msg.size())
+                    shown += "|";
+                else
+                {
+                    const int dots = 1 + ((int)(elapsed * 2.5) % 3);
+                    shown += std::string((size_t)dots, '.');
+                }
+                ui_push_small();
+                ImGui::TextColored(ImVec4(ui_c().text_muted.x, ui_c().text_muted.y,
+                                          ui_c().text_muted.z, 0.95f),
+                                   "%s", shown.c_str());
+                ImGui::PopFont();
+                if (ui_animations_enabled())
+                {
+                    ui_anim_request();
+                    state.repaint_requested = true;
+                }
             }
         }
         if (!view.comments.empty())

@@ -4,6 +4,47 @@ All notable changes to crossfade are documented here.
 
 ## 0.7.2 - 2026-12-07
 
+### Song About
+
+- Track rows have **About this song**: it opens instantly with the cover,
+  description, views and publish date, then fills in likes, upload date and
+  comments (with avatars and nested replies) as they arrive. The card types its
+  description out letter by letter, counts the views/likes up, staggers the
+  comments in, and fades/slides both ways; click outside or press Esc to
+  dismiss.
+- Comments load as threads: two replies per thread with **Show more replies**,
+  and five more threads as you scroll. The "Loading comments and likes" line
+  waits until the About copy has finished typing and only starts typing once
+  it is actually on screen.
+
+### Artist page
+
+- Bios get **Read more**/**Show less**, links in bios and About text are
+  clickable, and **Fans also like** shows related artists as cards.
+- A **Stickiness** card draws after the popular songs, animating in like the
+  listening stats.
+
+### Playback and theme
+
+- Settings → Appearance has **Accent follows the cover**. The accent eases to a
+  new cover over ~0.7 s and blends between both covers across an automatic
+  crossfade instead of flashing.
+- Settings → Playback has **Skip silence**.
+- The playlist sidebar can duplicate a playlist or send it to YouTube Music,
+  and its right-click menu is shared with the playlist view.
+
+### Backend and session
+
+- The native backend answers first; the Python backend is only started for
+  commands the native path cannot serve (persistent when enabled, otherwise a
+  disposable one-shot process).
+- Session restore always lands on Home instead of replaying the last search,
+  and the search query is no longer persisted.
+
+### Windows
+
+- Immersive visuals react to the audio, and word-timed lyrics are cached.
+
 ### Vim-style keyboard navigation
 
 - Settings → Shortcuts has a new **Vim-style navigation** switch (off by
