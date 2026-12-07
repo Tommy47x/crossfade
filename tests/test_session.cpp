@@ -108,6 +108,37 @@ int main()
     check(minimal.session_restore.track_title == "Old", "minimal title");
     check(minimal.session_restore.volume == -1, "minimal volume default");
 
+    // save_session must create the parent directory without turning the file
+    // path itself into one. Windows paths use '\', and the old '/'-only split
+    // ran mkdir() on session.json, leaving a directory that made every save
+    // fail silently. save_session only touches the mpv accessor, which this
+    // translation unit stubs above.
+    {
+        AppState save_state;
+        save_state.current_track_id = "save1";
+        alignas(MpvPlayer) static unsigned char storage[sizeof(MpvPlayer)];
+        const MpvPlayer &fake_player = *reinterpret_cast<const MpvPlayer *>(storage);
+
+        fs::remove(root / "session.json", ec);
+        save_session(save_state, fake_player, 55);
+        check(fs::is_regular_file(root / "session.json"),
+              "save_session writes a regular file");
+
+        AppState saved;
+        load_session(saved);
+        check(saved.session_restore_pending, "saved session reloads");
+        check(saved.session_restore.volume == 55, "saved volume reloads");
+
+        // A directory left where the file belongs (older Windows builds) is
+        // cleared by the next save.
+        fs::remove(root / "session.json", ec);
+        fs::create_directory(root / "session.json", ec);
+        save_session(save_state, fake_player, 60);
+        check(fs::is_regular_file(root / "session.json"),
+              "stray session.json directory is repaired");
+        fs::remove(root / "session.json", ec);
+    }
+
     // Podcast show cache round-trip: header + episode list (titles with
     // quotes/newlines must survive the JSON escape/parse pair).
     PodcastDetails pod;

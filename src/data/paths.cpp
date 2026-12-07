@@ -126,6 +126,14 @@ std::string p100_config_path(const std::string &leaf)
     return (fs::path(p100_config_dir()) / leaf).string();
 }
 
+void p100_ensure_parent_dir(const std::string &file_path)
+{
+    std::error_code ec;
+    const fs::path parent = fs::path(file_path).parent_path();
+    if (!parent.empty())
+        fs::create_directories(parent, ec);
+}
+
 std::string p100_share_dir()
 {
     std::string override_dir = env_string("P100_SHARE_DIR");

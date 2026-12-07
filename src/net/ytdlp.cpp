@@ -3541,6 +3541,27 @@ bool fetch_lyrics(const std::string &video_id, Lyrics &out)
     return parse_lyrics_json(response, out);
 }
 
+bool native_word_lyrics_available()
+{
+    return native_backend_enabled() && native::http_available();
+}
+
+bool fetch_word_lyrics(const std::string &video_id, Lyrics &out)
+{
+    if (!native_word_lyrics_available())
+        return false;
+    std::string json;
+    std::string error;
+    if (!native::word_lyrics(video_id, json, error))
+        return false;
+    if (!parse_lyrics_json(json, out))
+        return false;
+    for (const RichLyricLine &line : out.rich)
+        if (!line.words.empty())
+            return true;
+    return false;
+}
+
 // ---- Studio: waveform + beat analysis ---------------------------------
 // The backend decodes with ffmpeg and writes a compact text pyramid so the
 // C++ side never needs a JSON array parser. Format:

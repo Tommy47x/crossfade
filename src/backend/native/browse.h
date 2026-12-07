@@ -29,6 +29,8 @@ bool search_all(const std::string &query, int limit, std::string &json,
                 std::string &error);
 bool library_playlists(std::string &json, std::string &error);
 bool lyrics(const std::string &video_id, std::string &json, std::string &error);
+// Unison-only probe that succeeds only when the payload has word timings.
+bool word_lyrics(const std::string &video_id, std::string &json, std::string &error);
 
 // Speculative prefetch: resolve several ids concurrently on the native path.
 // Produces the Python reply's bare [{"id","url"}] array.

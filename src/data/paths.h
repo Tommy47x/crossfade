@@ -22,6 +22,11 @@ std::string p100_config_dir();
 bool p100_ensure_config_dir();
 std::string p100_config_path(const std::string &leaf);
 
+// Create the parent directory of a file path. Splitting on '/' is wrong on
+// Windows (paths are built with '\' there), which once turned session.json
+// into a directory and stopped the session from ever being saved.
+void p100_ensure_parent_dir(const std::string &file_path);
+
 // Read-only app files: backend scripts and assets/fonts. Resolves the
 // installed layout (<prefix>/share/p100), the dev tree, and $P100_SHARE_DIR.
 std::string p100_share_dir();

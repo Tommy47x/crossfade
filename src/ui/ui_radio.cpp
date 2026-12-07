@@ -327,8 +327,7 @@ static void save_radio_cache(const Track &seed, int plays, const std::vector<Tra
         return;
 
     const std::string path = radio_cache_path();
-    const std::string dir = path.substr(0, path.rfind('/'));
-    mkdir(dir.c_str(), 0755);
+    p100_ensure_parent_dir(path);
 
     std::ofstream out(path);
     if (!out)

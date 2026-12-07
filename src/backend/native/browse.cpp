@@ -2510,7 +2510,9 @@ std::string translate_payload(const std::string &payload)
 std::string unison_lyrics(const std::string &video_id, const std::string &title,
                           const std::string &artist, int duration)
 {
-    if (video_id.empty() || title.empty())
+    // Title/artist/duration are hints; the lookup key is the video id. Keep
+    // working when only the id is known (cache upgrades probe by id alone).
+    if (video_id.empty())
         return {};
     std::string url = "https://unison.betterlyrics.org/lyrics?v=" + url_encode(video_id) +
                       "&song=" + url_encode(clean_song_title(title)) +
@@ -2671,6 +2673,26 @@ bool lyrics(const std::string &video_id, std::string &json, std::string &error)
         return true;
     }
     json = translate_payload(plain);
+    return true;
+}
+
+// Word/syllable-timed lyrics only (Unison TTML). Used to upgrade caches that
+// were filled by the line-level providers; returns false when Unison has no
+// per-word timing so the caller keeps what it already has.
+bool word_lyrics(const std::string &video_id, std::string &json, std::string &error)
+{
+    if (video_id.size() != 11)
+    {
+        error = "Missing video_id";
+        return false;
+    }
+    std::string payload = unison_lyrics(video_id, "", "", 0);
+    if (payload.empty() || payload.find("\"words\":") == std::string::npos)
+    {
+        error = "No word-timed lyrics";
+        return false;
+    }
+    json = std::move(payload);
     return true;
 }
 

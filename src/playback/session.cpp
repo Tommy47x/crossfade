@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -105,9 +106,14 @@ void save_session(const AppState &state, const MpvPlayer &player, int volume_ove
     if (state.current_track_id.empty())
         return;
 
-    std::string path = session_file_path();
-    std::string dir = path.substr(0, path.rfind('/'));
-    mkdir(dir.c_str(), 0755);
+    const std::string path = session_file_path();
+    std::error_code ec;
+    // Older Windows builds split the parent on '/', found nothing, and ran
+    // mkdir() on the file path itself: session.json became a directory and
+    // every save failed silently. Clear that empty directory out.
+    if (std::filesystem::is_directory(path, ec))
+        std::filesystem::remove(path, ec);
+    p100_ensure_parent_dir(path);
 
     const int volume = volume_override >= 0
                            ? volume_override
@@ -122,7 +128,11 @@ void save_session(const AppState &state, const MpvPlayer &player, int volume_ove
 
 void load_session(AppState &state)
 {
-    std::ifstream in(session_file_path());
+    const std::string path = session_file_path();
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec))
+        return; // damaged by an older build; the next save recreates the file
+    std::ifstream in(path);
     if (!in.good())
         return;
     std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
