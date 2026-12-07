@@ -202,6 +202,9 @@ void search_suggest_and_update(const std::string &query, int expect_id);
 void load_lyrics_worker(std::string track_id, int expect_seq);
 // Warm the lyrics cache for upcoming queue rows without touching the panel.
 void prefetch_lyrics(const std::vector<std::string> &track_ids);
+// One-time background pass: probe Unison for word/syllable timings on every
+// cached line-level lyric and replace the cache entry when it has them.
+void upgrade_word_timed_lyrics();
 
 // ---- Touch / wheel input (app_input.cpp) ----
 void reset_wheel_scroll();

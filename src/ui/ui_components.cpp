@@ -522,14 +522,45 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
         ImGui::SetItemDefaultFocus();
 
     if (menu_row("Play next", UiIcon::Next))
-        queue_add_next(state, track);
+    {
+        if (queue_add_next(state, track))
+            ui_notify(UiNotifyType::Success, "Play next",
+                      track.title.empty() ? "Added to the queue."
+                                          : track.title + " will play next.",
+                      3.0f);
+        else
+            ui_notify(UiNotifyType::Info, "Already in queue",
+                      track.title.empty() ? "This song is already in the queue."
+                                          : track.title + " is already in the queue.",
+                      3.0f);
+        ImGui::CloseCurrentPopup();
+    }
     if (menu_row("Add to queue", UiIcon::Queue))
-        queue_add_end(state, track);
+    {
+        if (queue_add_end(state, track))
+            ui_notify(UiNotifyType::Success, "Added to queue",
+                      track.title.empty() ? "Added to the queue."
+                                          : track.title + " added to the queue.",
+                      3.0f);
+        else
+            ui_notify(UiNotifyType::Info, "Already in queue",
+                      track.title.empty() ? "This song is already in the queue."
+                                          : track.title + " is already in the queue.",
+                      3.0f);
+        ImGui::CloseCurrentPopup();
+    }
     {
         auto qit = std::find_if(state.play_queue.begin(), state.play_queue.end(),
                                 [&](const Track &t) { return t.id == track.id; });
         if (qit != state.play_queue.end() && menu_row("Remove from queue", UiIcon::Close))
+        {
             queue_remove_at(state, (int)(qit - state.play_queue.begin()));
+            ui_notify(UiNotifyType::Success, "Removed from queue",
+                      track.title.empty() ? "Removed from the queue."
+                                          : track.title + " removed from the queue.",
+                      3.0f);
+            ImGui::CloseCurrentPopup();
+        }
     }
 
     if (!local && menu_row("Start Radio", UiIcon::Radio))

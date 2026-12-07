@@ -80,7 +80,9 @@ int main()
     check(restored.session_restore.position > 123.24 &&
               restored.session_restore.position < 123.26, "round-trip position");
     check(restored.session_restore.playing, "round-trip playing");
-    check(restored.session_restore.search_query == "search query", "round-trip search");
+    // Search is a transient view, not a place to return to: the query is not
+    // written to the session, so a restart lands on Home.
+    check(restored.session_restore.search_query.empty(), "search query not persisted");
     check(restored.album_browse_id == "ALB1", "round-trip album hint");
     check(restored.album_title == "Album", "round-trip album title");
     check(restored.artist_browse_id == "ART1", "round-trip artist hint");
@@ -107,6 +109,37 @@ int main()
     check(minimal.session_restore.track_id == "old", "minimal id");
     check(minimal.session_restore.track_title == "Old", "minimal title");
     check(minimal.session_restore.volume == -1, "minimal volume default");
+
+    // save_session must create the parent directory without turning the file
+    // path itself into one. Windows paths use '\', and the old '/'-only split
+    // ran mkdir() on session.json, leaving a directory that made every save
+    // fail silently. save_session only touches the mpv accessor, which this
+    // translation unit stubs above.
+    {
+        AppState save_state;
+        save_state.current_track_id = "save1";
+        alignas(MpvPlayer) static unsigned char storage[sizeof(MpvPlayer)];
+        const MpvPlayer &fake_player = *reinterpret_cast<const MpvPlayer *>(storage);
+
+        fs::remove(root / "session.json", ec);
+        save_session(save_state, fake_player, 55);
+        check(fs::is_regular_file(root / "session.json"),
+              "save_session writes a regular file");
+
+        AppState saved;
+        load_session(saved);
+        check(saved.session_restore_pending, "saved session reloads");
+        check(saved.session_restore.volume == 55, "saved volume reloads");
+
+        // A directory left where the file belongs (older Windows builds) is
+        // cleared by the next save.
+        fs::remove(root / "session.json", ec);
+        fs::create_directory(root / "session.json", ec);
+        save_session(save_state, fake_player, 60);
+        check(fs::is_regular_file(root / "session.json"),
+              "stray session.json directory is repaired");
+        fs::remove(root / "session.json", ec);
+    }
 
     // Podcast show cache round-trip: header + episode list (titles with
     // quotes/newlines must survive the JSON escape/parse pair).

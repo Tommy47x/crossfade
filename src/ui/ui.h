@@ -134,8 +134,10 @@ void start_radio_from_track(AppState &state, const Track &seed);
 std::string queue_file_path();
 void save_play_queue(const std::vector<Track> &tracks);
 std::vector<Track> load_play_queue();
-void queue_add_next(AppState &state, const Track &track);
-void queue_add_end(AppState &state, const Track &track);
+// Queue inserts are idempotent: a song already in the queue is not added a
+// second time. Returns true when the track was actually inserted.
+bool queue_add_next(AppState &state, const Track &track);
+bool queue_add_end(AppState &state, const Track &track);
 void queue_remove_at(AppState &state, int index);
 void queue_move(AppState &state, int from, int to);
 void queue_clear(AppState &state);
@@ -369,6 +371,18 @@ struct UiPageAnim
     }
 };
 bool is_ui_animating();
+// Staggered entrance for custom-drawn library rows (playlists, chips-like
+// lists). The caller draws with ImDrawList, so alpha/dx are returned and
+// applied to the colours and position. `start` is the list reveal timestamp
+// (ui_anim_list_reveal); rows snap in from the left and overshoot a hair.
+struct UiEntrance
+{
+    float alpha = 1.0f;
+    float dx = 0.0f;
+    bool animating = false;
+};
+UiEntrance ui_entrance(double start, int index, float delay_step = 0.03f,
+                       float base_delay = 0.05f, float slide_x = 32.0f);
 // Page-epoch: bumped on tab switch / search reset. Panels compare their
 // stored epoch against this to decide whether to replay their entrance.
 uint64_t ui_page_epoch();

@@ -1503,6 +1503,18 @@ int app_run(int argc, char **argv)
             start_download_metadata_repair(g_state,
                                            backend_running() && !power::low_power());
         }
+        // One-time upgrade of line-synced lyrics caches to word/syllable
+        // timings when Unison has them; the normal cache hit path never
+        // revisits a track.
+        static bool lyrics_upgrade_started = false;
+        if (!lyrics_upgrade_started &&
+            backend_boot_state.load(std::memory_order_acquire) != 0 &&
+            backend_running() && native_word_lyrics_available() &&
+            !power::low_power())
+        {
+            lyrics_upgrade_started = true;
+            upgrade_word_timed_lyrics();
+        }
 #ifndef P100_WINDOWS
         while (g_main_context_iteration(g_main_context_default(), FALSE))
         {

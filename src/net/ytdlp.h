@@ -548,6 +548,11 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out);
 // On success `out.ok` is set (and maybe `out.none`). Returns false when the
 // backend could not be reached or reported an error.
 bool fetch_lyrics(const std::string &video_id, Lyrics &out);
+// Unison-only probe for word/syllable timings; used to upgrade line-synced
+// caches without re-running the whole provider cascade.
+bool fetch_word_lyrics(const std::string &video_id, Lyrics &out);
+// True when native word-timed lookups can run (native backend + TLS).
+bool native_word_lyrics_available();
 
 // Look up a previously downloaded file without triggering a download.
 std::string find_cached_audio_path(const std::string &video_id);
