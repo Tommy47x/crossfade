@@ -277,6 +277,7 @@ std::vector<std::pair<std::string, std::string>> backend_playlist_items(
 struct SongComment
 {
     std::string author;
+    std::string avatar;
     std::string text;
     std::string likes;
     std::string when;
@@ -290,6 +291,7 @@ struct SongAboutData
     std::string publish_date; // "YYYY-MM-DD"
     std::string category;
     std::string likes;        // raw digits, empty when not exposed
+    std::string upload_date;  // YYYYMMDD fallback
     std::vector<SongComment> comments;
     std::string error;
 };

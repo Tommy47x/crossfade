@@ -35,7 +35,9 @@ struct AboutView
     std::string view_count;
     std::string publish_date;
     std::string category;
+    std::string upload_date;
     std::string likes;
+    int visible_comments = 5;
     std::vector<SongComment> comments;
     bool local = false;
 };
@@ -136,6 +138,7 @@ void draw_song_about(AppState &state)
             g_view.track = g_pending;
             g_view.local = g_pending.id.rfind("local:", 0) == 0;
             g_view.loading = !g_view.local && g_pending.id.size() == 11;
+            g_view.visible_comments = 5;
         }
         g_open = true;
         g_opened_at = ImGui::GetTime();
@@ -162,6 +165,7 @@ void draw_song_about(AppState &state)
                         g_view.publish_date = data.publish_date;
                         g_view.category = data.category;
                         g_view.likes = data.likes;
+                        g_view.upload_date = data.upload_date;
                         g_view.comments = data.comments;
                     }
                 }
@@ -286,9 +290,10 @@ void draw_song_about(AppState &state)
         ImGui::SetTooltip("Open album");
     }
     ImGui::SetCursorScreenPos(ImVec2(text_x, ty));
-    ImGui::PushTextWrapPos(text_x + text_w);
-    ImGui::TextColored(ui_c().text, "%s", title.c_str());
-    ImGui::PopTextWrapPos();
+    const std::string title_draw = ui_ellipsize(g_ui_fonts.medium, 30.0f, title, text_w);
+    ImGui::TextColored(ui_c().text, "%s", title_draw.c_str());
+    if (ImGui::IsItemHovered() && title_draw != title)
+        ImGui::SetTooltip("%s", title.c_str());
     ImGui::PopFont();
     ty = ImGui::GetItemRectMax().y + m.space_2;
 
@@ -334,6 +339,10 @@ void draw_song_about(AppState &state)
     const std::string views = format_count(view.view_count);
     if (!views.empty())
         stats = views + " views";
+    std::string uploaded = view.publish_date;
+    if (uploaded.empty() && view.upload_date.size() == 8)
+        uploaded = view.upload_date.substr(0, 4) + "-" + view.upload_date.substr(4, 2) +
+                   "-" + view.upload_date.substr(6, 2);
     const std::string likes = format_count(view.likes);
     if (!likes.empty())
     {
@@ -341,11 +350,11 @@ void draw_song_about(AppState &state)
             stats += "  ·  ";
         stats += likes + " likes";
     }
-    if (!view.publish_date.empty())
+    if (!uploaded.empty())
     {
         if (!stats.empty())
             stats += "  ·  ";
-        stats += view.publish_date;
+        stats += "Uploaded " + uploaded;
     }
     if (!view.category.empty())
     {
@@ -421,9 +430,19 @@ void draw_song_about(AppState &state)
         {
             ImGui::Dummy(ImVec2(0.0f, m.space_4));
             ui_section_header("Comments", nullptr);
-            for (const SongComment &c : view.comments)
+            const int total_comments = (int)view.comments.size();
+            const int shown = std::min(view.visible_comments, total_comments);
+            const float av = 30.0f * ls;
+            for (int ci = 0; ci < shown; ++ci)
             {
-                ImGui::PushID(&c);
+                const SongComment &c = view.comments[ci];
+                ImGui::PushID(ci);
+                const ImVec2 cp = ImGui::GetCursorScreenPos();
+                draw_cover(ImGui::GetWindowDrawList(), c.avatar, cp,
+                           ImVec2(cp.x + av, cp.y + av), av * 0.5f, 1.0f);
+                ImGui::Dummy(ImVec2(av, av));
+                ImGui::SameLine(0.0f, m.space_2);
+                ImGui::BeginGroup();
                 ui_push_small();
                 ImGui::TextColored(ui_c().text, "%s",
                                    c.author.empty() ? "YouTube listener" : c.author.c_str());
@@ -441,8 +460,19 @@ void draw_song_about(AppState &state)
                     ImGui::TextColored(ui_c().text_dim, "%s", meta.c_str());
                     ImGui::PopFont();
                 }
+                ImGui::EndGroup();
                 ImGui::Dummy(ImVec2(0.0f, m.space_3));
                 ImGui::PopID();
+            }
+            // Fetch-more-as-you-scroll: once the bottom of the body is in
+            // view, reveal the next five comments from the fetched batch.
+            if (shown < total_comments &&
+                ImGui::GetScrollY() + ImGui::GetWindowHeight() >=
+                    ImGui::GetScrollMaxY() - 24.0f)
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_view.visible_comments = std::min(total_comments, shown + 5);
+                state.repaint_requested = true;
             }
         }
     }

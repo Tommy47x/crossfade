@@ -36,7 +36,22 @@ std::vector<std::string> extract_urls(const std::string &text)
             std::string url = text.substr(pos, end - pos);
             while (!url.empty() && (url.back() == '.' || url.back() == ','))
                 url.pop_back();
-            if (url.size() > 6 && std::find(out.begin(), out.end(), url) == out.end())
+            std::string norm = url;
+            for (char &ch : norm)
+                ch = (char)std::tolower((unsigned char)ch);
+            bool dup = false;
+            for (const std::string &seen : out)
+            {
+                std::string s2 = seen;
+                for (char &ch : s2)
+                    ch = (char)std::tolower((unsigned char)ch);
+                if (s2 == norm)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (url.size() > 6 && !dup)
                 out.push_back(url);
             pos = end;
         }
@@ -53,13 +68,16 @@ void ui_draw_text_links(const std::string &text)
     ui_push_small();
     ImGui::PushStyleColor(ImGuiCol_Text, ui_c().accent_text);
     ImGui::PushStyleColor(ImGuiCol_TextLink, ui_c().accent_text);
-    for (const std::string &url : urls)
+    for (size_t i = 0; i < urls.size(); ++i)
     {
-        std::string open = url;
+        std::string open = urls[i];
         if (open.rfind("www.", 0) == 0)
             open = "https://" + open;
+        // Two identical links in one window would share an ImGui ID.
+        ImGui::PushID((int)i);
         if (ImGui::TextLink(open.c_str()))
             ui_open_external_url(open);
+        ImGui::PopID();
     }
     ImGui::PopStyleColor(2);
     ImGui::PopFont();

@@ -3230,10 +3230,13 @@ SongAboutData backend_song_about(const std::string &video_id)
         {
             if (out.likes.empty())
                 out.likes = json_get_string(extra, "likes");
+            if (out.upload_date.empty())
+                out.upload_date = json_get_string(extra, "upload_date");
             if (out.comments.empty())
                 for_each_json_object(extra, "comments", [&](const std::string &obj) {
                     SongComment c;
                     c.author = json_get_string(obj, "author");
+                    c.avatar = json_get_string(obj, "avatar");
                     c.text = json_get_string(obj, "text");
                     c.likes = json_get_string(obj, "likes");
                     c.when = json_get_string(obj, "when");
