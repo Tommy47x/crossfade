@@ -383,7 +383,8 @@ void draw_song_about(AppState &state)
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("##song_about_body", ImVec2(win_size.x - pad * 2.0f,
                                                  std::max(80.0f * ls, body_bottom - body_top)),
-                      ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+                      ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
     smooth_scroll_child();
     if (view.local)
     {
@@ -437,10 +438,14 @@ void draw_song_about(AppState &state)
             {
                 const SongComment &c = view.comments[ci];
                 ImGui::PushID(ci);
+                const bool reply = !c.parent.empty() && c.parent != "root";
+                const float indent = reply ? 24.0f * ls : 0.0f;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + indent);
+                const float cav = reply ? av * 0.72f : av;
                 const ImVec2 cp = ImGui::GetCursorScreenPos();
                 draw_cover(ImGui::GetWindowDrawList(), c.avatar, cp,
-                           ImVec2(cp.x + av, cp.y + av), av * 0.5f, 1.0f);
-                ImGui::Dummy(ImVec2(av, av));
+                           ImVec2(cp.x + cav, cp.y + cav), cav * 0.5f, 1.0f);
+                ImGui::Dummy(ImVec2(cav, cav));
                 ImGui::SameLine(0.0f, m.space_2);
                 ImGui::BeginGroup();
                 ui_push_small();

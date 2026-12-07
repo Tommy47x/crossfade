@@ -276,6 +276,8 @@ std::vector<std::pair<std::string, std::string>> backend_playlist_items(
 // Extra metadata for the song "About" panel. Blocking; call from a worker.
 struct SongComment
 {
+    std::string id;
+    std::string parent;
     std::string author;
     std::string avatar;
     std::string text;

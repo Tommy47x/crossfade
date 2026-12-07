@@ -953,6 +953,8 @@ void draw_artist_panel(AppState &state)
     }
 
     // Stickiness: how much this artist keeps coming back, month by month.
+    // Wait for the songs so the card animates in after the page is populated.
+    if (!state.artist_loading && !state.artist_songs.empty())
     {
         int monthly[12] = {0};
         static std::string s_sticky_key;
@@ -1016,7 +1018,8 @@ void draw_artist_panel(AppState &state)
         const float max_h = h - m.space_3 - 26.0f * m.layout_scale;
         for (int i = 0; i < 12; ++i)
         {
-            const float bh = std::max(2.0f, (float)monthly[i] / (float)peak * max_h);
+            const float bh = std::max(2.0f, (float)monthly[i] / (float)peak * max_h) *
+                             sticky;
             dl->AddRectFilled(ImVec2(chart_x + i * (bar_w + bar_gap), base_y - bh),
                               ImVec2(chart_x + i * (bar_w + bar_gap) + bar_w, base_y),
                               ui_with_alpha(i == 11 ? ui_accent_u32(0.95f)

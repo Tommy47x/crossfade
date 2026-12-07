@@ -359,6 +359,8 @@ def get_song_extras(video_id):
     comments = []
     for c in (info.get('comments') or [])[:30]:
         comments.append({
+            'id': c.get('id') or '',
+            'parent': c.get('parent') or '',
             'author': c.get('author') or '',
             'avatar': c.get('author_thumbnail') or '',
             'text': (c.get('text') or '')[:400],

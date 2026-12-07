@@ -3235,6 +3235,8 @@ SongAboutData backend_song_about(const std::string &video_id)
             if (out.comments.empty())
                 for_each_json_object(extra, "comments", [&](const std::string &obj) {
                     SongComment c;
+                    c.id = json_get_string(obj, "id");
+                    c.parent = json_get_string(obj, "parent");
                     c.author = json_get_string(obj, "author");
                     c.avatar = json_get_string(obj, "avatar");
                     c.text = json_get_string(obj, "text");
