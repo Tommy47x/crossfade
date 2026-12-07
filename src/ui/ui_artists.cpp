@@ -975,7 +975,11 @@ void draw_artist_panel(AppState &state)
         }
         time_t now = time(nullptr);
         struct tm today_tm;
+#ifdef _WIN32
+        localtime_s(&today_tm, &now);
+#else
         localtime_r(&now, &today_tm);
+#endif
         const std::string who = state.artist_name;
         for (const PlayEvent &ev : state.play_log)
         {
@@ -983,7 +987,11 @@ void draw_artist_panel(AppState &state)
                 continue;
             time_t t = (time_t)ev.ts;
             struct tm ev_tm;
+#ifdef _WIN32
+            localtime_s(&ev_tm, &t);
+#else
             localtime_r(&t, &ev_tm);
+#endif
             const int back = (today_tm.tm_year - ev_tm.tm_year) * 12 +
                              (today_tm.tm_mon - ev_tm.tm_mon);
             if (back >= 0 && back < 12)
