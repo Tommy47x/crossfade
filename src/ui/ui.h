@@ -260,6 +260,9 @@ void open_artist_from_track(AppState &state, const Track &track);
 void close_artist_view(AppState &state);
 // Split "A, B, C" credits into individual names (trimmed, deduplicated).
 std::vector<std::string> split_artist_names(const std::string &artist);
+// URLs found in a description, rendered as clickable links.
+std::vector<std::string> extract_urls(const std::string &text);
+void ui_draw_text_links(const std::string &text);
 // Open one credit. `fallback_id` is used for the primary artist (the track's
 // artist_id); other names are resolved with a background artist search.
 void open_artist_by_name(AppState &state, const std::string &name,

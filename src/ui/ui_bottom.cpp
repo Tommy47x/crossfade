@@ -651,31 +651,92 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             ImGui::SetTooltip("Open album");
         }
-        ImGui::SetCursorScreenPos(ImVec2(info_x, artist_y));
-        ImGui::InvisibleButton("##bottom_artist_link", ImVec2(std::max(1.0f, artist_w), artist_line));
         const std::vector<std::string> artist_names = split_artist_names(s_cur_artist);
         const bool multi_artist = artist_names.size() > 1;
-        const bool artist_hovered = !display_track.id.empty() &&
-                                    !display_track.artist.empty() && ImGui::IsItemHovered();
-        const bool artist_clicked = artist_hovered && ImGui::IsItemClicked();
-        if (artist_hovered)
+        const float sep_w = ui_measure_width(g_ui_fonts.body, artist_base, ", ");
+        float names_w = 0.0f;
+        for (size_t k = 0; k < artist_names.size(); ++k)
+            names_w += ui_measure_width(g_ui_fonts.body, artist_base, artist_names[k]) +
+                       (k + 1 < artist_names.size() ? sep_w : 0.0f);
+        const bool artist_split = multi_artist && names_w <= text_limit;
+        bool artist_hovered = false;
+        bool artist_clicked = false;
+        if (artist_split)
         {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            ImGui::SetTooltip(multi_artist ? "Choose artist" : "Open artist");
+            // Each credit is its own link, like the lyrics panel.
+            float ax = info_x;
+            std::vector<float> nw(artist_names.size());
+            std::vector<bool> hov(artist_names.size(), false);
+            std::vector<bool> clk(artist_names.size(), false);
+            for (size_t k = 0; k < artist_names.size(); ++k)
+            {
+                nw[k] = ui_measure_width(g_ui_fonts.body, artist_base, artist_names[k]);
+                ImGui::PushID((int)k);
+                ImGui::SetCursorScreenPos(ImVec2(ax, artist_y));
+                ImGui::InvisibleButton("##bottom_artist_part",
+                                       ImVec2(std::max(1.0f, nw[k]), artist_line));
+                hov[k] = ImGui::IsItemHovered();
+                clk[k] = ImGui::IsItemClicked();
+                if (hov[k])
+                {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    ImGui::SetTooltip("Open artist");
+                }
+                ImGui::PopID();
+                ax += nw[k] + (k + 1 < artist_names.size() ? sep_w : 0.0f);
+            }
+            ax = info_x;
+            for (size_t k = 0; k < artist_names.size(); ++k)
+            {
+                dl->AddText(g_ui_fonts.body, artist_base * m.text_scale, ImVec2(ax, artist_y),
+                            hov[k] ? ui_with_alpha(ui_accent_text_u32(), in_t)
+                                   : ui_with_alpha(ui_text_dim_u32(), in_t),
+                            artist_names[k].c_str());
+                if (hov[k])
+                    dl->AddLine(ImVec2(ax, artist_y + artist_line - ui_px(1.0f)),
+                                ImVec2(ax + nw[k], artist_y + artist_line - ui_px(1.0f)),
+                                ui_with_alpha(ui_accent_text_u32(), in_t), ui_px(1.2f));
+                if (clk[k])
+                    open_artist_by_name(state, artist_names[k],
+                                        k == 0 ? display_track.artist_id : std::string());
+                ax += nw[k];
+                if (k + 1 < artist_names.size())
+                {
+                    dl->AddText(g_ui_fonts.body, artist_base * m.text_scale, ImVec2(ax, artist_y),
+                                ui_with_alpha(ui_text_dim_u32(), in_t), ",");
+                    ax += sep_w;
+                }
+            }
+            artist_hovered = false;
+            artist_clicked = false;
+        }
+        else
+        {
+            ImGui::SetCursorScreenPos(ImVec2(info_x, artist_y));
+            ImGui::InvisibleButton("##bottom_artist_link", ImVec2(std::max(1.0f, artist_w), artist_line));
+            artist_hovered = !display_track.id.empty() &&
+                             !display_track.artist.empty() && ImGui::IsItemHovered();
+            artist_clicked = artist_hovered && ImGui::IsItemClicked();
+            if (artist_hovered)
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip(multi_artist ? "Choose artist" : "Open artist");
+            }
         }
 
         dl->AddText(g_ui_fonts.medium, title_base * m.text_scale,
                     ImVec2(info_x, title_y),
                     ui_with_alpha(ui_text_u32(), in_t), title_draw.c_str());
-        dl->AddText(g_ui_fonts.body, artist_base * m.text_scale,
-                    ImVec2(info_x, artist_y),
-                    ui_with_alpha(ui_text_dim_u32(), in_t), artist_draw.c_str());
+        if (!artist_split)
+            dl->AddText(g_ui_fonts.body, artist_base * m.text_scale,
+                        ImVec2(info_x, artist_y),
+                        ui_with_alpha(ui_text_dim_u32(), in_t), artist_draw.c_str());
 
         if (title_hovered)
             dl->AddLine(ImVec2(info_x, title_y + title_line - ui_px(1.0f)),
                         ImVec2(info_x + title_w, title_y + title_line - ui_px(1.0f)),
                         ui_with_alpha(ui_accent_text_u32(), in_t), ui_px(1.2f));
-        if (artist_hovered)
+        if (artist_hovered && !artist_split)
             dl->AddLine(ImVec2(info_x, artist_y + artist_line - ui_px(1.0f)),
                         ImVec2(info_x + artist_w, artist_y + artist_line - ui_px(1.0f)),
                         ui_with_alpha(ui_accent_text_u32(), in_t), ui_px(1.2f));

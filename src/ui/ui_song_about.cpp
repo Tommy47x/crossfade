@@ -408,6 +408,7 @@ void draw_song_about(AppState &state)
             ImGui::TextColored(ui_c().text_muted, "%s", view.description.c_str());
             ImGui::PopTextWrapPos();
             ImGui::PopFont();
+            ui_draw_text_links(view.description);
         }
         else
         {

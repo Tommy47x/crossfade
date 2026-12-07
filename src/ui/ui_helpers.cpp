@@ -19,6 +19,51 @@
 #include <unordered_set>
 #include <vector>
 
+std::vector<std::string> extract_urls(const std::string &text)
+{
+    std::vector<std::string> out;
+    for (const char *prefix : {"https://", "http://", "www."})
+    {
+        size_t pos = 0;
+        while ((pos = text.find(prefix, pos)) != std::string::npos)
+        {
+            size_t end = pos;
+            while (end < text.size() &&
+                   !std::isspace((unsigned char)text[end]) &&
+                   text[end] != ')' && text[end] != ']' && text[end] != '"' &&
+                   text[end] != '<' && text[end] != '>')
+                ++end;
+            std::string url = text.substr(pos, end - pos);
+            while (!url.empty() && (url.back() == '.' || url.back() == ','))
+                url.pop_back();
+            if (url.size() > 6 && std::find(out.begin(), out.end(), url) == out.end())
+                out.push_back(url);
+            pos = end;
+        }
+    }
+    return out;
+}
+
+void ui_draw_text_links(const std::string &text)
+{
+    const std::vector<std::string> urls = extract_urls(text);
+    if (urls.empty())
+        return;
+    ImGui::Dummy(ImVec2(0.0f, ui_m().space_2));
+    ui_push_small();
+    ImGui::PushStyleColor(ImGuiCol_Text, ui_c().accent_text);
+    for (const std::string &url : urls)
+    {
+        std::string open = url;
+        if (open.rfind("www.", 0) == 0)
+            open = "https://" + open;
+        if (ImGui::TextLink(open.c_str()))
+            ui_open_external_url(open);
+    }
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
 std::vector<std::string> split_artist_names(const std::string &artist)
 {
     std::vector<std::string> out;

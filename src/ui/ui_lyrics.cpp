@@ -499,7 +499,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         {
             ImFont *font = ImGui::GetFont();
             const float fs = ImGui::GetFontSize();
-            const char *sep = ", ";
+            const char *sep = ",  ";
             const float sep_w = ui_measure_width(font, fs, sep);
             std::vector<float> widths(names.size());
             float total = 0.0f;
@@ -569,7 +569,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                         x += sep_w;
                     }
                 }
-                ImGui::SetCursorScreenPos(ImVec2(base_x, y + line_h));
+                ImGui::SetCursorScreenPos(ImVec2(row_start.x, y + line_h));
             }
             ui_artist_picker_popup(state, "##lyrics_artist_pick", names,
                                    display.artist_id);
