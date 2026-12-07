@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -339,6 +340,42 @@ std::string field_text(const jsonv::Value &section, const char *field)
 
 
 } // namespace
+
+// Home pagination is section-level: YouTube returns a sectionListRenderer
+// token, and each continuation page appends more shelves. find_continuation()
+// prefers item-level tokens (a single shelf's "show more"), which is right for
+// playlists but would pin the home feed to one carousel, so use this for home.
+std::string find_section_continuation(const jsonv::Value &root)
+{
+    std::string token;
+    std::function<void(const jsonv::Value &)> walk = [&](const jsonv::Value &v) {
+        if (!token.empty())
+            return;
+        if (v.is_object())
+        {
+            for (const char *key : {"sectionListRenderer", "sectionListContinuation"})
+            {
+                const jsonv::Value &section = v[key];
+                if (!section.is_object())
+                    continue;
+                const jsonv::Value &conts = section["continuations"];
+                if (conts.is_array() && conts.size() > 0)
+                    token = conts.at(0)["nextContinuationData"].str("continuation");
+                if (token.empty())
+                    token = section.str("continuation");
+            }
+            if (!token.empty())
+                return;
+            for (const auto &kv : v.members())
+                walk(kv.second);
+        }
+        else if (v.is_array())
+            for (std::size_t i = 0; i < v.size(); ++i)
+                walk(v.at(i));
+    };
+    walk(root);
+    return token;
+}
 
 std::string find_continuation(const jsonv::Value &root)
 {
@@ -1046,22 +1083,20 @@ bool radio(const std::string &video_id, int limit, std::string &json, std::strin
 // ----------------------------------------------------------------------- home
 
 std::string collect_home_rows(const jsonv::Value &root, std::size_t cap,
-                              std::vector<Row> &rows)
+                              std::vector<Row> &rows,
+                              std::vector<std::string> *card_browses = nullptr)
 {
     std::vector<const jsonv::Value *> renderers;
     collect_all(root, "musicResponsiveListItemRenderer", renderers);
-    util::append_tracks(renderers, rows, cap);
-    // Quick picks / Listen again / community cards carry the song id on the
-    // card's watchEndpoint. Album cards have a browseEndpoint instead.
-    std::vector<const jsonv::Value *> cards;
-    collect_all(root, "musicTwoRowItemRenderer", cards);
-    for (const jsonv::Value *card : cards)
+    for (const jsonv::Value *r : renderers)
     {
         if (rows.size() >= cap)
             break;
         Row t;
-        t.id = (*card)["navigationEndpoint"]["watchEndpoint"].str("videoId");
-        if (t.id.size() != 11)
+        if (!util::parse_row(*r, t))
+            continue;
+        // Live radios / station rows have no length; they are not songs.
+        if (t.duration <= 0)
             continue;
         bool dup = false;
         for (const Row &seen : rows)
@@ -1072,9 +1107,64 @@ std::string collect_home_rows(const jsonv::Value &root, std::size_t cap,
             }
         if (dup)
             continue;
+        rows.push_back(std::move(t));
+    }
+    // Quick picks / Listen again / community cards carry the song id on the
+    // card's watchEndpoint. Album and playlist cards have a browseEndpoint
+    // instead; remember those so a sparse feed can pull their first songs.
+    std::vector<const jsonv::Value *> cards;
+    collect_all(root, "musicTwoRowItemRenderer", cards);
+    for (const jsonv::Value *card : cards)
+    {
+        if (rows.size() >= cap)
+            break;
+        Row t;
+        t.id = (*card)["navigationEndpoint"]["watchEndpoint"].str("videoId");
+        if (t.id.size() != 11)
+        {
+            if (card_browses)
+            {
+                const std::string browse = trim(
+                    (*card)["navigationEndpoint"]["browseEndpoint"].str("browseId"));
+                if ((browse.rfind("VL", 0) == 0 || browse.rfind("MPRE", 0) == 0) &&
+                    std::find(card_browses->begin(), card_browses->end(), browse) ==
+                        card_browses->end())
+                    card_browses->push_back(browse);
+            }
+            continue;
+        }
+        bool dup = false;
+        for (const Row &seen : rows)
+            if (seen.id == t.id)
+            {
+                dup = true;
+                break;
+            }
+        if (dup)
+            continue;
+        // Live stations and podcast episodes appear as regular video cards but
+        // are not songs; they show up with a live badge / podcast video type.
+        if (find_renderer(*card, "liveBadgeRenderer"))
+            continue;
+        if ((*card)["navigationEndpoint"]["watchEndpoint"]
+                    ["watchEndpointMusicSupportedConfigs"]["watchEndpointMusicConfig"]
+                        .str("musicVideoType") == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE")
+            continue;
         t.title = trim(runs_text((*card)["title"]["runs"]));
         if (t.title.empty())
             continue;
+        // Live stations ("... Radio", "... Station", "... 24/7") are video
+        // cards with no duration and never play like a song. Drop them from
+        // the home feed instead of leading with a stream.
+        {
+            std::string lower = t.title;
+            for (char &c : lower)
+                c = (char)std::tolower((unsigned char)c);
+            if (lower.find(" radio") != std::string::npos ||
+                lower.find("station") != std::string::npos ||
+                lower.find("24/7") != std::string::npos)
+                continue;
+        }
         const std::vector<Part> parts = runs_parts((*card)["subtitle"]["runs"]);
         for (const Part &p : parts)
         {
@@ -1090,7 +1180,24 @@ std::string collect_home_rows(const jsonv::Value &root, std::size_t cap,
         t.thumb = util::renderer_thumb(*card);
         rows.push_back(std::move(t));
     }
-    return find_continuation(root);
+    const std::string section_token = find_section_continuation(root);
+    return !section_token.empty() ? section_token : find_continuation(root);
+}
+
+void dedupe_rows(std::vector<Row> &rows)
+{
+    std::vector<std::string> seen;
+    std::vector<Row> unique;
+    unique.reserve(rows.size());
+    for (Row &row : rows)
+    {
+        if (row.id.empty() ||
+            std::find(seen.begin(), seen.end(), row.id) != seen.end())
+            continue;
+        seen.push_back(row.id);
+        unique.push_back(std::move(row));
+    }
+    rows.swap(unique);
 }
 
 std::string home_payload(const std::vector<Row> &rows, const std::string &continuation)
@@ -1106,8 +1213,46 @@ bool home(int limit, std::string &json, std::string &error)
     if (!web_call("browse", "\"browseId\":\"FEmusic_home\"", reply, error))
         return false;
     std::vector<Row> rows;
-    const std::string continuation =
-        collect_home_rows(reply.root, (std::size_t)cap, rows);
+    std::vector<std::string> card_browses;
+    std::string continuation =
+        collect_home_rows(reply.root, (std::size_t)cap, rows, &card_browses);
+    // The first home page is mostly shelves of playlist cards; the actual
+    // songs arrive on section continuations. Walk a few pages so a fresh feed
+    // is not just the two or three videos that happened to be on page one.
+    for (int page = 0; !continuation.empty() && rows.size() < (std::size_t)cap &&
+                        page < 8;
+         ++page)
+    {
+        WebReply more;
+        std::string more_error;
+        if (!web_call("browse",
+                      "\"browseId\":\"FEmusic_home\",\"continuation\":\"" +
+                          escape(continuation) + "\"",
+                      more, more_error))
+            break;
+        continuation =
+            collect_home_rows(more.root, (std::size_t)cap, rows, &card_browses);
+    }
+    // Some accounts get a feed made almost entirely of playlist/album cards.
+    // Pull the first few songs from a handful of them instead of returning a
+    // three-row stub.
+    if (rows.size() < 10 && rows.size() < (std::size_t)cap)
+    {
+        int cards = 0;
+        for (const std::string &browse : card_browses)
+        {
+            if (rows.size() >= (std::size_t)cap || cards >= 5)
+                break;
+            WebReply card_reply;
+            std::string card_error;
+            const std::size_t want = rows.size() + 3;
+            if (!browse_all_rows(browse, std::min<std::size_t>(want, cap), rows,
+                                 card_reply, card_error))
+                continue;
+            ++cards;
+        }
+        dedupe_rows(rows);
+    }
     if (rows.empty())
     {
         finish_trace(reply, "HOME", 0);
@@ -1139,8 +1284,9 @@ bool home_more(const std::string &continuation, int limit, std::string &json,
     {
         WebReply reply;
         std::string page_error;
-        if (!web_call("browse", "\"continuation\":\"" + escape(token) + "\"", reply,
-                      page_error))
+        if (!web_call("browse", "\"browseId\":\"FEmusic_home\",\"continuation\":\"" +
+                                    escape(token) + "\"",
+                      reply, page_error))
         {
             if (!any_reply)
             {

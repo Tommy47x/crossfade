@@ -37,6 +37,13 @@ std::string texture_highres_url(const std::string &url,
 // Returns id + pixel dimensions for a URL, kicking off a background load
 // if it isn't cached yet. id == 0 while loading / after a failed fetch.
 TextureInfo texture_info(const std::string &url);
+
+// Best available cover for a track: the upgraded (maxres/1080) URL first, then
+// the 640px YouTube cut if the upgrade is missing, then the original URL.
+// Same lazy async loading as texture_info(); returns the best texture that is
+// ready right now.
+TextureInfo texture_cover_info(const std::string &url,
+                               const std::string &video_id = std::string());
 // Cached dominant colour for a thumbnail. Cheap to call every frame: the
 // analysis happens once, in the loader, while the image is already decoded.
 TextureColor texture_dominant_color(const std::string &url);
@@ -50,8 +57,11 @@ bool texture_cover_palette(const std::string &url, TextureColor out[3]);
 // Returns false if the box or texture is degenerate.
 bool cover_uv(const TextureInfo &info, float box_w, float box_h,
               float &u0, float &v0, float &u1, float &v1);
-void process_texture_queue();
-// True when at least one decoded thumbnail is waiting for a main-thread GPU
+// Bundled artwork (the app mark, window logo, ...). Decoded once from a disk
+// path on the main thread and cached under that path. Returns id == 0 when the
+// file is missing.
+TextureInfo texture_local_file(const std::string &path);
+void process_texture_queue();// True when at least one decoded thumbnail is waiting for a main-thread GPU
 // upload. The main loop uses it to trigger an immediate repaint instead of
 // waiting out the idle frame interval.
 bool has_pending_textures();

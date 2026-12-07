@@ -122,6 +122,8 @@ void play_previous_track();
 void play_next_track();
 bool maybe_start_endless_refill();
 void consume_endless_results();
+// Swap the search-result fallback queue for the song station when it arrives.
+void consume_search_radio();
 void refill_queue_from_cycle();
 bool select_next_track(bool allow_refill, bool consume, NextPick &out);
 void adopt_fade_track(const Track &consumed, int consumed_index);
@@ -163,6 +165,19 @@ void cover_sweep_worker(std::vector<Track> tracks);
 void maybe_sweep_missing_covers();
 void background_download(const std::string &video_id);
 void background_video_download(const std::string &video_id, int max_height);
+
+// ---- Playlist MP3 export (playlist_export.cpp) ----
+// Starts the detached Python export helper (mp3 + ID3/cover).
+void start_playlist_export(AppState &state, const std::string &name,
+                           const std::vector<Track> &tracks,
+                           const std::string &destination);
+// Ask the helper to stop after the current track.
+void cancel_playlist_export(AppState &state);
+// Poll the helper's progress/result files (main thread, every frame).
+void playlist_export_poll(AppState &state);
+// Draw the modal and the non-modal progress window (main thread).
+void draw_playlist_export_popup(AppState &state);
+void draw_playlist_export_progress(AppState &state);
 // `quiet` suppresses the backend-error toast (used by automatic retries that
 // would otherwise repeat the same "no connection" warning every 30 s).
 void load_recommendations(bool force = false, bool quiet = false);

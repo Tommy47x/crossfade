@@ -157,6 +157,9 @@ void delete_playlist(const std::string &name);
 void rename_playlist(const std::string &old_name, const std::string &new_name);
 std::string playlist_m3u(const Playlist &playlist);
 std::string playlist_xspf(const Playlist &playlist);
+// Open the MP3 export dialog for a local or YouTube playlist.
+void open_playlist_mp3_export(AppState &state, const std::string &name,
+                              const std::vector<Track> &tracks);
 
 // Lyrics cache (~/.config/p100/lyrics/<video_id>.json). One file per track;
 // loading never touches the network. A definitive "no lyrics" result is

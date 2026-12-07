@@ -2446,24 +2446,28 @@ std::vector<Track> fetch_recommendations(bool force_fresh, int limit)
         struct stat st;
         if (!auth_newer && stat(path.c_str(), &st) == 0 && st.st_size > 0)
         {
-            time_t now = time(nullptr);
-            if (now - st.st_mtime < 3600)
+            std::ifstream file(path);
+            if (file.good())
             {
-                std::ifstream file(path);
-                if (file.good())
+                std::string json((std::istreambuf_iterator<char>(file)),
+                                 std::istreambuf_iterator<char>());
+                file.close();
+                if (!json.empty())
                 {
-                    std::string json((std::istreambuf_iterator<char>(file)),
-                                     std::istreambuf_iterator<char>());
-                    file.close();
-                    if (!json.empty())
+                    std::vector<Track> tracks;
+                    std::string continuation;
+                    // A cache with only a couple of rows came from a
+                    // degraded home response; treat it as missing instead
+                    // of pinning a stub feed.
+                    //
+                    // Any age is fine: startup should paint the previous
+                    // session's feed immediately and let the background
+                    // refresh replace it, instead of blocking on the network.
+                    if (parse_home_feed(json, tracks, continuation) &&
+                        tracks.size() >= 5)
                     {
-                        std::vector<Track> tracks;
-                        std::string continuation;
-                        if (parse_home_feed(json, tracks, continuation))
-                        {
-                            store_home_continuation(continuation);
-                            return tracks;
-                        }
+                        store_home_continuation(continuation);
+                        return tracks;
                     }
                 }
             }
@@ -2483,6 +2487,38 @@ std::vector<Track> fetch_recommendations(bool force_fresh, int limit)
         return {};
     }
 
+    std::vector<Track> tracks;
+    std::string continuation;
+    if (!parse_home_feed(response, tracks, continuation))
+        return {};
+
+    // The first home call after launch can come back degraded (only a few
+    // individual songs while the rest of the page is playlists/radios). Ask
+    // once more and keep whichever answer is richer, so that stub feed never
+    // becomes the cached one.
+    if (tracks.size() < 5)
+    {
+        const std::string retry = send_command(cmd);
+        if (!retry.empty() && retry.find("\"error\"") == std::string::npos)
+        {
+            std::vector<Track> more;
+            std::string more_continuation;
+            if (parse_home_feed(retry, more, more_continuation) && more.size() > tracks.size())
+            {
+                tracks = std::move(more);
+                continuation = more_continuation;
+                response = retry;
+            }
+        }
+    }
+
+    if (tracks.size() < 5)
+    {
+        // Keep the previous cache (if any) rather than persisting a stub.
+        store_home_continuation(continuation);
+        return tracks;
+    }
+
     mkdir(cache_dir().c_str(), 0755);
     std::ofstream out(path);
     if (out.good())
@@ -2490,10 +2526,6 @@ std::vector<Track> fetch_recommendations(bool force_fresh, int limit)
         out << response;
         out.close();
     }
-    std::vector<Track> tracks;
-    std::string continuation;
-    if (!parse_home_feed(response, tracks, continuation))
-        return {};
     store_home_continuation(continuation);
     return tracks;
 }
@@ -4826,6 +4858,11 @@ std::string backend_script_path()
 std::string backend_python_path()
 {
     return backend_python();
+}
+
+std::string ytdlp_binary_path()
+{
+    return ytdlp_bin();
 }
 
 std::string backend_pythonw_path()

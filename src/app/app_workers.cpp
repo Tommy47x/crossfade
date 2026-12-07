@@ -159,6 +159,15 @@ void load_recommendations(bool force, bool quiet)
         return;
     }
     auto tracks = fetch_recommendations(force);
+    // Some accounts get a home page that is almost entirely playlist cards, so
+    // the feed can come back with two or three rows (often live radio items).
+    // Fall back to a radio seeded by the last song instead of showing a stub.
+    if (tracks.size() < 5 && !g_state.current_track_id.empty())
+    {
+        auto radio = fetch_radio(g_state.current_track_id);
+        if (radio.size() > tracks.size())
+            tracks = std::move(radio);
+    }
     if (token != g_home_fetch_seq.load(std::memory_order_relaxed))
         return; // superseded: leave state and errors to the newer fetch
     BackendError err = take_backend_error();
@@ -166,8 +175,12 @@ void load_recommendations(bool force, bool quiet)
         ui_notify_backend_error(err);
     // Don't clobber a good list with an empty one (e.g. a refresh that hit
     // a transient backend error) -- keep what's on screen and surface the
-    // error instead.
-    if (!tracks.empty())
+    // error instead. A stub feed (a couple of rows, usually the degraded
+    // first home response) must not replace a healthy list either.
+    auto current = std::atomic_load(&g_state.recommendations);
+    const size_t current_n = current ? current->size() : 0;
+    const bool degraded = !tracks.empty() && tracks.size() < 5 && current_n > tracks.size();
+    if (!tracks.empty() && !degraded)
     {
         auto snapshot = std::make_shared<const std::vector<Track>>(std::move(tracks));
         std::atomic_store(&g_state.recommendations, snapshot);

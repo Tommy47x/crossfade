@@ -1649,6 +1649,49 @@ bool maybe_start_endless_refill()
 }
 
 
+void consume_search_radio()
+{
+    if (!g_state.search_radio_ready.exchange(false))
+        return;
+    auto results = std::atomic_load(&g_state.search_radio_results);
+    const std::string seed = g_state.search_radio_seed_id;
+    if (!results || results->empty() || seed.empty() ||
+        g_state.current_track_id != seed)
+        return; // the fetch failed, or the user already moved on
+
+    std::vector<Track> queue;
+    std::unordered_set<std::string> seen;
+    if (!g_state.current_track_id.empty())
+        seen.insert(g_state.current_track_id);
+    queue.reserve(results->size());
+    for (const Track &t : *results)
+    {
+        if (t.id.empty() || seen.count(t.id))
+            continue;
+        if (queue.size() >= 100)
+            break;
+        seen.insert(t.id);
+        Track copy = t;
+        copy.from_queue_source = true;
+        queue.push_back(std::move(copy));
+    }
+    if (queue.empty())
+        return;
+
+    g_state.queue_cycle = queue;
+    if (g_state.settings.shuffle_enabled && queue.size() > 1)
+    {
+        static std::mt19937 rng(
+            (unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
+        std::shuffle(queue.begin(), queue.end(), rng);
+    }
+    g_state.play_queue = std::move(queue);
+    g_state.queue_dirty = true;
+    g_state.repaint_requested = true;
+    prefetch_next_track();
+    predownload_next_track();
+}
+
 void consume_endless_results()
 {
     static std::chrono::steady_clock::time_point s_retry_at{};
@@ -1705,6 +1748,11 @@ void consume_endless_results()
         g_state.queue_dirty = true;
         g_state.repaint_requested = true;
         prefetch_next_track();
+        // Radio results arrive after the start-of-track predownload pass, so
+        // without this the appended tracks never get an audio file: the
+        // crossfade then finds no cached copy of the next song and is
+        // skipped at end-of-file.
+        predownload_next_track();
     }
 
     if (g_endless_waiting && !appended && !g_state.endless_loading.load())
@@ -2153,7 +2201,28 @@ void maybe_start_crossfade()
     fade_inputs.repeat_one = g_state.settings.repeat_mode == 2;
     fade_inputs.target_cached = !src.empty();
     if (!crossfade::should_start_natural(fade_inputs))
+    {
+        // The fade needs a local copy of the next track. A download that
+        // failed (or was dropped by the concurrency cap) used to be retried
+        // only at the next track start -- long after this window -- so the
+        // transition became a hard cut. Kick it now; the periodic predownload
+        // pass keeps retrying while this track plays. Throttled because this
+        // runs every frame for as long as the window is open.
+        if (!fade_inputs.target_cached)
+        {
+            static std::string s_kicked_id;
+            static std::chrono::steady_clock::time_point s_kicked_at{};
+            const auto now = std::chrono::steady_clock::now();
+            if (pick.track.id != s_kicked_id ||
+                now - s_kicked_at >= std::chrono::seconds(8))
+            {
+                s_kicked_id = pick.track.id;
+                s_kicked_at = now;
+                background_download(pick.track.id);
+            }
+        }
         return;
+    }
 
     // Consume exactly the peeked pick.
     if (g_state.play_queue.empty() ||

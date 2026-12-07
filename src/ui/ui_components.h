@@ -135,6 +135,10 @@ void ui_glow_separator(float width = 0.0f);
 bool ui_primary_button(const char *label, const ImVec2 &size = ImVec2(0, 0));
 bool ui_secondary_button(const char *label, const ImVec2 &size = ImVec2(0, 0));
 bool ui_ghost_button(const char *label, const ImVec2 &size = ImVec2(0, 0));
+// Frosted-popup row used by the context menus (track + playlist). Returns true
+// when clicked. Matches the track menu styling.
+bool ui_menu_row(const char *label, UiIcon icon, bool danger = false,
+                 bool chevron = false, bool active = false);
 void ui_empty_state(UiIcon icon, const char *title, const char *subtitle = nullptr);
 void ui_searching_state(UiIcon icon, const char *title, const char *subtitle = nullptr);
 // Inline error state for a failed fetch: error icon, reason, Retry button.

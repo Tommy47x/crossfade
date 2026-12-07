@@ -82,6 +82,40 @@ static void draw_art(ImDrawList *dl, const std::string &url, ImVec2 pmin, ImVec2
                         circular ? (pmax.x - pmin.x) * 0.5f : rounding);
 }
 
+// A song started from the search results becomes a station seed: the search
+// list is queued as the immediate fallback, and consume_search_radio() swaps
+// Up Next for the station when this fetch lands.
+static void start_search_station(AppState &state, const Track &track)
+{
+    if (track.id.empty() || is_local_track_id(track.id))
+        return;
+    const uint64_t token =
+        state.search_radio_request.fetch_add(1, std::memory_order_relaxed) + 1;
+    state.search_radio_seed_id = track.id;
+    std::atomic_store(&state.search_radio_results,
+                      std::shared_ptr<const std::vector<Track>>());
+    state.search_radio_ready = false;
+    state.search_radio_loading = true;
+    tasks::spawn("search-radio", [&state, id = track.id, token]() {
+        std::vector<Track> results;
+        try
+        {
+            results = fetch_radio(id);
+        }
+        catch (...)
+        {
+        }
+        if (token != state.search_radio_request.load(std::memory_order_relaxed))
+            return;
+        std::atomic_store(
+            &state.search_radio_results,
+            std::make_shared<const std::vector<Track>>(std::move(results)));
+        state.search_radio_loading = false;
+        state.search_radio_ready = true;
+        state.repaint_requested = true;
+    });
+}
+
 void ui_play_track(AppState &state, const Track &track, int index)
 {
     std::string thumb_url = track.thumbnail_url;
@@ -101,6 +135,16 @@ void ui_play_track(AppState &state, const Track &track, int index)
         (state.current_tab == Tab::Home && strlen(state.search_buffer) > 0)
             ? PlaylistSource::SEARCH
             : playlist_source_for_tab(state.current_tab);
+    if (state.current_playlist_source == PlaylistSource::SEARCH)
+        start_search_station(state, track);
+    else
+    {
+        // A play from any other list cancels an in-flight search station; it
+        // must not replace the queue if the same video id comes back later.
+        state.search_radio_request.fetch_add(1, std::memory_order_relaxed);
+        state.search_radio_seed_id.clear();
+        state.search_radio_ready = false;
+    }
 
 
     // The History tab displays a snapshot taken on tab entry, so its row
@@ -258,26 +302,201 @@ void ui_selection_bar(AppState &state, const std::vector<Track> &visible, const 
     ImGui::Dummy(ImVec2(0.0f, m.space_1));
 }
 
+// ---------------------------------------------------------------------------
+// Context-menu row: icon + label with a rounded hover wash. ImGui's stock
+// MenuItem can only show text, which is what made the track menu feel flat.
+// ---------------------------------------------------------------------------
+static float g_menu_alpha = 1.0f;
+static bool menu_row(const char *label, UiIcon icon, bool danger = false,
+                     bool chevron = false, bool active = false)
+{
+    const UiMetrics &m = ui_m();
+    const float h = 38.0f * m.layout_scale;
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const float w = ImGui::GetContentRegionAvail().x;
+
+    ImGui::PushID(label);
+    const bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h));
+    const bool hovered = ImGui::IsItemHovered();
+    ImGui::PopID();
+
+    constexpr ImU32 k_danger = IM_COL32(232, 116, 116, 255);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const ImVec2 a = start, b(start.x + w, start.y + h);
+    const float rounding = m.radius_sm;
+    const float alpha = g_menu_alpha;
+    if (hovered)
+        dl->AddRectFilled(a, b,
+                          danger ? ui_with_alpha(IM_COL32(232, 116, 116, 34), alpha)
+                                 : ui_accent_u32(0.20f * alpha),
+                          rounding);
+
+    const float icon_sz = 16.0f * m.layout_scale;
+    const ImU32 icon_col = ui_with_alpha(
+        danger ? k_danger
+               : (active ? ui_accent_text_u32()
+                         : (hovered ? ui_text_u32() : ui_text_dim_u32())),
+        alpha);
+    ui_draw_icon(dl, icon, ImVec2(a.x + m.space_3 + icon_sz * 0.5f, (a.y + b.y) * 0.5f),
+                 icon_sz, icon_col, 1.6f);
+
+    ImFont *font = g_ui_fonts.body;
+    const float fs = 15.0f * m.text_scale;
+    const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
+    const float text_x = a.x + m.space_3 * 2.0f + icon_sz;
+    const float text_room = b.x - m.space_3 - (chevron ? 18.0f * m.layout_scale : 0.0f) - text_x;
+    const std::string shown = ui_ellipsize(font, fs, label, text_room);
+    const ImU32 col = danger ? ui_with_alpha(k_danger, alpha)
+                             : ui_with_alpha(ui_text_u32(),
+                                             (hovered ? 1.0f : 0.94f) * alpha);
+    dl->AddText(font, fs, ImVec2(text_x, a.y + (h - ts.y) * 0.5f), col, shown.c_str());
+    if (chevron)
+        ui_draw_icon(dl, UiIcon::ChevronRight,
+                     ImVec2(b.x - m.space_3 - 6.0f * m.layout_scale, (a.y + b.y) * 0.5f),
+                     12.0f * m.layout_scale,
+                     ui_with_alpha(hovered ? ui_text_u32() : ui_text_muted_u32(), alpha),
+                     1.6f);
+    return clicked;
+}
+
+bool ui_menu_row(const char *label, UiIcon icon, bool danger, bool chevron,
+                 bool active)
+{
+    return menu_row(label, icon, danger, chevron, active);
+}
+
+// Minimal overlay scrollbar drawn inside the glass body (the stock bar hugs the
+// window edge and pokes out of the rounded corners).
+static void menu_scrollbar(float alpha){
+    const float max_scroll = ImGui::GetScrollMaxY();
+    if (max_scroll <= 0.5f)
+        return;
+    const UiMetrics &m = ui_m();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const ImVec2 ws = ImGui::GetWindowSize();
+    const float inset = m.space_1 + 2.0f * m.layout_scale;
+    const float bar_w = 4.0f * m.layout_scale;
+    const float pad_top = m.space_3 + 2.0f * m.layout_scale;
+    const float top = wp.y + inset + pad_top;
+    const float track_h = ws.y - (inset + pad_top) * 2.0f;
+    if (track_h <= bar_w * 3.0f)
+        return;
+    const float visible = std::max(1.0f, ws.y - 2.0f * m.space_3);
+    const float grab = std::max(30.0f * m.layout_scale,
+                                track_h * visible / (visible + max_scroll));
+    const float t = ImGui::GetScrollY() / max_scroll;
+    const float y = top + (track_h - grab) * std::min(1.0f, std::max(0.0f, t));
+    // Fade the grab in while scrolling so it never competes with the items.
+    const float wheel = std::min(1.0f, std::fabs(ImGui::GetIO().MouseWheel) * 1.5f);
+    const float a = (0.26f + 0.22f * wheel) * alpha;
+    dl->AddRectFilled(ImVec2(wp.x + ws.x - inset - bar_w, y),
+                      ImVec2(wp.x + ws.x - inset, y + grab),
+                      ui_overlay_u32(a), bar_w * 0.5f);
+}
+
 void ui_track_context_menu(AppState &state, const Track &track, bool allow_delete,
                            bool show_download, bool *download_requested,
                            bool *download_remove, bool *delete_requested)
 {
-    if (!ImGui::BeginPopup("TrackContextMenu"))
-        return;
+    const UiMetrics &m = ui_m();
+    // Frosted-glass popup: transparent window background, the blurred backdrop
+    // is attached after the menu is measured (see the channel split below), and
+    // roomier, consistent item padding. The style has to be pushed before
+    // BeginPopup so it applies when the popup window is created.
+    const bool glass = ui_popup_glass_supported();
 
-    const float s = ui_m().scale;
+    // Open animation: a short ease-out slide (10px up) plus a fade. The popup
+    // is pinned to the position it was auto-placed at, so the animation cannot
+    // make it drift when the cursor moves.
+    static double s_open_time = -1.0;
+    const double now = ImGui::GetTime();
+    float anim = 1.0f;
+    if (ui_animations_enabled() && s_open_time >= 0.0)
+        anim = (float)std::min(1.0, (now - s_open_time) / ui_anim_duration(0.16));
+    // Expo-out: explosive start that settles gently. A symmetric ease reads as
+    // "linear" here because the eye only notices the tail.
+    const float e = std::max(0.0f, std::min(1.0f, anim));
+    const float ease = 1.0f - std::exp2(-10.0f * e);
+    g_menu_alpha = ease;
+    float scale = 0.86f + 0.14f * ease;
+    if (anim < 1.0f)
+        ui_anim_request(); // keep the frame budget short while it eases in
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(m.space_4, m.space_3 + 2.0f * m.layout_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                        ImVec2(m.space_2, m.space_1 + 2.0f * m.layout_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(m.space_3, m.space_1 + 2.0f * m.layout_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * m.layout_scale);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg,
+                          glass ? ImVec4(0, 0, 0, 0) : ui_popup_bg());
+    ImGui::PushStyleColor(ImGuiCol_Border,
+                          glass ? ImVec4(0, 0, 0, 0) : ui_c().border_soft);
+    const ImVec4 grab = ui_overlay_vec4(0.22f);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, grab);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ui_overlay_vec4(0.32f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ui_overlay_vec4(0.42f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(250.0f * m.layout_scale, 0.0f),
+                                        ImVec2(430.0f * m.layout_scale, FLT_MAX));
+    if (!ImGui::BeginPopup("TrackContextMenu", ImGuiWindowFlags_NoScrollbar))
+    {
+        g_menu_alpha = 1.0f;
+        ImGui::PopStyleColor(6);
+        ImGui::PopStyleVar(6);
+        return;
+    }
+
+    if (ImGui::IsWindowAppearing())
+    {
+        s_open_time = now;
+        g_menu_alpha = ui_animations_enabled() ? 0.0f : 1.0f;
+        scale = ui_animations_enabled() ? 0.86f : 1.0f;
+        // The pre-Begin pass cannot know this frame is the first one, so ask
+        // for the next frames here instead of letting the loop idle on a
+        // half-faded menu.
+        if (ui_animations_enabled())
+            ui_anim_request();
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_menu_alpha);
+
+    // Actions that navigate away from the current track should drop the
+    // full-screen lyrics takeover first; otherwise the album/artist/video page
+    // opens underneath a modal the user cannot see past.
+    auto leave_immersive = [&]() {
+        if (state.lyrics_immersive)
+            state.lyrics_immersive = false;
+    };
+
+    // Items go to channel 1; the glass background is emitted last (so it can
+    // use the final measured window size) into channel 0 and merged back
+    // underneath the items.
+    ImDrawList *menu_dl = ImGui::GetWindowDrawList();
+    if (glass)
+    {
+        menu_dl->ChannelsSplit(2);
+        menu_dl->ChannelsSetCurrent(1);
+    }
+
+    const float s = m.scale;
     const float art = 38.0f * s;
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 p = ImGui::GetCursorScreenPos();
     draw_art(dl, track.thumbnail_url, p, ImVec2(p.x + art, p.y + art), ui_m().radius_sm, false);
     ImGui::Dummy(ImVec2(art, art));
     ImGui::SameLine();
+    ImGui::BeginGroup();
     ui_push_medium(20.0f);
     ImGui::TextUnformatted(track.title.empty() ? "Unknown Title" : track.title.c_str());
     ImGui::PopFont();
     ui_push_small();
     ImGui::TextColored(ui_c().text_dim, "%s", track.artist.c_str());
     ImGui::PopFont();
+    ImGui::EndGroup();
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -285,22 +504,23 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
 
     const bool local = track.id.rfind("local:", 0) == 0;
     const bool liked = is_track_liked(state, track.id);
-    if (ImGui::MenuItem(liked ? "Unlike" : "Like"))
+    if (menu_row(liked ? "Unlike" : "Like", UiIcon::Heart, false, false, liked))
         toggle_like(state, track);
 
-    if (ImGui::MenuItem("Play next"))
+    if (menu_row("Play next", UiIcon::Next))
         queue_add_next(state, track);
-    if (ImGui::MenuItem("Add to queue"))
+    if (menu_row("Add to queue", UiIcon::Queue))
         queue_add_end(state, track);
     {
         auto qit = std::find_if(state.play_queue.begin(), state.play_queue.end(),
                                 [&](const Track &t) { return t.id == track.id; });
-        if (qit != state.play_queue.end() && ImGui::MenuItem("Remove from queue"))
+        if (qit != state.play_queue.end() && menu_row("Remove from queue", UiIcon::Close))
             queue_remove_at(state, (int)(qit - state.play_queue.begin()));
     }
 
-    if (!local && ImGui::MenuItem("Start Radio"))
+    if (!local && menu_row("Start Radio", UiIcon::Radio))
     {
+        leave_immersive();
         start_radio_from_track(state, track);
     }
 
@@ -308,11 +528,16 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     {
         if (track.id == state.current_track_id)
         {
-            if (ImGui::MenuItem(state.video_active ? "Back to audio" : "Watch video"))
+            if (menu_row(state.video_active ? "Back to audio" : "Watch video", UiIcon::Video,
+                         false, false, state.video_active))
+            {
+                leave_immersive();
                 state.video_toggle_requested = true;
+            }
         }
-        else if (ImGui::MenuItem("Play with video"))
+        else if (menu_row("Play with video", UiIcon::Video))
         {
+            leave_immersive();
             state.video_open_on_start = true;
             ui_play_track(state, track, -1);
         }
@@ -321,14 +546,18 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     if (!local &&
         (!track.album_id.empty() || !track.album.empty() || !track.id.empty()))
     {
-        if (ImGui::MenuItem("View album"))
+        if (menu_row("View album", UiIcon::Album))
+        {
+            leave_immersive();
             open_album_from_track(state, track);
+        }
     }
 
     if (!track.album_id.empty())
     {
         const bool saved = is_album_saved(state, track.album_id);
-        if (ImGui::MenuItem(saved ? "Remove saved album" : "Save album"))
+        if (menu_row(saved ? "Remove saved album" : "Save album", UiIcon::Album,
+                     false, false, saved))
         {
             if (saved)
                 remove_saved_album(state, track.album_id);
@@ -346,14 +575,18 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
 
     if (!local && (!track.artist_id.empty() || !track.id.empty()))
     {
-        if (ImGui::MenuItem("View artist"))
+        if (menu_row("View artist", UiIcon::Artist))
+        {
+            leave_immersive();
             open_artist_from_track(state, track);
+        }
     }
 
     if (!track.artist_id.empty())
     {
         const bool saved = is_artist_saved(state, track.artist_id);
-        if (ImGui::MenuItem(saved ? "Remove saved artist" : "Save artist"))
+        if (menu_row(saved ? "Remove saved artist" : "Save artist", UiIcon::Artist,
+                     false, false, saved))
         {
             if (saved)
                 remove_saved_artist(state, track.artist_id);
@@ -368,25 +601,37 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
         }
     }
 
+    auto menu_divider = [&]() {
+        ImGui::Dummy(ImVec2(0.0f, m.space_1));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0.0f, m.space_1));
+    };
+
     if (!local && !track.id.empty())
     {
-        ImGui::Separator();
+        menu_divider();
         const std::string yt_url = "https://www.youtube.com/watch?v=" + track.id;
-        if (ImGui::MenuItem("Open on YouTube"))
+        if (menu_row("Open on YouTube", UiIcon::Expand))
             ui_open_external_url(yt_url);
-        if (ImGui::MenuItem("Copy YouTube link"))
+        if (menu_row("Copy YouTube link", UiIcon::Copy))
             ui_copy_to_clipboard(yt_url);
     }
 
-    ImGui::Separator();
+    menu_divider();
     static char new_name[128] = "";
     static bool s_add_menu_open = false;
-    // The context-menu popup is a new session each time it opens; BeginMenu
-    // alone cannot see that (this function returns early while it is closed).
-    if (ImGui::IsWindowAppearing())
-        new_name[0] = '\0';
-    if (ImGui::BeginMenu("Add to playlist"))
+    if (menu_row("Add to playlist", UiIcon::Playlist, false, true))
+        ImGui::OpenPopup("##add_to_playlist");
+    ImGui::SetNextWindowSizeConstraints(ImVec2(252.0f * m.layout_scale, 0.0f),
+                                        ImVec2(330.0f * m.layout_scale, FLT_MAX));
+    if (ImGui::BeginPopup("##add_to_playlist"))
     {
+        ImDrawList *sub_dl = ImGui::GetWindowDrawList();
+        if (glass)
+        {
+            sub_dl->ChannelsSplit(2);
+            sub_dl->ChannelsSetCurrent(1);
+        }
         if (!s_add_menu_open)
         {
             // Start each menu session with an empty field; the old text used
@@ -394,21 +639,44 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
             new_name[0] = '\0';
             s_add_menu_open = true;
         }
-        for (int i = 0; i < (int)state.playlists.size(); ++i)
-        {
-            const auto &pl = state.playlists[i];
-            if (ImGui::MenuItem(pl.name.c_str()))
-            {
-                state.playlists[i].tracks.push_back(track);
-                save_playlist(pl.name, state.playlists[i].tracks);
-                wb_sync_playlist(pl.name, state.playlists[i].tracks);
-            }
-        }
         if (!state.playlists.empty())
-            ImGui::Separator();
-        ImGui::SetNextItemWidth(180.0f * s);
-        ImGui::InputTextWithHint("##new_playlist", "New playlist", new_name, sizeof(new_name));
-        if (ImGui::MenuItem("Create playlist"))
+        {
+            const float list_h = std::min(230.0f * m.layout_scale,
+                                          ImGui::GetIO().DisplaySize.y * 0.34f);
+            if (ImGui::BeginChild("##pl_list", ImVec2(0.0f, list_h), ImGuiChildFlags_None,
+                                  ImGuiWindowFlags_NoBackground))
+            {
+                for (int i = 0; i < (int)state.playlists.size(); ++i)
+                {
+                    const auto &pl = state.playlists[i];
+                    if (menu_row(pl.name.c_str(), UiIcon::Playlist))
+                    {
+                        state.playlists[i].tracks.push_back(track);
+                        save_playlist(pl.name, state.playlists[i].tracks);
+                        wb_sync_playlist(pl.name, state.playlists[i].tracks);
+                    }
+                }
+            }
+            ImGui::EndChild();
+            menu_divider();
+        }
+        {
+            const float field_pad_y =
+                std::max(4.0f, (m.control_h - ImGui::GetTextLineHeight()) * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                                ImVec2(m.space_3, field_pad_y));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, m.radius_sm);
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ui_overlay_vec4(0.06f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui_overlay_vec4(0.09f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui_overlay_vec4(0.12f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+            ImGui::InputTextWithHint("##new_playlist", "New playlist", new_name,
+                                     sizeof(new_name));
+            ImGui::PopStyleColor(4);
+            ImGui::PopStyleVar(2);
+        }
+        if (menu_row("Create playlist", UiIcon::Check))
         {
             std::string name = new_name;
             if (!name.empty())
@@ -422,7 +690,18 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
                 new_name[0] = '\0';
             }
         }
-        ImGui::EndMenu();
+        if (glass)
+        {
+            sub_dl->ChannelsSetCurrent(0);
+            const ImVec2 wp = ImGui::GetWindowPos();
+            const ImVec2 ws = ImGui::GetWindowSize();
+            const ImVec2 wmax(wp.x + ws.x, wp.y + ws.y);
+            const ImTextureID tex = ui_popup_blur_attach(sub_dl, wp, wmax);
+            if (tex)
+                ui_popup_glass_paint(sub_dl, tex, wp, wmax, m.radius_md);
+            sub_dl->ChannelsMerge();
+        }
+        ImGui::EndPopup();
     }
     else
     {
@@ -432,8 +711,8 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     if (state.current_tab == Tab::Playlists && state.selected_playlist_index >= 0 &&
         state.selected_playlist_index < (int)state.playlists.size())
     {
-        ImGui::Separator();
-        if (ImGui::MenuItem("Remove from playlist"))
+        menu_divider();
+        if (menu_row("Remove from playlist", UiIcon::Close))
         {
             auto &tracks = state.playlists[state.selected_playlist_index].tracks;
             tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
@@ -454,7 +733,7 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     {
         if (video_cached)
         {
-            if (ImGui::MenuItem("Remove downloaded video"))
+            if (menu_row("Remove downloaded video", UiIcon::Close))
             {
                 delete_cached_video(track.id);
                 g_downloads_dirty = true;
@@ -463,7 +742,7 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
                           4.0f);
             }
         }
-        else if (ImGui::MenuItem("Download video"))
+        else if (menu_row("Download video", UiIcon::Download))
         {
             state.video_download_request_id = track.id;
             state.video_download_request_title = track.title;
@@ -472,11 +751,11 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
 
     if (!track.id.empty() && !(cached && in_downloads))
     {
-        ImGui::Separator();
+        menu_divider();
         const bool podcast_style = show_download;
         const char *label = cached ? "Remove download"
                                    : (podcast_style ? "Download episode" : "Download");
-        if (ImGui::MenuItem(label))
+        if (menu_row(label, cached ? UiIcon::Close : UiIcon::Download))
         {
             if (podcast_style)
             {
@@ -503,11 +782,41 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
 
     if (allow_delete)
     {
-        ImGui::Separator();
-        if (ImGui::MenuItem("Delete download") && delete_requested)
+        menu_divider();
+        if (menu_row("Delete download", UiIcon::Close, true) && delete_requested)
             *delete_requested = true;
     }
+
+    menu_scrollbar(g_menu_alpha);
+    if (glass)
+    {
+        menu_dl->ChannelsSetCurrent(0);
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        const ImVec2 wmax(wp.x + ws.x, wp.y + ws.y);
+        const ImTextureID tex = ui_popup_blur_attach(menu_dl, wp, wmax);
+        if (tex)
+            ui_popup_glass_paint(menu_dl, tex, wp, wmax, m.radius_md, g_menu_alpha);
+        menu_dl->ChannelsMerge();
+    }
+    // Size-up intro: scale the finished popup geometry about its top-left.
+    // Done on the vertex data so hit-boxes and layout stay exactly as drawn at
+    // full size; the transform is only visible while the menu eases in.
+    if (scale < 0.999f && menu_dl->VtxBuffer.Size > 0)
+    {
+        const ImVec2 anchor = ImGui::GetWindowPos();
+        ImDrawVert *verts = menu_dl->VtxBuffer.Data;
+        for (int i = 0; i < menu_dl->VtxBuffer.Size; ++i)
+        {
+            verts[i].pos.x = anchor.x + (verts[i].pos.x - anchor.x) * scale;
+            verts[i].pos.y = anchor.y + (verts[i].pos.y - anchor.y) * scale;
+        }
+    }
+    ImGui::PopStyleVar(); // ImGuiStyleVar_Alpha
     ImGui::EndPopup();
+    ImGui::PopStyleColor(6);
+    ImGui::PopStyleVar(6);
+    g_menu_alpha = 1.0f;
 }
 
 // Row pitch (height + spacing) for a ui_track_row() with the given options,
@@ -685,6 +994,22 @@ float ui_meta_chip(ImDrawList *dl, const UiMetrics &m, const char *text, ImVec2 
 bool ui_pill_button(const char *id, const char *label, UiIcon icon, ImVec2 pos, ImVec2 size,
                        bool primary, float alpha, bool enabled)
 {
+    const UiMetrics &pill_m = ui_m();
+    const float pill_text_w =
+        (label && label[0])
+            ? g_ui_fonts.medium
+                  ->CalcTextSizeA(16.0f * pill_m.text_scale, FLT_MAX, 0.0f, label)
+                  .x
+            : 0.0f;
+    if (size.y <= 0.0f)
+        size.y = pill_m.control_h;
+    if (size.x <= 0.0f)
+    {
+        // Auto width: icon + label with a comfortable capsule padding.
+        size.x = 15.0f * pill_m.layout_scale +
+                 (pill_text_w > 0.0f ? 8.0f * pill_m.layout_scale + pill_text_w : 0.0f) +
+                 size.y * 0.9f;
+    }
     ImGui::SetCursorScreenPos(pos);
     ImGui::PushID(id);
     const ImGuiID uid = ImGui::GetID("##radio_pill");
@@ -747,7 +1072,7 @@ bool ui_pill_button(const char *id, const char *label, UiIcon icon, ImVec2 pos, 
     const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
     const float icon_size = 15.0f * ui_m().layout_scale;
     const float gap = 8.0f * ui_m().layout_scale;
-    const float group_w = icon_size + gap + ts.x;
+    const float group_w = icon_size + (ts.x > 0.0f ? gap + ts.x : 0.0f);
     const float gx = pos.x + (size.x - group_w) * 0.5f;
     const float gy = pos.y + (size.y - ts.y) * 0.5f;
 
@@ -756,7 +1081,8 @@ bool ui_pill_button(const char *id, const char *label, UiIcon icon, ImVec2 pos, 
     const ImU32 icon_col = primary ? text_col
                                    : ui_with_alpha(hv > 0.5f ? ui_accent_text_u32() : ui_text_muted_u32(), press_a);
     ui_draw_icon(dl, icon, ImVec2(gx + icon_size * 0.5f, centre.y), icon_size, icon_col, 1.7f);
-    dl->AddText(font, fs, ImVec2(gx + icon_size + gap, gy), text_col, label);
+    if (ts.x > 0.0f)
+        dl->AddText(font, fs, ImVec2(gx + icon_size + gap, gy), text_col, label);
 
     if (hovered)
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -792,7 +1118,7 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
 
     const float rank_w = opt.show_rank ? 34.0f * m.layout_scale : 0.0f;
     const float more_w = opt.show_context_menu ? 32.0f * m.layout_scale : 0.0f;
-    const float del_w_full = opt.show_delete ? 82.0f * m.layout_scale : 0.0f;
+    const float del_w_full = opt.show_delete ? 104.0f * m.layout_scale : 0.0f;
     const float dur_w_full = opt.show_duration ? 58.0f * m.layout_scale : 0.0f;
     const float right_text_w_full = opt.right_text.empty()
                                         ? 0.0f
@@ -1037,12 +1363,11 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
 
     if (show_delete_inline)
     {
-        ImGui::SetCursorScreenPos(ImVec2(row_x + full_w - del_w - m.space_1, draw_y + (row_h - m.control_h) * 0.5f));
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, appear);
-        const bool deleted = ImGui::Button(opt.delete_label ? opt.delete_label : "Delete",
-                                           ImVec2(del_w, m.control_h));
-        ImGui::PopStyleVar();
-        if (deleted)
+        const float del_x = row_x + full_w - del_w - (m.space_1 + m.space_3);
+        const float del_y = draw_y + (row_h - m.control_h) * 0.5f;
+        if (ui_pill_button("row_delete", opt.delete_label ? opt.delete_label : "Delete",
+                           UiIcon::Close, ImVec2(del_x, del_y),
+                           ImVec2(del_w, m.control_h), false, appear, true))
         {
             // The caller owns the vector being iterated, so defer the erase
             // until the row loop finishes; mutating it here would dangle

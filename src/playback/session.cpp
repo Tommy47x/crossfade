@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -106,14 +105,12 @@ void save_session(const AppState &state, const MpvPlayer &player, int volume_ove
     if (state.current_track_id.empty())
         return;
 
-    const std::string path = session_file_path();
-    std::error_code ec;
-    // Older Windows builds split the parent on '/', found nothing, and ran
-    // mkdir() on the file path itself: session.json became a directory and
-    // every save failed silently. Clear that empty directory out.
-    if (std::filesystem::is_directory(path, ec))
-        std::filesystem::remove(path, ec);
-    p100_ensure_parent_dir(path);
+    std::string path = session_file_path();
+    // A stray directory here used to swallow every save (the old split only
+    // understood '/', so on Windows it mkdir'd the file path itself).
+    p100_clear_stray_dir(path);
+    std::string dir = p100_parent_dir(path);
+    mkdir(dir.c_str(), 0755);
 
     const int volume = volume_override >= 0
                            ? volume_override
@@ -128,11 +125,8 @@ void save_session(const AppState &state, const MpvPlayer &player, int volume_ove
 
 void load_session(AppState &state)
 {
-    const std::string path = session_file_path();
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec))
-        return; // damaged by an older build; the next save recreates the file
-    std::ifstream in(path);
+    p100_clear_stray_dir(session_file_path());
+    std::ifstream in(session_file_path());
     if (!in.good())
         return;
     std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());

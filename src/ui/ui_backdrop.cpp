@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <set>
@@ -322,6 +323,22 @@ ImVec4 ui_backdrop_window_bg()
     ImVec4 bg = ui_c().bg;
     bg.w *= 1.0f - ui_backdrop_visibility();
     return bg;
+}
+
+ImVec4 ui_popup_bg()
+{
+    const UiColors &c = ui_c();
+    // Elevated glass. The panels can go fully transparent because they sit on
+    // the ambient backdrop, but a menu floats over rows and artwork, so it
+    // needs its own body: a lift toward the hover surface plus a near-opaque
+    // alpha (there is no framebuffer blur to hide sharp content behind it).
+    const float veil = ui_backdrop_visibility();
+    ImVec4 out;
+    out.x = c.bg.x + (c.surface_hover.x - c.bg.x) * 0.85f;
+    out.y = c.bg.y + (c.surface_hover.y - c.bg.y) * 0.85f;
+    out.z = c.bg.z + (c.surface_hover.z - c.bg.z) * 0.85f;
+    out.w = 0.97f - 0.03f * veil;
+    return out;
 }
 
 BackdropSampleInputs ui_backdrop_sample_inputs()
@@ -1186,6 +1203,60 @@ static bool generate_immersive_blur(const std::string &url)
                          (float)kImmersiveBlurSize / (float)kHeroBlurSize * 0.45f,
                          g_immersive_ready, g_immersive_order, kImmersiveBlurCacheMax);
 }
+
+// ----------------------------------------------------------------------
+// Popup frosted glass
+//
+// The popup registers itself while the UI is built; the host then renders the
+// frame in two halves around that popup and this code blurs the region behind
+// it in between. The capture is from the same frame, so the glass never shows
+// stale content.
+// ----------------------------------------------------------------------
+constexpr int kPopupBlurSlots = 4;
+constexpr int kPopupBlurDownscale = 3; // capture is blurred at 1/3 resolution
+
+struct PopupBlurSlot
+{
+    ImDrawList *list = nullptr;
+    ImVec2 min = ImVec2(0.0f, 0.0f);
+    ImVec2 max = ImVec2(0.0f, 0.0f);
+    GLuint cap = 0;
+    GLuint mid = 0;
+    GLuint out = 0;
+    GLuint fbo = 0;
+    int mid_w = 0;
+    int mid_h = 0;
+};
+
+PopupBlurSlot g_popup_slots[kPopupBlurSlots];
+int g_popup_count = 0;
+
+void ensure_popup_textures(PopupBlurSlot &slot, int w, int h)
+{
+    if (!slot.fbo)
+        p_glGenFramebuffers(1, &slot.fbo);
+    if (!slot.cap)
+        glGenTextures(1, &slot.cap);
+    if (!slot.mid)
+        glGenTextures(1, &slot.mid);
+    if (!slot.out)
+        glGenTextures(1, &slot.out);
+    if (slot.mid_w == w && slot.mid_h == h)
+        return;
+    const GLuint targets[2] = {slot.mid, slot.out};
+    for (GLuint tex : targets)
+    {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     nullptr);
+    }
+    slot.mid_w = w;
+    slot.mid_h = h;
+}
 } // namespace
 
 void ui_hero_blur_request(const std::string &url)
@@ -1281,6 +1352,140 @@ void ui_hero_blur_clear()
     g_immersive_ready.clear();
     g_immersive_order.clear();
     g_immersive_pending.clear();
+}
+
+bool ui_popup_glass_supported()
+{
+    return init_blur_shader();
+}
+
+void ui_popup_blur_reset()
+{
+    g_popup_count = 0;
+}
+
+ImTextureID ui_popup_blur_attach(ImDrawList *list, ImVec2 min, ImVec2 max)
+{
+    if (!list || g_popup_count >= kPopupBlurSlots || !init_blur_shader())
+        return (ImTextureID)0;
+    PopupBlurSlot &slot = g_popup_slots[g_popup_count++];
+    slot.list = list;
+    slot.min = min;
+    slot.max = max;
+    if (!slot.out)
+    {
+        // Placeholder until ui_popup_blur_apply() sizes it for this frame; the
+        // id must be valid while the UI records the draw command.
+        glGenTextures(1, &slot.out);
+        glBindTexture(GL_TEXTURE_2D, slot.out);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+    }
+    return (ImTextureID)(intptr_t)slot.out;
+}
+
+void ui_popup_glass_paint(ImDrawList *dl, ImTextureID texture, ImVec2 min,
+                          ImVec2 max, float rounding, float alpha)
+{
+    if (!dl || !texture)
+        return;
+    // The capture is bottom-up, so the UVs are flipped vertically.
+    dl->AddImageRounded(texture, min, max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
+                        IM_COL32(255, 255, 255, (int)(246.0f * alpha)), rounding);
+    // Vignette the blur toward the popup surface so text keeps its contrast.
+    ImVec4 glass = ui_popup_bg();
+    glass.w = 0.52f * alpha;
+    dl->AddRectFilled(min, max, ui_col(glass), rounding);
+    ImVec4 border = ui_c().border;
+    border.w *= alpha;
+    dl->AddRect(min, max, ui_col(border), rounding, 0, 1.0f);
+}
+
+int ui_popup_blur_count()
+{
+    return g_popup_count;
+}
+
+int ui_popup_blur_index(int index, ImDrawData *draw_data)
+{
+    if (!draw_data || index < 0 || index >= g_popup_count)
+        return -1;
+    for (int i = 0; i < draw_data->CmdListsCount; ++i)
+    {
+        if (draw_data->CmdLists[i] == g_popup_slots[index].list)
+            return i;
+    }
+    return -1;
+}
+
+void ui_popup_blur_apply(int index, ImVec2 display_pos, ImVec2 framebuffer_scale,
+                         int fb_width, int fb_height)
+{
+    if (index < 0 || index >= g_popup_count || !init_blur_shader())
+        return;
+    PopupBlurSlot &slot = g_popup_slots[index];
+
+    const int x0 = std::max(0, (int)std::floor((slot.min.x - display_pos.x) *
+                                              framebuffer_scale.x));
+    const int y0 = std::max(0, (int)std::floor((slot.min.y - display_pos.y) *
+                                              framebuffer_scale.y));
+    const int x1 = std::min(fb_width, (int)std::ceil((slot.max.x - display_pos.x) *
+                                                     framebuffer_scale.x));
+    const int y1 = std::min(fb_height, (int)std::ceil((slot.max.y - display_pos.y) *
+                                                      framebuffer_scale.y));
+    const int w = x1 - x0;
+    const int h = y1 - y0;
+    if (w < 4 || h < 4)
+        return;
+
+    GLint prev_fbo = 0, prev_program = 0, prev_vao = 0, prev_tex = 0, prev_active = 0;
+    GLint prev_viewport[4] = {0, 0, 0, 0};
+    GLint prev_read = GL_BACK;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+    glGetIntegerv(GL_VIEWPORT, prev_viewport);
+    glGetIntegerv(GL_READ_BUFFER, &prev_read);
+    const GLboolean blend = glIsEnabled(GL_BLEND);
+    const GLboolean depth = glIsEnabled(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+
+    // Copy what is already rendered behind the popup (OpenGL is bottom-up).
+    glReadBuffer(GL_BACK);
+    glBindTexture(GL_TEXTURE_2D, slot.cap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, x0, fb_height - y1, w, h, 0);
+
+    // Downscale while blurring: the source is bigger than the destination, so
+    // the bilinear taps already average neighbouring pixels.
+    const int bw = std::max(2, w / kPopupBlurDownscale);
+    const int bh = std::max(2, h / kPopupBlurDownscale);
+    ensure_popup_textures(slot, bw, bh);
+    render_blur_pass(slot.cap, slot.fbo, slot.mid, bw, bh, 1.0f, 0.0f);
+    render_blur_pass(slot.mid, slot.fbo, slot.out, bw, bh, 0.0f, 1.0f);
+    // Two more light passes give the soft, creamy frost real glass has.
+    render_blur_pass(slot.out, slot.fbo, slot.mid, bw, bh, 1.0f, 0.0f);
+    render_blur_pass(slot.mid, slot.fbo, slot.out, bw, bh, 0.0f, 1.0f);
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+    glReadBuffer((GLenum)prev_read);
+    glViewport(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
+    p_glUseProgram((GLuint)prev_program);
+    p_glBindVertexArray((GLuint)prev_vao);
+    p_glActiveTexture((GLenum)prev_active);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    if (blend) glEnable(GL_BLEND);
+    if (depth) glEnable(GL_DEPTH_TEST);
 }
 
 void ui_backdrop_render_shader()

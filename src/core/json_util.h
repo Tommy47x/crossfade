@@ -43,24 +43,77 @@ inline std::string escape(const std::string &s)
 {
     std::string out;
     out.reserve(s.size() + 8);
-    for (char c : s)
+    const auto *bytes = reinterpret_cast<const unsigned char *>(s.data());
+    const size_t n = s.size();
+    for (size_t i = 0; i < n; ++i)
     {
+        const unsigned char c = bytes[i];
         switch (c)
         {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-            if (static_cast<unsigned char>(c) < 0x20)
-            {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
-                out += buf;
-            }
+        case '"': out += "\\\""; continue;
+        case '\\': out += "\\\\"; continue;
+        case '\n': out += "\\n"; continue;
+        case '\r': out += "\\r"; continue;
+        case '\t': out += "\\t"; continue;
+        default: break;
+        }
+        if (c < 0x20)
+        {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+            out += buf;
+            continue;
+        }
+        if (c < 0x80)
+        {
+            out += static_cast<char>(c);
+            continue;
+        }
+        // Pass valid UTF-8 through untouched and replace anything else with
+        // U+FFFD. Backend metadata occasionally carries stray Windows-1252
+        // bytes; emitting them raw makes the JSON unreadable to Python.
+        size_t len = 0;
+        unsigned int cp = 0;
+        if ((c & 0xE0) == 0xC0)
+        {
+            len = 2;
+            cp = c & 0x1F;
+        }
+        else if ((c & 0xF0) == 0xE0)
+        {
+            len = 3;
+            cp = c & 0x0F;
+        }
+        else if ((c & 0xF8) == 0xF0)
+        {
+            len = 4;
+            cp = c & 0x07;
+        }
+        bool valid = len > 0 && i + len <= n;
+        for (size_t k = 1; valid && k < len; ++k)
+        {
+            const unsigned char cc = bytes[i + k];
+            if ((cc & 0xC0) != 0x80)
+                valid = false;
             else
-                out += c;
+                cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (valid)
+        {
+            // Reject overlong encodings, surrogates and out-of-range values.
+            if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+                (len == 4 && cp < 0x10000) || cp > 0x10FFFF ||
+                (cp >= 0xD800 && cp <= 0xDFFF))
+                valid = false;
+        }
+        if (valid)
+        {
+            out.append(s, i, len);
+            i += len - 1;
+        }
+        else
+        {
+            out += "\xEF\xBF\xBD"; // U+FFFD
         }
     }
     return out;

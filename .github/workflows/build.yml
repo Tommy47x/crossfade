@@ -154,6 +154,7 @@ jobs:
           cp p100-backend.py p100-backend-oauth.py requirements.txt "dist/${PKG}/"
           cp -r py "dist/${PKG}/"
           cp -r assets/fonts "dist/${PKG}/assets-fonts"
+          cp assets/crossfade-mark-dark-256.png assets/crossfade-mark-light-256.png "dist/${PKG}/assets-fonts/"
           cp packaging/crossfade.desktop "dist/${PKG}/"
           cp README.md LICENSE "dist/${PKG}/"
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
@@ -167,19 +168,20 @@ jobs:
           cp build/crossfade "$STAGE/usr/bin/"
           cp scripts/crossfade-login "$STAGE/usr/bin/"
           mkdir -p "$STAGE/usr/share/crossfade/scripts"
-          cp scripts/crossfade-login-helper.py scripts/bootstrap-venv.sh "$STAGE/usr/share/crossfade/scripts/"
+          cp scripts/crossfade-login-helper.py scripts/crossfade-export-playlist.py scripts/bootstrap-venv.sh "$STAGE/usr/share/crossfade/scripts/"
           cp p100-backend.py p100-backend-oauth.py requirements.txt "$STAGE/usr/share/crossfade/"
           mkdir -p "$STAGE/usr/share/crossfade/py"
           cp -r py/cf_backend "$STAGE/usr/share/crossfade/py/"
           cp -r assets/fonts "$STAGE/usr/share/crossfade/assets/"
+          cp assets/crossfade-mark-dark-256.png assets/crossfade-mark-light-256.png "$STAGE/usr/share/crossfade/assets/"
           cp packaging/crossfade.desktop "$STAGE/usr/share/applications/"
           cp assets/crossfade.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/"
           chmod +x packaging/linux/after-install.sh
           # deb: libmpv package name differs across releases (libmpv1 on
           # Ubuntu 20.04, libmpv2 on 22.04+/Debian 12) — allow either.
-          fpm -s dir -t deb -n crossfade -v "$VER" --iteration 1               --description "A native YouTube Music desktop player with real crossfade"               --url "https://github.com/XBoom31/crossfade" --license "MIT"               --depends "libsdl2-2.0-0" --depends "libglib2.0-0" --depends "libnotify4"               --depends "libmpv2 | libmpv1" --depends "python3 (>= 3.8)"               --depends "python3-venv" --depends "python3-pip" --depends "curl"               --after-install packaging/linux/after-install.sh               -C "$STAGE" -p "dist/crossfade-${VER}-amd64.deb" usr
+          fpm -s dir -t deb -n crossfade -v "$VER" --iteration 1               --description "A native YouTube Music desktop player with real crossfade"               --url "https://github.com/XBoom31/crossfade" --license "MIT"               --depends "libsdl2-2.0-0" --depends "libglib2.0-0" --depends "libnotify4" --depends "ffmpeg"               --depends "libmpv2 | libmpv1" --depends "python3 (>= 3.8)"               --depends "python3-venv" --depends "python3-pip" --depends "curl"               --after-install packaging/linux/after-install.sh               -C "$STAGE" -p "dist/crossfade-${VER}-amd64.deb" usr
           # rpm: mpv-libs lives in RPM Fusion on Fedora — the app needs it.
-          fpm -s dir -t rpm -n crossfade -v "$VER" --iteration 1               --description "A native YouTube Music desktop player with real crossfade"               --url "https://github.com/XBoom31/crossfade" --license "MIT"               --depends "SDL2" --depends "glib2" --depends "libnotify"               --depends "mpv-libs" --depends "python3" --depends "curl"               --after-install packaging/linux/after-install.sh               -C "$STAGE" -p "dist/crossfade-${VER}-x86_64.rpm" usr
+          fpm -s dir -t rpm -n crossfade -v "$VER" --iteration 1               --description "A native YouTube Music desktop player with real crossfade"               --url "https://github.com/XBoom31/crossfade" --license "MIT"               --depends "SDL2" --depends "glib2" --depends "libnotify" --depends "ffmpeg"               --depends "mpv-libs" --depends "python3" --depends "curl"               --after-install packaging/linux/after-install.sh               -C "$STAGE" -p "dist/crossfade-${VER}-x86_64.rpm" usr
       - name: Build AppImage
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -194,10 +196,11 @@ jobs:
           chmod +x AppDir/usr/bin/crossfade
           cp p100-backend.py p100-backend-oauth.py requirements.txt AppDir/usr/share/crossfade/
           mkdir -p AppDir/usr/share/crossfade/scripts
-          cp scripts/crossfade-login-helper.py scripts/bootstrap-venv.sh AppDir/usr/share/crossfade/scripts/
+          cp scripts/crossfade-login-helper.py scripts/crossfade-export-playlist.py scripts/bootstrap-venv.sh AppDir/usr/share/crossfade/scripts/
           mkdir -p AppDir/usr/share/crossfade/py
           cp -r py/cf_backend AppDir/usr/share/crossfade/py/
           cp -r assets/fonts AppDir/usr/share/crossfade/assets/
+          cp assets/crossfade-mark-dark-256.png assets/crossfade-mark-light-256.png AppDir/usr/share/crossfade/assets/
           cp packaging/crossfade.desktop AppDir/usr/share/applications/
           cp assets/crossfade.svg AppDir/usr/share/icons/hicolor/scalable/apps/
           sudo apt-get install -y librsvg2-bin >/dev/null 2>&1 || true
@@ -329,6 +332,7 @@ jobs:
           # DLLs the exe links directly, otherwise mpv fails to start on a
           # machine without MSYS2 installed.
           cp /ucrt64/bin/*.dll "$GITHUB_WORKSPACE/build/"
+          cp /ucrt64/bin/ffmpeg.exe "$GITHUB_WORKSPACE/build/"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -336,6 +340,7 @@ jobs:
           path: |
             build/crossfade.exe
             build/*.dll
+            build/ffmpeg.exe
             p100-backend.py
             p100-backend-oauth.py
             py/cf_backend/**
@@ -358,6 +363,7 @@ jobs:
           Set-Content -Path "$root/version.txt" -Value $ver -Encoding ascii
           Copy-Item build/crossfade.exe "$root/bin/"
           Copy-Item build/*.dll "$root/bin/"
+          Copy-Item build/ffmpeg.exe "$root/bin/"
           Copy-Item packaging/windows/crossfade-login.cmd "$root/bin/"
           Copy-Item packaging/windows/install-crossfade.cmd "$root/bin/"
           Copy-Item p100-backend.py, p100-backend-oauth.py, requirements.txt, `
@@ -365,8 +371,10 @@ jobs:
           New-Item -ItemType Directory -Path "$root/share/crossfade/py" -Force | Out-Null
           Copy-Item py/cf_backend "$root/share/crossfade/py/cf_backend" -Recurse
           New-Item -ItemType Directory -Path "$root/share/crossfade/scripts" -Force | Out-Null
-          Copy-Item scripts/crossfade-login-helper.py "$root/share/crossfade/scripts/"
+          Copy-Item scripts/crossfade-login-helper.py, scripts/crossfade-export-playlist.py "$root/share/crossfade/scripts/"
           Copy-Item assets/fonts "$root/share/crossfade/assets/fonts" -Recurse
+          Copy-Item -Path assets/crossfade-mark-dark-256.png,assets/crossfade-mark-light-256.png -Destination "$root/share/crossfade/assets/"
+          Copy-Item win32/crossfade.ico "$root/bin/crossfade.ico"
           Copy-Item README.md, LICENSE "$root/"
           # The one-click installer downloads this exact filename from the
           # release page; the scripts themselves are published next to it as

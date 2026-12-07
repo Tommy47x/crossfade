@@ -449,8 +449,41 @@ void draw_youtube_panel(AppState &state)
             const std::vector<Track> *tracks = (state.youtube_playlist_loaded_id == pl.id && snap) ? snap.get() : nullptr;
             int count = tracks ? (int)tracks->size() : 0;
 
-            std::string meta = pl.title + "  ·  " + std::to_string(count) + (count == 1 ? " track" : " tracks");
-            ui_section_header(pl.title.empty() ? "Playlist" : pl.title.c_str(), meta.c_str());
+            std::string meta = std::to_string(count) + (count == 1 ? " track" : " tracks");
+            if (tracks && !tracks->empty())
+            {
+                const std::string total = ui_format_duration(ui_tracks_duration(*tracks));
+                if (!total.empty())
+                    meta += "  \xC2\xB7  " + total;
+            }
+            ui_section_header(pl.title.empty() ? "Playlist" : pl.title.c_str(),
+                              meta.c_str());
+
+            if (tracks && !tracks->empty())
+            {
+                const UiMetrics &pm = ui_m();
+                const float gap = pm.space_2;
+                const float play_w = 126.0f * pm.layout_scale;
+                const float export_w = 150.0f * pm.layout_scale;
+                const float row_w = play_w + export_w + gap;
+                const float avail = ImGui::GetContentRegionAvail().x;
+                const float h = pm.control_h;
+                const ImVec2 row_pos = ImGui::GetCursorScreenPos();
+                float x = row_pos.x;
+                if (avail > row_w)
+                    x += (avail - row_w) * 0.5f;
+                if (ui_pill_button("yt_pl_play", "Play all", UiIcon::Play,
+                                   ImVec2(x, row_pos.y), ImVec2(play_w, h), true, 1.0f,
+                                   true))
+                    ui_play_track(state, tracks->front(), 0);
+                x += play_w + gap;
+                if (ui_pill_button("yt_pl_export", "Export MP3", UiIcon::Download,
+                                   ImVec2(x, row_pos.y), ImVec2(export_w, h), false,
+                                   1.0f, true))
+                    open_playlist_mp3_export(state, pl.title, *tracks);
+                ImGui::SetCursorScreenPos(ImVec2(row_pos.x, row_pos.y + h));
+                ImGui::Dummy(ImVec2(0.0f, pm.space_2));
+            }
 
             if (!tracks || tracks->empty())
             {

@@ -126,12 +126,21 @@ std::string p100_config_path(const std::string &leaf)
     return (fs::path(p100_config_dir()) / leaf).string();
 }
 
-void p100_ensure_parent_dir(const std::string &file_path)
+std::string p100_parent_dir(const std::string &path)
+{
+    const size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos)
+        return ".";
+    if (slash == 0)
+        return path.substr(0, 1);
+    return path.substr(0, slash);
+}
+
+void p100_clear_stray_dir(const std::string &path)
 {
     std::error_code ec;
-    const fs::path parent = fs::path(file_path).parent_path();
-    if (!parent.empty())
-        fs::create_directories(parent, ec);
+    if (fs::is_directory(path, ec))
+        fs::remove(path, ec); // only succeeds for an empty directory
 }
 
 std::string p100_share_dir()

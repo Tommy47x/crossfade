@@ -293,7 +293,8 @@ void save_play_counts(const std::unordered_map<std::string, int> &counts)
     }
 
     std::string path = play_counts_file_path();
-    p100_ensure_parent_dir(path);
+    std::string dir = p100_parent_dir(path);
+    mkdir(dir.c_str(), 0755);
     std::ofstream out(path);
     if (!out || counts.empty())
     {
@@ -337,7 +338,8 @@ void save_play_log(const std::vector<PlayEvent> &events)
     }
 
     std::string path = play_log_file_path();
-    p100_ensure_parent_dir(path);
+    std::string dir = p100_parent_dir(path);
+    mkdir(dir.c_str(), 0755);
     std::ofstream out(path);
     if (!out)
         return;
@@ -432,7 +434,8 @@ void save_saved_albums(const std::vector<SavedAlbum> &albums)
     }
 
     std::string path = saved_albums_file_path();
-    p100_ensure_parent_dir(path);
+    std::string dir = p100_parent_dir(path);
+    mkdir(dir.c_str(), 0755);
 
     std::ofstream out(path);
     if (!out)
@@ -548,7 +551,8 @@ void save_saved_artists(const std::vector<SavedArtist> &artists)
     }
 
     std::string path = saved_artists_file_path();
-    p100_ensure_parent_dir(path);
+    std::string dir = p100_parent_dir(path);
+    mkdir(dir.c_str(), 0755);
 
     std::ofstream out(path);
     if (!out)

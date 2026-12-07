@@ -159,6 +159,11 @@ $lnk = $ws.CreateShortcut("$sm\crossfade.lnk")
 $lnk.TargetPath    = "$Root\bin\crossfade.exe"
 $lnk.WorkingDirectory = "$Root\bin"
 $lnk.Description   = "crossfade - YouTube Music desktop client"
+# Point at the .ico rather than the exe so Explorer picks up a new icon on
+# upgrade instead of reusing its cached copy of the old executive's icon.
+if (Test-Path "$Root\bin\crossfade.ico") {
+    $lnk.IconLocation = "$Root\bin\crossfade.ico,0"
+}
 $lnk.Save()
 
 $lnk2 = $ws.CreateShortcut("$sm\crossfade-login.lnk")

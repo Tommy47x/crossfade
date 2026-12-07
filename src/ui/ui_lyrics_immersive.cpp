@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "ui_audio_reactive.h"
 #include "ui_backdrop.h"
+#include "ui_components.h"
 #include "ui_icons.h"
 #include "ui_layout.h"
 #include "ui_theme.h"
@@ -648,9 +649,7 @@ void draw_cover_card(ImDrawList *dl, const Track &display, ImVec2 focal,
     const float rounding = std::max(8.0f, art * 0.035f);
     dl->AddRectFilled(ImVec2(p0.x + 8.0f, p0.y + 14.0f), ImVec2(p1.x + 8.0f, p1.y + 14.0f),
                       ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.30f * alpha), rounding);
-    TextureInfo ti = texture_info(texture_highres_url(display.thumbnail_url, display.id));
-    if (ti.id == 0)
-        ti = texture_info(display.thumbnail_url);
+    TextureInfo ti = texture_cover_info(display.thumbnail_url, display.id);
     if (ti.id != 0)
     {
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
@@ -698,9 +697,7 @@ void draw_cover_column(ImDrawList *dl, const Track &display, ImVec2 centre,
     const float rounding = std::max(8.0f, art * 0.035f);
     dl->AddRectFilled(ImVec2(p0.x + 10.0f, p0.y + 18.0f), ImVec2(p1.x + 10.0f, p1.y + 18.0f),
                       ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.34f * alpha), rounding);
-    TextureInfo ti = texture_info(texture_highres_url(display.thumbnail_url, display.id));
-    if (ti.id == 0)
-        ti = texture_info(display.thumbnail_url);
+    TextureInfo ti = texture_cover_info(display.thumbnail_url, display.id);
     if (ti.id != 0)
     {
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
@@ -1369,6 +1366,37 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 draw_cover_at(display, cover_card, cover_x, view_a, 0.0f);
             g_imm.cover_x = cover_x;
             g_imm.cover_card = cover_card;
+
+            // Clicking the artwork leaves the immersive view, mirroring the
+            // docked panel's art (which enters it).
+            ImVec2 ap0, ap1;
+            if (cover_card)
+            {
+                const float s = std::min(w, h);
+                const float art = std::min(s * 0.48f, std::min(w * 0.44f, 520.0f));
+                ap0 = ImVec2(cover_x - art * 0.5f, focal_y - art * 0.62f);
+                ap1 = ImVec2(ap0.x + art, ap0.y + art);
+            }
+            else
+            {
+                const float art =
+                    std::min(std::min(cover_col_w * 0.86f, h * 0.56f), 560.0f);
+                const ImVec2 cc(cover_x, h * 0.43f);
+                ap0 = ImVec2(cc.x - art * 0.5f, cc.y - art * 0.55f);
+                ap1 = ImVec2(ap0.x + art, ap0.y + art);
+            }
+            if (!transitioning)
+            {
+                ImGui::SetCursorScreenPos(ap0);
+                ImGui::InvisibleButton("##immersive_cover",
+                                       ImVec2(ap1.x - ap0.x, ap1.y - ap0.y));
+                if (ImGui::IsItemHovered())
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (ImGui::IsItemClicked())
+                    ui_toggle_immersive_lyrics(state);
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                    ImGui::OpenPopup("TrackContextMenu");
+            }
         }
 
         // ---- Lyrics ----
@@ -1907,6 +1935,9 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
         {
             set_lyrics_animating(false);
         }
+
+        // Right-clicking the artwork opens the same track menu as the rows.
+        ui_track_context_menu(state, display, false, false, nullptr, nullptr, nullptr);
 
         ImGui::EndPopup();
     }

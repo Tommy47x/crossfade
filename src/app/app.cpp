@@ -61,6 +61,12 @@
 #else
 #include "notifications.h"
 #include <SDL_syswm.h>
+#include <windows.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
+// Resource ids from win32/crossfade.rc (the app icon variants).
+#define P100_APP_ICON 101
+#define P100_APP_ICON_LIGHT 102
 #endif
 
 // DLOG / DNOW live in app_internal.h so the split app modules share them.
@@ -542,6 +548,98 @@ static long long active_frame_ms(const Settings &settings, SDL_Window *window)
 // ----------------------------------------------------------------------
 // Main
 // ----------------------------------------------------------------------
+#ifdef P100_WINDOWS
+// Keep the native window chrome in step with the UI theme: caption/border
+// colours on Windows 11, DarkMode_Explorer on Windows 10, plus the icon
+// variant that reads on the current taskbar colour.
+static void apply_window_chrome(SDL_Window *window)
+{
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(window, &info))
+        return;
+    HWND hwnd = info.info.win.window;
+    const bool light_ui = ui_theme_is_light();
+
+    // The taskbar follows the system mode, the caption follows the app mode
+    // (Windows 10) or the UI theme (Windows 11).
+    bool light_system = false, light_apps = true;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0,
+                      KEY_QUERY_VALUE, &key) == ERROR_SUCCESS)
+    {
+        DWORD value = 0, size = sizeof(value), type = 0;
+        if (RegQueryValueExW(key, L"SystemUsesLightTheme", nullptr, &type, (BYTE *)&value, &size) ==
+            ERROR_SUCCESS)
+            light_system = value != 0;
+        value = 0;
+        size = sizeof(value);
+        if (RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type, (BYTE *)&value, &size) ==
+            ERROR_SUCCESS)
+            light_apps = value != 0;
+        RegCloseKey(key);
+    }
+
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    auto load_icon = [inst](int res_id, int cx, int cy) -> HICON {
+        HICON icon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(res_id), IMAGE_ICON, cx, cy,
+                                       LR_SHARED);
+        if (!icon)
+            icon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(res_id), IMAGE_ICON, 0, 0,
+                                     LR_DEFAULTSIZE | LR_SHARED);
+        return icon;
+    };
+
+    const UiColors &c = ui_c();
+    auto cref = [](const ImVec4 &v) -> DWORD {
+        return (DWORD)((BYTE)(v.z * 255.0f) << 16) | ((BYTE)(v.y * 255.0f) << 8) |
+               (BYTE)(v.x * 255.0f);
+    };
+    DWORD caption = cref(c.bg);
+    DWORD caption_text = cref(c.text);
+    DWORD border_color = cref(c.border);
+    BOOL dark = light_ui ? FALSE : TRUE;
+    // Windows 11: colour the caption to match the app.
+    const bool win11 = SUCCEEDED(DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption)));
+    if (win11)
+    {
+        DwmSetWindowAttribute(hwnd, 36, &caption_text, sizeof(caption_text));
+        DwmSetWindowAttribute(hwnd, 34, &border_color, sizeof(border_color));
+    }
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+    DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+    // Windows 10 styles its frame border from the window theme.
+    SetWindowTheme(hwnd, light_ui ? nullptr : L"DarkMode_Explorer", nullptr);
+
+    // Two variants of the mark: the white-ribbon one for dark surfaces and the
+    // dark-ribbon one for light surfaces. The caption and the taskbar can have
+    // different backgrounds, so they get their own copy.
+    const bool caption_light = win11 ? light_ui : light_apps;
+    HICON icon_big = load_icon(light_system ? P100_APP_ICON_LIGHT : P100_APP_ICON,
+                               GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+    HICON icon_small = load_icon(caption_light ? P100_APP_ICON_LIGHT : P100_APP_ICON,
+                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+    if (icon_big)
+    {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon_big);
+        SetClassLongPtrW(hwnd, GCLP_HICON, (LONG_PTR)icon_big);
+    }
+    if (icon_small)
+    {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)icon_small);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL2, (LPARAM)icon_small);
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, (LONG_PTR)icon_small);
+    }
+
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_DLGMODALFRAME);
+
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+}
+#endif
+
 int app_run(int argc, char **argv)
 {
     bool autoplay_last = false;
@@ -930,6 +1028,7 @@ int app_run(int argc, char **argv)
     SDL_VERSION(&wm_info.version);
     if (SDL_GetWindowWMInfo(window, &wm_info))
         native_window = (void *)wm_info.info.win.window;
+    apply_window_chrome(window);
 #endif
     auto mpris = std::make_unique<MprisPlayer>(g_state, g_player_raw, native_window);
     g_mpris = mpris.get();
@@ -1811,10 +1910,30 @@ int app_run(int argc, char **argv)
             // before any pending resolve or crossfade decision.
             rebuild_queue_from_source();
 
+            // A search-result song queues its station behind the selected
+            // track once the fetch lands, replacing the search-list fallback.
+            consume_search_radio();
+
             // Crossfade: when the current track is about to end, append
             // the next (cached) one to mpv's playlist so audio-crossfade
             // can overlap the two. Also applies the settings value.
             maybe_start_crossfade();
+
+            // Audio predownloads are capped (playback.bg_downloads) and can
+            // fail, and the one-shot pass at track start runs before endless
+            // radio has appended anything. Retry while a track plays so the
+            // next song is cached before the crossfade window: otherwise the
+            // fade is skipped and the transition is a hard cut.
+            {
+                static std::chrono::steady_clock::time_point s_last_predownload{};
+                const auto now = std::chrono::steady_clock::now();
+                if (g_state.playing.load() && !g_state.loading &&
+                    now - s_last_predownload >= std::chrono::seconds(8))
+                {
+                    s_last_predownload = now;
+                    predownload_next_track();
+                }
+            }
 
             // Right-click Download: start the worker requested by the UI.
             if (!g_state.download_request_id.empty())
@@ -2709,13 +2828,24 @@ int app_run(int argc, char **argv)
             // is a UI-thread string; see AppState::status_ready_pending).
             if (g_state.status_ready_pending.exchange(false))
                 g_state.status_text = "Ready.";
+#ifdef P100_WINDOWS
+            // Repaint the native frame when the light/dark theme settles.
+            static bool chrome_light = ui_theme_is_light();
+            if (chrome_light != ui_theme_is_light())
+            {
+                chrome_light = ui_theme_is_light();
+                apply_window_chrome(window);
+            }
+#endif
 
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplSDL2_NewFrame();
             smooth_scroll_begin_frame(); // capture & zero io.MouseWheel BEFORE NewFrame consumes it
+            ui_popup_blur_reset();       // popups re-register while this frame is built
             ImGui::NewFrame();           // now sees io.MouseWheel == 0 → no default scroll
 
             process_texture_queue();
+            playlist_export_poll(g_state);
 
             // Mirror crossfade state for the backdrop transition. The colour
             // wash eases over the same window as the audio blend.
@@ -2765,6 +2895,8 @@ int app_run(int argc, char **argv)
             // after the other windows): the search typeahead dropdown.
             draw_search_suggestions_overlay(g_state);
             updater::poll();
+            draw_playlist_export_popup(g_state);
+            draw_playlist_export_progress(g_state);
             ui_auth_poll(g_state);
             // Toasts normally sit above everything, but they would break the
             // immersive lyrics takeover (their windows are pulled to the front
@@ -2851,7 +2983,61 @@ int app_run(int argc, char **argv)
             glClear(GL_COLOR_BUFFER_BIT);
             ui_hero_blur_process();
             ui_backdrop_render_shader();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            ImDrawData *draw_data = ImGui::GetDrawData();
+            const int glass_count = ui_popup_blur_count();
+            if (glass_count > 0)
+            {
+                // Popups that asked for frosted glass need the framebuffer
+                // behind them blurred *this* frame. Render the command lists
+                // in slices, and between the slice that ends at a popup and
+                // that popup's own list, capture and blur its region.
+                const ImVec2 fb_scale = draw_data->FramebufferScale;
+                const int fb_w = (int)(draw_data->DisplaySize.x * fb_scale.x);
+                const int fb_h = (int)(draw_data->DisplaySize.y * fb_scale.y);
+
+                auto render_range = [&](int from, int to) {
+                    if (to <= from)
+                        return;
+                    ImDrawData slice = *draw_data;
+                    slice.CmdLists.clear();
+                    for (int i = from; i < to; ++i)
+                        slice.CmdLists.push_back(draw_data->CmdLists[i]);
+                    slice.CmdListsCount = to - from;
+                    ImGui_ImplOpenGL3_RenderDrawData(&slice);
+                };
+
+                struct GlassEntry
+                {
+                    int cmd_index = -1;
+                    int slot = -1;
+                };
+                std::vector<GlassEntry> entries;
+                for (int i = 0; i < glass_count; ++i)
+                {
+                    const int index = ui_popup_blur_index(i, draw_data);
+                    if (index >= 0)
+                        entries.push_back({index, i});
+                }
+                std::sort(entries.begin(), entries.end(),
+                          [](const GlassEntry &a, const GlassEntry &b) {
+                              return a.cmd_index < b.cmd_index;
+                          });
+                int drawn = 0;
+                for (const GlassEntry &entry : entries)
+                {
+                    if (entry.cmd_index < drawn)
+                        continue;
+                    render_range(drawn, entry.cmd_index);
+                    ui_popup_blur_apply(entry.slot, draw_data->DisplayPos,
+                                        fb_scale, fb_w, fb_h);
+                    drawn = entry.cmd_index;
+                }
+                render_range(drawn, draw_data->CmdListsCount);
+            }
+            else
+            {
+                ImGui_ImplOpenGL3_RenderDrawData(draw_data);
+            }
             SDL_GL_SwapWindow(window);
             if (!first_frame_done)
             {

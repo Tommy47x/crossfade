@@ -589,6 +589,12 @@ static bool draw_list_hero(AppState &state, const std::vector<Track> &tracks,
         clear_index = (int)actions.size();
         actions.push_back({"Clear history", UiIcon::Close, false, true, "Clear"});
     }
+    int export_index = -1;
+    if (downloads && !tracks.empty())
+    {
+        export_index = (int)actions.size();
+        actions.push_back({"Export MP3s", UiIcon::Download, false, true, "MP3"});
+    }
 
     const char *scope = liked ? "liked" : downloads ? "downloads" : "history";
     const int clicked = ui_hero(eyebrow, title, sub, cover, fallback, scope,
@@ -609,6 +615,10 @@ static bool draw_list_hero(AppState &state, const std::vector<Track> &tracks,
         const int pick = (int)((double)rand() / ((double)RAND_MAX + 1.0) *
                                (double)tracks.size());
         ui_play_track(state, tracks[std::min(pick, (int)tracks.size() - 1)], -1);
+    }
+    else if (clicked == export_index && !tracks.empty())
+    {
+        open_playlist_mp3_export(state, "Downloads", tracks);
     }
     return false;
 }

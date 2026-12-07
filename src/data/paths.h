@@ -22,10 +22,14 @@ std::string p100_config_dir();
 bool p100_ensure_config_dir();
 std::string p100_config_path(const std::string &leaf);
 
-// Create the parent directory of a file path. Splitting on '/' is wrong on
-// Windows (paths are built with '\' there), which once turned session.json
-// into a directory and stopped the session from ever being saved.
-void p100_ensure_parent_dir(const std::string &file_path);
+// Parent directory of `path`, handling both '/' and '\\'. std::filesystem on
+// Windows produces backslashes, so the old `rfind('/')` split returned the
+// whole path and `mkdir()` then created a directory named after the file.
+std::string p100_parent_dir(const std::string &path);
+
+// Removes a stray directory that occupies a file path (artifact of the old
+// split bug). Only an empty directory is removed; anything else is left alone.
+void p100_clear_stray_dir(const std::string &path);
 
 // Read-only app files: backend scripts and assets/fonts. Resolves the
 // installed layout (<prefix>/share/p100), the dev tree, and $P100_SHARE_DIR.

@@ -206,6 +206,9 @@ BackendError take_backend_error();
 std::vector<Track> parse_track_array(const std::string &json);
 
 std::vector<Track> fetch_recommendations(bool force_fresh = false, int limit = 40);
+// Persist the Home feed shown to the user (including any radio fallback) so
+// the next launch paints it immediately while the network refresh runs.
+void cache_home_feed(const std::vector<Track> &tracks);
 // Append the next page of the personalized Home feed. has_more is true while
 // YouTube still returned a continuation token.
 std::vector<Track> fetch_recommendations_more(bool &has_more);
@@ -489,6 +492,8 @@ std::string backend_auth_file_path();
 std::string backend_reauth_command();
 std::string backend_script_path();
 std::string backend_python_path();
+// Resolved yt-dlp executable (venv sibling, app dir, or PATH fallback).
+std::string ytdlp_binary_path();
 // The same interpreter as pythonw.exe when available (no console window for
 // GUI helpers such as the sign-in window).
 std::string backend_pythonw_path();

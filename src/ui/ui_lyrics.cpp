@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "tunables.h"
 #include "ui_backdrop.h"
+#include "ui_components.h"
 #include "mpvplayer.h"
 #include "texture.h"
 #include <algorithm>
@@ -423,17 +424,36 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             x = ImGui::GetCursorPosX();
         ImGui::SetCursorPosX(x);
 
-        TextureInfo ti = texture_info(display.thumbnail_url);
+        // Same lazy high-resolution art as the immersive view: the best
+        // available cover (maxres -> 640px -> original), falling back while
+        // the upgrade loads.
+        TextureInfo ti = texture_cover_info(display.thumbnail_url, display.id);
         if (ti.id)
         {
             float u0, v0, u1, v1;
             cover_uv(ti, art, art, u0, v0, u1, v1);
-            ImGui::Image((void *)(intptr_t)ti.id, ImVec2(art, art),
-                         ImVec2(u0, v0), ImVec2(u1, v1));
-            ImVec2 amin = ImGui::GetItemRectMin();
-            ImVec2 amax = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddRect(amin, amax,
-                                                IM_COL32(255, 255, 255, 28), 4.0f);
+            const ImVec2 ip = ImGui::GetCursorScreenPos();
+            ImGui::InvisibleButton("##lyrics_cover", ImVec2(art, art));
+            const bool cover_hovered = ImGui::IsItemHovered();
+            const bool cover_clicked = ImGui::IsItemClicked();
+            ImDrawList *cover_dl = ImGui::GetWindowDrawList();
+            const ImVec2 iq(ip.x + art, ip.y + art);
+            cover_dl->AddImage((void *)(intptr_t)ti.id, ip, iq, ImVec2(u0, v0),
+                               ImVec2(u1, v1),
+                               cover_hovered ? IM_COL32(255, 255, 255, 240)
+                                             : IM_COL32(255, 255, 255, 255));
+            cover_dl->AddRect(ip, iq,
+                              cover_hovered ? IM_COL32(255, 255, 255, 70)
+                                            : IM_COL32(255, 255, 255, 28),
+                              4.0f);
+            if (cover_hovered)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                ImGui::OpenPopup("TrackContextMenu");
+            // Same gesture as the full-screen lyrics button: click the art to
+            // dive into the immersive view, click it there to come back.
+            if (cover_clicked)
+                ui_toggle_immersive_lyrics(state);
         }
         else
         {
@@ -458,6 +478,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         open_album_from_track(state, t);
     }
     ImGui::PopFont();
+    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        ImGui::OpenPopup("TrackContextMenu");
     if (!display.artist.empty())
     {
         std::string artist_str = ui_ellipsize(g_ui_fonts.body, 26.0f,
@@ -478,6 +500,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         }
         ImGui::PopStyleColor();
     }
+    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        ImGui::OpenPopup("TrackContextMenu");
 
     // Sync status -- shown for both states, so it's obvious whether the lines
     // can highlight / be clicked to seek. Centred as a single row.
@@ -859,6 +883,10 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                                   g_anim.auto_scroll));
         }
     }
+
+    // Right-clicked from the header (art, title or artist): the same menu as
+    // the list rows, drawn inside this panel's window.
+    ui_track_context_menu(state, display, false, false, nullptr, nullptr, nullptr);
 
     ImGui::PopStyleVar(); // lyrics panel enter alpha
     ImGui::EndChild();

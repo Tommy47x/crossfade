@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(crossfade VERSION 0.6.3 LANGUAGES C CXX)
+project(crossfade VERSION 0.7.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -89,6 +89,7 @@ set(SOURCES
     src/app/app_input.cpp
     src/app/app_playback.cpp
     src/app/app_workers.cpp
+    src/app/playlist_export.cpp
     src/app/search_top.cpp
     src/app/warm_start.cpp
     src/app/data_transfer.cpp
@@ -167,6 +168,7 @@ if(P100_WIN)
     # win_process.cpp keeps helper processes console-free for the GUI build.
     list(APPEND SOURCES
         src/core/win_process.cpp
+        win32/crossfade.rc
         win32/media_session.cpp
         win32/mpris_windows.cpp
         win32/notifications.cpp
@@ -235,6 +237,8 @@ if(P100_WIN)
         crypt32
         shell32
         advapi32
+        dwmapi
+        uxtheme
         runtimeobject
         dbghelp
     )
@@ -269,8 +273,11 @@ install(DIRECTORY py/cf_backend
     DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/py
 )
 install(DIRECTORY assets/fonts DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/assets)
+install(FILES assets/crossfade-mark-dark-256.png assets/crossfade-mark-light-256.png DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/assets)
 install(PROGRAMS scripts/crossfade-login DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(PROGRAMS scripts/crossfade-login-helper.py
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/scripts)
+install(PROGRAMS scripts/crossfade-export-playlist.py
     DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/scripts)
 install(PROGRAMS scripts/bootstrap-venv.sh
     DESTINATION ${CMAKE_INSTALL_DATADIR}/crossfade/scripts)

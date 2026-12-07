@@ -8,6 +8,7 @@
 #include <vector>
 #include <array>
 #include <unordered_map>
+#include <unordered_set>
 #include <queue>
 #include <thread>
 #include <atomic>
@@ -492,6 +493,38 @@ static TextureInfo store_texture(const std::string &url, std::vector<unsigned ch
     return info;
 }
 
+// Bundled artwork (the app mark, etc). Decoded once on the main thread and
+// cached under the file path, so it can be drawn like any cover texture.
+TextureInfo texture_local_file(const std::string &path)
+{
+    if (path.empty())
+        return TextureInfo();
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = texture_cache.find(path);
+        if (it != texture_cache.end())
+            return it->second;
+    }
+    // Remember misses so a missing asset does not hit the disk every frame.
+    static std::unordered_set<std::string> missing_files;
+    if (missing_files.count(path))
+        return TextureInfo();
+
+    int width = 0, height = 0, channels = 0;
+    unsigned char *pixels = stbi_load(path.c_str(), &width, &height, &channels, 4);
+    if (!pixels || width <= 0 || height <= 0)
+    {
+        if (pixels)
+            stbi_image_free(pixels);
+        missing_files.insert(path);
+        return TextureInfo();
+    }
+
+    std::vector<unsigned char> buffer(pixels, pixels + (std::size_t)width * height * 4);
+    stbi_image_free(pixels);
+    return store_texture(path, buffer, width, height);
+}
+
 // -----------------------------------------------------------------------
 // Loader worker pool. A thread + a curl subprocess per thumbnail (spawned
 // straight from the UI thread) made fast scrolling a fork/exec storm; a
@@ -887,4 +920,32 @@ std::string get_cached_thumbnail_path(const std::string &url)
         return fname;
     }
     return "";
+}
+TextureInfo texture_cover_info(const std::string &url, const std::string &video_id)
+{
+    if (url.empty() && video_id.size() != 11)
+        return TextureInfo{};
+
+    const std::string hi = texture_highres_url(url, video_id);
+    if (!hi.empty() && hi != url)
+    {
+        TextureInfo up = texture_info(hi);
+        if (up.id != 0)
+            return up;
+
+        // Many older uploads have no maxresdefault. Once that upgrade has
+        // definitively failed, settle for the 640px cut before dropping back
+        // to the original thumbnail.
+        const std::string maxres = "maxresdefault.jpg";
+        const std::size_t at = hi.rfind(maxres);
+        if (at != std::string::npos && is_in_failure_backoff(hi))
+        {
+            std::string sd = hi;
+            sd.replace(at, maxres.size(), "sddefault.jpg");
+            TextureInfo mid = texture_info(sd);
+            if (mid.id != 0)
+                return mid;
+        }
+    }
+    return texture_info(url);
 }

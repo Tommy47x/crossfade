@@ -80,7 +80,11 @@ AppLayout ui_compute_layout(const AppState &state, const ImGuiIO &io)
 
         float target_w = 0.0f;
         bool target_docked = true;
-        if (state.settings.lyrics_panel_open)
+        // The lyrics drawer is a "now playing" surface: don't reserve the
+        // content width for it while nothing is playing.
+        const bool want_lyrics =
+            state.settings.lyrics_panel_open && !state.current_track_id.empty();
+        if (want_lyrics)
         {
             target_w = clampf(want, l.lyrics_min_w, l.lyrics_max_w);
             target_docked = l.body_size.x - target_w - l.gap >= list_min;
@@ -89,10 +93,9 @@ AppLayout ui_compute_layout(const AppState &state, const ImGuiIO &io)
         }
 
         static bool s_last_docked = true;
-        if (state.settings.lyrics_panel_open)
+        if (want_lyrics)
             s_last_docked = target_docked;
-        const bool docked_mode = state.settings.lyrics_panel_open ? target_docked
-                                                                  : s_last_docked;
+        const bool docked_mode = want_lyrics ? target_docked : s_last_docked;
 
         if (docked_mode)
         {
@@ -101,7 +104,7 @@ AppLayout ui_compute_layout(const AppState &state, const ImGuiIO &io)
             l.lyrics_w = anim_lyrics_w;
             l.lyrics_docked = true;
         }
-        else if (state.settings.lyrics_panel_open)
+        else if (want_lyrics)
         {
             // Not enough room to dock: the panel takes over the content area.
             l.lyrics_open = true;
