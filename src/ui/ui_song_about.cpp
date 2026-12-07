@@ -52,6 +52,7 @@ bool g_open = false;
 uint64_t g_epoch = 0;
 size_t g_seen_comments = 0;
 double g_comments_start = -1.0;
+double g_typing_start = -1.0;
 double g_opened_at = -1.0;
 
 std::string format_count(const std::string &raw)
@@ -146,6 +147,7 @@ void draw_song_about(AppState &state)
             g_view.extras_loading = g_view.loading;
             g_seen_comments = 0;
             g_comments_start = -1.0;
+            g_typing_start = -1.0;
         }
         g_open = true;
         g_opened_at = ImGui::GetTime();
@@ -464,12 +466,23 @@ void draw_song_about(AppState &state)
         if (view.extras_loading)
         {
             ImGui::Dummy(ImVec2(0.0f, m.space_3));
-            const float pulse = 0.55f + 0.45f *
-                (0.5f + 0.5f * std::sin((float)ImGui::GetTime() * 3.0f));
+            if (g_typing_start < 0.0)
+                g_typing_start = ImGui::GetTime();
+            const std::string msg = "Loading comments and likes";
+            const double elapsed = ImGui::GetTime() - g_typing_start;
+            const int n = (int)std::min((double)msg.size(), elapsed * 24.0);
+            std::string shown = msg.substr(0, (size_t)std::max(0, n));
+            if (n < (int)msg.size())
+                shown += "|";
+            else
+            {
+                const int dots = 1 + ((int)(elapsed * 2.5) % 3);
+                shown += std::string((size_t)dots, '.');
+            }
             ui_push_small();
             ImGui::TextColored(ImVec4(ui_c().text_muted.x, ui_c().text_muted.y,
-                                      ui_c().text_muted.z, pulse),
-                               "Loading comments and likes...");
+                                      ui_c().text_muted.z, 0.95f),
+                               "%s", shown.c_str());
             ImGui::PopFont();
             if (ui_animations_enabled())
             {
