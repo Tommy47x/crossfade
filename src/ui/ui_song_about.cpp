@@ -219,6 +219,13 @@ void draw_song_about(AppState &state)
         return;
     }
 
+    // Click anywhere outside the card to dismiss it. Keep it open while the
+    // credit picker is up, since that popup sits outside this window.
+    const bool clicked_outside =
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        !ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+        !ImGui::IsPopupOpen("##about_artist_pick");
+
     // Entrance: the whole card fades in over ~0.16 s.
     float anim = 1.0f;
     if (ui_animations_enabled() && g_opened_at >= 0.0)
@@ -597,7 +604,7 @@ void draw_song_about(AppState &state)
                            split_artist_names(view.track.artist),
                            view.track.artist_id);
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape) || clicked_outside)
         close_dialog();
 
     if (ui_animations_enabled() && anim < 0.999f)
