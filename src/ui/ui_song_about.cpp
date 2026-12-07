@@ -53,6 +53,7 @@ uint64_t g_epoch = 0;
 size_t g_seen_comments = 0;
 double g_comments_start = -1.0;
 double g_typing_start = -1.0;
+double g_body_start = -1.0;
 double g_opened_at = -1.0;
 
 std::string format_count(const std::string &raw)
@@ -148,6 +149,7 @@ void draw_song_about(AppState &state)
             g_seen_comments = 0;
             g_comments_start = -1.0;
             g_typing_start = -1.0;
+            g_body_start = -1.0;
         }
         g_open = true;
         g_opened_at = ImGui::GetTime();
@@ -251,6 +253,21 @@ void draw_song_about(AppState &state)
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         view = g_view;
+    }
+
+    if (!view.loading && g_body_start < 0.0)
+        g_body_start = ImGui::GetTime();
+    float body_t = 1.0f;
+    if (ui_animations_enabled() && g_body_start >= 0.0)
+    {
+        const float bt = (float)std::min(
+            1.0, (ImGui::GetTime() - g_body_start) / 0.35);
+        body_t = 1.0f - std::exp2(-10.0f * bt);
+        if (bt < 1.0f)
+        {
+            ui_anim_request();
+            state.repaint_requested = true;
+        }
     }
 
     const ImVec2 win_pos = ImGui::GetWindowPos();
@@ -372,14 +389,20 @@ void draw_song_about(AppState &state)
 
     // Stats line: views · likes · published · category.
     std::string stats;
-    const std::string views = format_count(view.view_count);
+    auto count_up = [&](const std::string &raw) {
+        const long long v = std::atoll(raw.c_str());
+        if (v <= 0)
+            return std::string();
+        return format_count(std::to_string((long long)((double)v * (double)body_t)));
+    };
+    const std::string views = count_up(view.view_count);
     if (!views.empty())
         stats = views + " views";
     std::string uploaded = view.publish_date;
     if (uploaded.empty() && view.upload_date.size() == 8)
         uploaded = view.upload_date.substr(0, 4) + "-" + view.upload_date.substr(4, 2) +
                    "-" + view.upload_date.substr(6, 2);
-    const std::string likes = format_count(view.likes);
+    const std::string likes = count_up(view.likes);
     if (!likes.empty())
     {
         if (!stats.empty())
@@ -405,10 +428,12 @@ void draw_song_about(AppState &state)
         stats += view.track.album;
     }
     ui_push_small();
-    ImGui::SetCursorScreenPos(ImVec2(text_x, ty));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, body_t);
+    ImGui::SetCursorScreenPos(ImVec2(text_x, ty + (1.0f - body_t) * 6.0f));
     ImGui::PushTextWrapPos(text_x + text_w);
     ImGui::TextColored(ui_c().text_dim, "%s", stats.c_str());
     ImGui::PopTextWrapPos();
+    ImGui::PopStyleVar();
     ImGui::PopFont();
     ty = ImGui::GetItemRectMax().y + m.space_3;
 
@@ -422,6 +447,8 @@ void draw_song_about(AppState &state)
                       ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
     smooth_scroll_child();
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, body_t);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (1.0f - body_t) * 8.0f);
     if (view.local)
     {
         ui_push_small();
@@ -532,12 +559,22 @@ void draw_song_about(AppState &state)
             const float av = 30.0f * ls;
             int uid = 0;
             auto draw_comment = [&](const SongComment &c, bool reply) {
-                ImGui::PushID(uid++);
+                const int ci = uid++;
+                ImGui::PushID(ci);
+                float caa = ca;
+                if (ui_animations_enabled() && g_comments_start >= 0.0)
+                {
+                    const float ct = (float)std::min(
+                        1.0, (ImGui::GetTime() - g_comments_start - 0.05 * ci) / 0.28);
+                    caa = ca * (1.0f - std::exp2(-10.0f * std::max(0.0f, ct)));
+                }
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (1.0f - caa) * 6.0f);
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (reply ? 30.0f * ls : 0.0f));
                 const float cav = reply ? av * 0.72f : av;
                 const ImVec2 cp = ImGui::GetCursorScreenPos();
                 draw_cover(ImGui::GetWindowDrawList(), c.avatar, cp,
-                           ImVec2(cp.x + cav, cp.y + cav), cav * 0.5f, ca);
+                           ImVec2(cp.x + cav, cp.y + cav), cav * 0.5f, caa);
                 ImGui::Dummy(ImVec2(cav, cav));
                 ImGui::SameLine(0.0f, m.space_2);
                 ImGui::BeginGroup();
@@ -560,6 +597,7 @@ void draw_song_about(AppState &state)
                 }
                 ImGui::EndGroup();
                 ImGui::Dummy(ImVec2(0.0f, m.space_2));
+                ImGui::PopStyleVar();
                 ImGui::PopID();
             };
 
@@ -599,6 +637,7 @@ void draw_song_about(AppState &state)
             ImGui::PopStyleVar();
         }
     }
+    ImGui::PopStyleVar();
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
