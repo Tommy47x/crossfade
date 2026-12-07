@@ -261,7 +261,7 @@ void draw_song_about(AppState &state)
     if (ui_animations_enabled() && g_body_start >= 0.0)
     {
         const float bt = (float)std::min(
-            1.0, (ImGui::GetTime() - g_body_start) / 0.35);
+            1.0, (ImGui::GetTime() - g_body_start) / 1.10);
         body_t = 1.0f - std::exp2(-10.0f * bt);
         if (bt < 1.0f)
         {
@@ -565,11 +565,19 @@ void draw_song_about(AppState &state)
                 if (ui_animations_enabled() && g_comments_start >= 0.0)
                 {
                     const float ct = (float)std::min(
-                        1.0, (ImGui::GetTime() - g_comments_start - 0.05 * ci) / 0.28);
-                    caa = ca * (1.0f - std::exp2(-10.0f * std::max(0.0f, ct)));
+                        1.0, (ImGui::GetTime() - g_comments_start - 0.06 * ci) / 0.42);
+                    const float cl = std::max(0.0f, ct);
+                    caa = ca * (1.0f - std::exp2(-10.0f * cl));
+                    const float u = cl - 1.0f;
+                    const float back = 1.0f + 2.2f * u * u * u + 1.2f * u * u;
+                    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
+                                         (1.0f - back) * 9.0f);
                 }
-                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (1.0f - caa) * 6.0f);
+                else
+                    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
+                if (!ui_animations_enabled() || g_comments_start < 0.0)
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 0.0f);
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (reply ? 30.0f * ls : 0.0f));
                 const float cav = reply ? av * 0.72f : av;
                 const ImVec2 cp = ImGui::GetCursorScreenPos();
@@ -618,12 +626,17 @@ void draw_song_about(AppState &state)
                 if (rn < (int)it->second.size())
                 {
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 30.0f * ls);
-                    if (ui_ghost_button("Show more replies",
-                                        ImVec2(0.0f, m.control_h * 0.8f)))
+                    ImGui::PushID(90000 + i);
+                    if (ui_pill_button("replies_more", "Show more replies",
+                                       UiIcon::ChevronDown,
+                                       ImGui::GetCursorScreenPos(),
+                                       ImVec2(0.0f, m.control_h * 0.82f), false, 1.0f,
+                                       true))
                     {
                         rv += 3;
                         state.repaint_requested = true;
                     }
+                    ImGui::PopID();
                 }
             }
             if (shown < (int)tops.size() &&
