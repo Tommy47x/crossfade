@@ -653,7 +653,8 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         }
         const std::vector<std::string> artist_names = split_artist_names(s_cur_artist);
         const bool multi_artist = artist_names.size() > 1;
-        const float sep_w = ui_measure_width(g_ui_fonts.body, artist_base, ", ");
+        const float sep_w = ui_measure_width(g_ui_fonts.body, artist_base, ", ") +
+                            4.0f * m.layout_scale;
         float names_w = 0.0f;
         for (size_t k = 0; k < artist_names.size(); ++k)
             names_w += ui_measure_width(g_ui_fonts.body, artist_base, artist_names[k]) +

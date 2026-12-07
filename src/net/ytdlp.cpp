@@ -3220,6 +3220,28 @@ SongAboutData backend_song_about(const std::string &video_id)
         if (!c.text.empty())
             out.comments.push_back(std::move(c));
     });
+    // The anonymous watch payload rarely carries the like count or comments;
+    // yt-dlp does. This uses the persistent Python backend when enabled and
+    // the disposable one-shot backend otherwise.
+    if (out.likes.empty() || out.comments.empty())
+    {
+        const std::string extra = send_command("song_extras " + video_id);
+        if (!extra.empty() && extra.find("\"error\"") == std::string::npos)
+        {
+            if (out.likes.empty())
+                out.likes = json_get_string(extra, "likes");
+            if (out.comments.empty())
+                for_each_json_object(extra, "comments", [&](const std::string &obj) {
+                    SongComment c;
+                    c.author = json_get_string(obj, "author");
+                    c.text = json_get_string(obj, "text");
+                    c.likes = json_get_string(obj, "likes");
+                    c.when = json_get_string(obj, "when");
+                    if (!c.text.empty())
+                        out.comments.push_back(std::move(c));
+                });
+        }
+    }
     return out;
 }
 

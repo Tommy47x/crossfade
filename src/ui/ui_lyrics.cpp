@@ -499,8 +499,9 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         {
             ImFont *font = ImGui::GetFont();
             const float fs = ImGui::GetFontSize();
-            const char *sep = ",  ";
-            const float sep_w = ui_measure_width(font, fs, sep);
+            const char *sep = ",";
+            const float sep_w = ui_measure_width(font, fs, ", ") +
+                                4.0f * ui_m().layout_scale;
             std::vector<float> widths(names.size());
             float total = 0.0f;
             for (size_t i = 0; i < names.size(); ++i)
@@ -513,7 +514,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             {
                 // The row would be cut off: one link asks which credit to open.
                 std::string artist_str =
-                    ui_ellipsize(font, fs, display.artist, content_w);
+                    ui_ellipsize(font, fs, display.artist, std::min(content_w, avail));
                 if (centered_link("##lyrics_artist_link", artist_str.c_str(),
                                   !display.id.empty(), "Choose artist"))
                     ImGui::OpenPopup("##lyrics_artist_pick");

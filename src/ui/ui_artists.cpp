@@ -952,61 +952,6 @@ void draw_artist_panel(AppState &state)
         ImGui::Dummy(ImVec2(0.0f, m.space_4));
     }
 
-    // Popularity: the artist's plays per month over the last year, in the
-    // same card language as the stats page. Local data, so it updates as you
-    // listen (Last.fm-style, without the external API).
-    {
-        int monthly[12] = {0};
-        time_t now = time(nullptr);
-        struct tm today_tm;
-        localtime_r(&now, &today_tm);
-        const std::string who = state.artist_name;
-        for (const PlayEvent &ev : state.play_log)
-        {
-            if (who.empty() || ev.artist.find(who) == std::string::npos)
-                continue;
-            time_t t = (time_t)ev.ts;
-            struct tm ev_tm;
-            localtime_r(&t, &ev_tm);
-            const int back = (today_tm.tm_year - ev_tm.tm_year) * 12 +
-                             (today_tm.tm_mon - ev_tm.tm_mon);
-            if (back >= 0 && back < 12)
-                monthly[11 - back]++;
-        }
-        int peak = 1;
-        for (int v : monthly)
-            peak = std::max(peak, v);
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float w = ImGui::GetContentRegionAvail().x;
-        const float h = 74.0f * m.layout_scale;
-        ImDrawList *dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
-                          ui_overlay_u32(state.settings.day_mode ? 0.03f : 0.045f),
-                          m.radius_md);
-        dl->AddRect(p, ImVec2(p.x + w, p.y + h), ui_border_u32(), m.radius_md);
-        ui_push_micro();
-        dl->AddText(g_ui_fonts.body, 15.0f * m.text_scale,
-                    ImVec2(p.x + m.space_4, p.y + m.space_2), ui_text_muted_u32(),
-                    "POPULARITY · PLAYS PER MONTH");
-        ImGui::PopFont();
-        const float chart_x = p.x + m.space_4;
-        const float chart_r = p.x + w - m.space_4;
-        const float bar_gap = 3.0f * m.layout_scale;
-        const float bar_w = std::max(2.0f, (chart_r - chart_x - bar_gap * 11.0f) / 12.0f);
-        const float base_y = p.y + h - m.space_3;
-        const float max_h = h - m.space_3 - 26.0f * m.layout_scale;
-        for (int i = 0; i < 12; ++i)
-        {
-            const float bh = std::max(2.0f, (float)monthly[i] / (float)peak * max_h);
-            dl->AddRectFilled(ImVec2(chart_x + i * (bar_w + bar_gap), base_y - bh),
-                              ImVec2(chart_x + i * (bar_w + bar_gap) + bar_w, base_y),
-                              i == 11 ? ui_accent_u32(0.95f) : ui_accent_u32(0.40f),
-                              std::min(3.0f * m.layout_scale, bar_w * 0.5f));
-        }
-        ImGui::Dummy(ImVec2(w, h));
-        ImGui::Dummy(ImVec2(0.0f, m.space_4));
-    }
-
     ui_section_header("Popular songs", nullptr);
     if (state.artist_songs.empty())
     {
@@ -1188,6 +1133,61 @@ void draw_artist_panel(AppState &state)
                 open_artist_view(state, a.browse_id, a.name);
             ImGui::PopID();
         }
+    }
+
+    // Popularity: the artist's plays per month over the last year, in the
+    // same card language as the stats page. Local data, so it updates as you
+    // listen (Last.fm-style, without the external API).
+    {
+        int monthly[12] = {0};
+        time_t now = time(nullptr);
+        struct tm today_tm;
+        localtime_r(&now, &today_tm);
+        const std::string who = state.artist_name;
+        for (const PlayEvent &ev : state.play_log)
+        {
+            if (who.empty() || ev.artist.find(who) == std::string::npos)
+                continue;
+            time_t t = (time_t)ev.ts;
+            struct tm ev_tm;
+            localtime_r(&t, &ev_tm);
+            const int back = (today_tm.tm_year - ev_tm.tm_year) * 12 +
+                             (today_tm.tm_mon - ev_tm.tm_mon);
+            if (back >= 0 && back < 12)
+                monthly[11 - back]++;
+        }
+        int peak = 1;
+        for (int v : monthly)
+            peak = std::max(peak, v);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        const float h = 74.0f * m.layout_scale;
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
+                          ui_overlay_u32(state.settings.day_mode ? 0.03f : 0.045f),
+                          m.radius_md);
+        dl->AddRect(p, ImVec2(p.x + w, p.y + h), ui_border_u32(), m.radius_md);
+        ui_push_micro();
+        dl->AddText(g_ui_fonts.body, 15.0f * m.text_scale,
+                    ImVec2(p.x + m.space_4, p.y + m.space_2), ui_text_muted_u32(),
+                    "POPULARITY · PLAYS PER MONTH");
+        ImGui::PopFont();
+        const float chart_x = p.x + m.space_4;
+        const float chart_r = p.x + w - m.space_4;
+        const float bar_gap = 3.0f * m.layout_scale;
+        const float bar_w = std::max(2.0f, (chart_r - chart_x - bar_gap * 11.0f) / 12.0f);
+        const float base_y = p.y + h - m.space_3;
+        const float max_h = h - m.space_3 - 26.0f * m.layout_scale;
+        for (int i = 0; i < 12; ++i)
+        {
+            const float bh = std::max(2.0f, (float)monthly[i] / (float)peak * max_h);
+            dl->AddRectFilled(ImVec2(chart_x + i * (bar_w + bar_gap), base_y - bh),
+                              ImVec2(chart_x + i * (bar_w + bar_gap) + bar_w, base_y),
+                              i == 11 ? ui_accent_u32(0.95f) : ui_accent_u32(0.40f),
+                              std::min(3.0f * m.layout_scale, bar_w * 0.5f));
+        }
+        ImGui::Dummy(ImVec2(w, h));
+        ImGui::Dummy(ImVec2(0.0f, m.space_4));
     }
 
     ImGui::Dummy(ImVec2(0.0f, m.space_4));
