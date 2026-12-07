@@ -249,6 +249,7 @@ struct CircleRipple
 };
 
 constexpr int kCircleRipples = 12;
+constexpr float kCircleRippleLife = 1.85f;
 
 struct ImmersiveAnim
 {
@@ -392,6 +393,57 @@ void soft_glow(ImDrawList *dl, ImVec2 centre, float radius, ImVec4 col,
         }
     }
 }
+
+// Smooth glowing ring. Unlike AddCircle, the colour is a vertex-interpolated
+// bell across the whole band (zero at both edges, brightest in the middle), so
+// a wavefront reads as a soft halo like the ambient background blooms instead
+// of a hard pen stroke.
+void soft_ring(ImDrawList *dl, ImVec2 centre, float radius, float width,
+               ImVec4 col, float peak, int segs = 144)
+{
+    if (radius <= 0.5f || width <= 0.25f || peak <= 0.0005f)
+        return;
+    constexpr int kRows = 8;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    const int vtx_count = (kRows + 1) * segs;
+    const int idx_count = kRows * segs * 6;
+    const unsigned int base = dl->VtxBuffer.Size;
+    dl->PrimReserve(idx_count, vtx_count);
+
+    const float inner = radius - width * 0.5f;
+    for (int r = 0; r <= kRows; ++r)
+    {
+        const float t = (float)r / (float)kRows;
+        const float rr = inner + width * t;
+        const float edge = 1.0f - std::fabs(2.0f * t - 1.0f);
+        const float a = peak * edge * edge;
+        const ImU32 c = ImGui::GetColorU32(ImVec4(col.x, col.y, col.z, a));
+        for (int s = 0; s < segs; ++s)
+        {
+            const float ang = (float)s / (float)segs * 6.28318530718f;
+            dl->PrimWriteVtx(ImVec2(centre.x + std::cos(ang) * rr,
+                                    centre.y + std::sin(ang) * rr),
+                             uv, c);
+        }
+    }
+
+    for (int r = 0; r < kRows; ++r)
+    {
+        const unsigned int a0 = base + r * segs;
+        const unsigned int a1 = a0 + segs;
+        for (int s = 0; s < segs; ++s)
+        {
+            const int n = (s + 1) % segs;
+            dl->PrimWriteIdx((ImDrawIdx)(a0 + s));
+            dl->PrimWriteIdx((ImDrawIdx)(a1 + s));
+            dl->PrimWriteIdx((ImDrawIdx)(a1 + n));
+            dl->PrimWriteIdx((ImDrawIdx)(a0 + s));
+            dl->PrimWriteIdx((ImDrawIdx)(a1 + n));
+            dl->PrimWriteIdx((ImDrawIdx)(a0 + n));
+        }
+    }
+}
+
 ImVec4 mix4(const ImVec4 &a, const ImVec4 &b, float t)
 {
     return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
@@ -1401,7 +1453,7 @@ void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
                 if (!rp.active)
                     continue;
                 rp.age += dt;
-                if (rp.age >= 1.55f)
+                if (rp.age >= kCircleRippleLife)
                     rp.active = false;
             }
         }
@@ -1444,9 +1496,9 @@ void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
             const CircleRipple &rp = anim.circle_ripples[i];
             if (!rp.active)
                 continue;
-            const float t = clampf(rp.age / 1.55f, 0.0f, 1.0f);
+            const float t = clampf(rp.age / kCircleRippleLife, 0.0f, 1.0f);
             // Quick launch, gentle deceleration: a drop spreading outward.
-            const float ease = 1.0f - std::pow(1.0f - t, 3.0f);
+            const float ease = 1.0f - std::pow(1.0f - t, 2.4f);
             const float r = start_r + (max_r - start_r) * ease;
             const float fade = (1.0f - t) * (1.0f - t);
             const float gap = ui_px(9.0f) + ui_px(18.0f) * rp.strength;
@@ -1456,19 +1508,17 @@ void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
                 if (rr < start_r)
                     continue;
                 const float trail = k == 0 ? 1.0f : (k == 1 ? 0.52f : 0.26f);
-                const float a =
-                    0.34f * rp.strength * fade * trail * view_a;
-                if (a <= 0.002f)
+                const float peak =
+                    0.32f * rp.strength * fade * trail * view_a;
+                if (peak <= 0.002f)
                     continue;
-                const ImU32 col = ImGui::GetColorU32(
-                    ImVec4(accent.x, accent.y, accent.z, a));
-                const ImU32 halo = ImGui::GetColorU32(
-                    ImVec4(accent.x, accent.y, accent.z, a * 0.26f));
-                const float thick =
-                    std::max(ui_px(1.0f), thickness * 0.20f) *
-                    (k == 0 ? 1.0f : 0.72f);
-                dl->AddCircle(centre, rr, halo, 128, thick * 3.6f);
-                dl->AddCircle(centre, rr, col, 128, thick);
+                // Vertex-interpolated bell band, matching the soft ambient
+                // blooms rather than a hard 1px ring.
+                const float band =
+                    std::max(ui_px(6.0f),
+                             thickness * (1.15f + 0.95f * rp.strength)) *
+                    (k == 0 ? 1.0f : 0.82f);
+                soft_ring(dl, centre, rr, band, accent, peak, 160);
             }
         }
 
