@@ -239,6 +239,17 @@ TextLayout layout_text(ImFont *font, const std::string &text, float max_w,
     return out;
 }
 
+// One high-note "drop": a group of smooth concentric wavefronts that emerges
+// from under the circle and travels to the edge of the takeover.
+struct CircleRipple
+{
+    bool active = false;
+    float age = 0.0f;
+    float strength = 0.0f;
+};
+
+constexpr int kCircleRipples = 12;
+
 struct ImmersiveAnim
 {
     std::string track;
@@ -311,6 +322,15 @@ struct ImmersiveAnim
     float energy_held_density = 0.0f;
     float energy_held_beat = 0.0f;
     float energy_held_pluck = 0.0f;
+    // Rendering-only state for the high-note water ripples. This never feeds
+    // back into the timer; it only remembers recent drops and their ages.
+    CircleRipple circle_ripples[kCircleRipples];
+    int circle_ripple_next = 0;
+    float circle_high_prev = 0.0f;
+    float circle_high_cool = 0.0f;
+    float circle_drop = 0.0f;
+    float circle_pulse = 1.0f;
+    bool circle_init = false;
 };
 
 // Soft radial bloom used to carry the app's album-colour backdrop into the
@@ -1309,9 +1329,9 @@ EnergyLoader prepare_energy_loader(const AppState &state, MpvPlayer &player,
 }
 
 void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
-                        const ImVec2 &wp, float left, float right,
-                        float center_y, float size, float view_a, bool motion,
-                        bool &animating)
+                        ImmersiveAnim &anim, const ImVec2 &wp, float left,
+                        float right, float center_y, float size, float view_a,
+                        bool motion, bool &animating)
 {
     if (!dl || view_a <= 0.003f || left >= right ||
         (!loader.active && !loader.hit))
@@ -1335,33 +1355,163 @@ void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
 
     if (loader.active)
     {
-        // Theme-coloured track and clockwise fill from twelve o'clock.
-        soft_glow(dl, centre, radius * 1.15f, accent,
-                  (0.060f + 0.035f * loader.beat +
-                   0.020f * loader.pluck) * view_a, 4, 48);
-        dl->AddCircleFilled(centre, radius, ui_accent_u32(0.016f * view_a), 64);
-        dl->AddCircle(centre, radius, ui_accent_u32(0.13f * view_a), 64,
-                      thickness);
+        const bool live = motion && loader.moving;
+        const float dt = clampf(ImGui::GetIO().DeltaTime, 0.0f, 0.05f);
+        const float bass =
+            clampf(loader.bass + 0.45f * loader.beat, 0.0f, 1.0f);
+
+        // High-band onset: the "drop". A new ripple is only born when the
+        // treble/instrument energy jumps, not while a note is merely held, so
+        // silence genuinely hides the effect again. A short cooldown lets a
+        // run of consecutive high notes lay down overlapping wave trains.
+        const float high =
+            clampf(std::max(loader.treble, loader.pluck) +
+                       0.28f * loader.instrument + 0.15f * loader.density,
+                   0.0f, 1.0f);
+        if (!anim.circle_init)
+        {
+            anim.circle_init = true;
+            anim.circle_high_prev = high;
+            anim.circle_pulse =
+                1.0f + 0.035f * bass + 0.030f * anim.circle_drop;
+        }
+        if (live)
+        {
+            anim.circle_high_cool =
+                std::max(0.0f, anim.circle_high_cool - dt);
+            const bool rising =
+                high > 0.24f && high > anim.circle_high_prev + 0.06f;
+            if (rising && anim.circle_high_cool <= 0.0f)
+            {
+                CircleRipple &rp =
+                    anim.circle_ripples[anim.circle_ripple_next];
+                anim.circle_ripple_next =
+                    (anim.circle_ripple_next + 1) % kCircleRipples;
+                rp.active = true;
+                rp.age = 0.0f;
+                rp.strength = clampf(0.55f + 0.65f * high, 0.55f, 1.0f);
+                anim.circle_high_cool = 0.085f;
+                anim.circle_drop = 1.0f;
+            }
+            anim.circle_drop =
+                std::max(0.0f, anim.circle_drop - dt / 0.38f);
+            for (int i = 0; i < kCircleRipples; ++i)
+            {
+                CircleRipple &rp = anim.circle_ripples[i];
+                if (!rp.active)
+                    continue;
+                rp.age += dt;
+                if (rp.age >= 1.55f)
+                    rp.active = false;
+            }
+        }
+        anim.circle_high_prev = high;
+
+        const float pulse_target =
+            1.0f + 0.035f * bass + 0.010f * loader.beat +
+            0.030f * anim.circle_drop;
+        anim.circle_pulse +=
+            (pulse_target - anim.circle_pulse) *
+            (live ? 1.0f - std::exp(-dt * 7.0f) : 0.0f);
+        const float pulse = clampf(anim.circle_pulse, 1.0f, 1.08f);
+        const float ring_r = radius * pulse;
+
+        // Theme-tinted bloom: strongest at the instant of a drop.
+        soft_glow(dl, centre, ring_r * (1.30f + 0.10f * bass),
+                  accent,
+                  (0.045f + 0.030f * bass + 0.090f * anim.circle_drop) *
+                      view_a,
+                  4, 48);
+        dl->AddCircleFilled(
+            centre, ring_r * 1.01f,
+            ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z,
+                                      0.014f * view_a)),
+            96);
+
+        // Water ripples. Each drop emits a group of three smooth concentric
+        // wavefronts. They start at the circle's outer edge (so they are
+        // hidden under it) and ease out to the farthest screen corner, fading
+        // as they travel. Drawing happens before the ring, so the timer stays
+        // crisp on top.
+        const ImVec2 ds = ImGui::GetIO().DisplaySize;
+        const float far_x = std::max(centre.x, ds.x - centre.x);
+        const float far_y = std::max(centre.y, ds.y - centre.y);
+        const float max_r = std::sqrt(far_x * far_x + far_y * far_y) +
+                            ui_px(48.0f);
+        const float start_r = ring_r * 0.98f;
+        for (int i = 0; i < kCircleRipples; ++i)
+        {
+            const CircleRipple &rp = anim.circle_ripples[i];
+            if (!rp.active)
+                continue;
+            const float t = clampf(rp.age / 1.55f, 0.0f, 1.0f);
+            // Quick launch, gentle deceleration: a drop spreading outward.
+            const float ease = 1.0f - std::pow(1.0f - t, 3.0f);
+            const float r = start_r + (max_r - start_r) * ease;
+            const float fade = (1.0f - t) * (1.0f - t);
+            const float gap = ui_px(9.0f) + ui_px(18.0f) * rp.strength;
+            for (int k = 0; k < 3; ++k)
+            {
+                const float rr = r - (float)k * gap;
+                if (rr < start_r)
+                    continue;
+                const float trail = k == 0 ? 1.0f : (k == 1 ? 0.52f : 0.26f);
+                const float a =
+                    0.34f * rp.strength * fade * trail * view_a;
+                if (a <= 0.002f)
+                    continue;
+                const ImU32 col = ImGui::GetColorU32(
+                    ImVec4(accent.x, accent.y, accent.z, a));
+                const ImU32 halo = ImGui::GetColorU32(
+                    ImVec4(accent.x, accent.y, accent.z, a * 0.26f));
+                const float thick =
+                    std::max(ui_px(1.0f), thickness * 0.20f) *
+                    (k == 0 ? 1.0f : 0.72f);
+                dl->AddCircle(centre, rr, halo, 128, thick * 3.6f);
+                dl->AddCircle(centre, rr, col, 128, thick);
+            }
+        }
+
+        // The timer track and clockwise fill stay crisp, just inside the
+        // ring.
+        const float arc_r = radius * pulse * 0.90f;
+        dl->AddCircle(centre, arc_r, ui_accent_u32(0.10f * view_a), 96,
+                      thickness * 0.72f);
         if (p > 0.001f)
         {
-            dl->PathArcTo(centre, radius, kTop, kTop + kTau * p, 64);
-            dl->PathStroke(ui_with_alpha(ui_accent_text_u32(), 0.92f * view_a),
-                           0, thickness);
             const float head = kTop + kTau * p;
-            dl->AddCircleFilled(
-                ImVec2(centre.x + std::cos(head) * radius,
-                       centre.y + std::sin(head) * radius),
-                thickness * 0.62f,
-                ui_with_alpha(ui_accent_text_u32(), 0.95f * view_a), 12);
+            const ImU32 arc_col =
+                ui_with_alpha(ui_accent_text_u32(), 0.96f * view_a);
+            dl->PathArcTo(centre, arc_r, kTop, head, 96);
+            dl->PathStroke(ui_with_alpha(ui_accent_text_u32(),
+                                        0.16f * view_a),
+                           thickness * 2.4f, 0);
+            dl->PathArcTo(centre, arc_r, kTop, head, 96);
+            dl->PathStroke(arc_col, thickness, 0);
+            // Leading-edge spark: a tight bloom plus a bright dot so the
+            // progress tip reads even over the expanding ripples.
+            const ImVec2 tip(centre.x + std::cos(head) * arc_r,
+                             centre.y + std::sin(head) * arc_r);
+            soft_glow(dl, tip, thickness * (2.1f + 0.5f * bass),
+                      ImVec4(accent.x, accent.y, accent.z, 1.0f),
+                      (0.28f + 0.18f * loader.beat) * view_a, 3, 24);
+            dl->AddCircleFilled(tip, thickness * 0.58f,
+                                ui_with_alpha(ui_accent_text_u32(),
+                                              0.98f * view_a),
+                                14);
         }
-        // A small audio-reactive core keeps the ring alive without turning it
-        // back into a spectrum.
+        // The core is the drop point: it flashes briefly on a high note.
         const float core =
-            radius * (0.10f + 0.035f * loader.beat + 0.020f * loader.pluck);
+            radius * (0.10f + 0.035f * loader.beat +
+                      0.020f * loader.pluck + 0.060f * anim.circle_drop) *
+            pulse;
         dl->AddCircleFilled(
             centre, core,
             ui_with_alpha(ui_accent_text_u32(),
-                          (0.30f + 0.25f * loader.beat) * view_a), 24);
+                          (0.24f + 0.25f * loader.beat +
+                           0.35f * anim.circle_drop) *
+                              view_a),
+            24);
     }
 
     if (loader.hit)
@@ -2347,7 +2497,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 // Drawn before the glyphs and translation card, inside the
                 // pitch pocket reserved above. "Off" skips it entirely.
                 if (effects_enabled)
-                    draw_energy_circle(dl, energy, wp,
+                    draw_energy_circle(dl, energy, g_imm, wp,
                                        lyrics_x + pad * 0.45f, w - pad * 0.65f,
                                        focal.y, uniform_size, view_a, motion,
                                        animating);
