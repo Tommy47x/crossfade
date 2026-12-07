@@ -54,6 +54,8 @@ size_t g_seen_comments = 0;
 double g_comments_start = -1.0;
 double g_typing_start = -1.0;
 double g_body_start = -1.0;
+bool g_closing = false;
+double g_close_start = -1.0;
 double g_opened_at = -1.0;
 
 std::string format_count(const std::string &raw)
@@ -99,11 +101,22 @@ void draw_cover(ImDrawList *dl, const std::string &url, ImVec2 pmin, ImVec2 pmax
                 1.0f);
 }
 
-void close_dialog()
+void finish_close()
 {
+    g_closing = false;
+    g_close_start = -1.0;
     g_open = false;
     ++g_epoch; // ignore an in-flight reply
     ImGui::CloseCurrentPopup();
+}
+
+void close_dialog()
+{
+    if (g_closing)
+        return;
+    g_closing = true;
+    g_close_start = ImGui::GetTime();
+    ui_anim_request();
 }
 } // namespace
 
@@ -205,16 +218,42 @@ void draw_song_about(AppState &state)
         }
     }
 
+    // Entrance/exit: fade + a short vertical slide. The exit keeps the popup
+    // alive for 0.16 s so the card can leave gracefully.
+    float anim = 1.0f;
+    bool closing_done = false;
+    if (g_closing && g_close_start >= 0.0)
+    {
+        const float t = (float)std::min(1.0, (ImGui::GetTime() - g_close_start) / 0.16);
+        anim = 1.0f - t;
+        closing_done = t >= 1.0f;
+        if (!closing_done)
+        {
+            ui_anim_request();
+            state.repaint_requested = true;
+        }
+    }
+    else if (ui_animations_enabled() && g_opened_at >= 0.0)
+    {
+        const float t = (float)std::min(
+            1.0, (ImGui::GetTime() - g_opened_at) / ui_anim_duration(0.18));
+        anim = 1.0f - std::exp2(-10.0f * t);
+        if (t < 1.0f)
+            ui_anim_request();
+    }
+
     const ImVec2 size(660.0f * ls, std::min(620.0f * ls, ImGui::GetIO().DisplaySize.y * 0.86f));
     ImGui::SetNextWindowSize(size, ImGuiCond_Appearing);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing,
-                            ImVec2(0.5f, 0.5f));
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(ImVec2(center.x, center.y + (1.0f - anim) * 14.0f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, m.radius_lg);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ui_c().surface);
     ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
-    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.62f));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg,
+                          ImVec4(0.0f, 0.0f, 0.0f, 0.62f * anim));
 
     const bool open = ImGui::BeginPopupModal("About this song###SongAbout", nullptr,
                                              ImGuiWindowFlags_NoResize |
@@ -237,17 +276,6 @@ void draw_song_about(AppState &state)
         ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
         !ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
         !ImGui::IsPopupOpen("##about_artist_pick");
-
-    // Entrance: the whole card fades in over ~0.16 s.
-    float anim = 1.0f;
-    if (ui_animations_enabled() && g_opened_at >= 0.0)
-    {
-        const float t = (float)std::min(
-            1.0, (ImGui::GetTime() - g_opened_at) / ui_anim_duration(0.16));
-        anim = 1.0f - std::exp2(-10.0f * t); // expo-out
-        if (t < 1.0f)
-            ui_anim_request();
-    }
 
     AboutView view;
     {
@@ -295,18 +323,20 @@ void draw_song_about(AppState &state)
             }
             dl->AddImageRounded((ImTextureID)(intptr_t)blur, win_pos, win_max,
                                 ImVec2(u0, v0), ImVec2(u1, v1),
-                                IM_COL32(255, 255, 255, 90), m.radius_lg);
+                                IM_COL32(255, 255, 255, (int)(90.0f * anim)),
+                                m.radius_lg);
         }
     }
     // Dark scrim so the copy stays legible over any artwork, plus a faint
     // accent wash from the top edge.
-    dl->AddRectFilled(win_pos, win_max, IM_COL32(10, 10, 13, 208), m.radius_lg);
+    dl->AddRectFilled(win_pos, win_max, IM_COL32(10, 10, 13, (int)(208.0f * anim)),
+                      m.radius_lg);
     dl->AddRectFilledMultiColor(
         win_pos, ImVec2(win_max.x, win_pos.y + win_size.y * 0.55f),
-        ui_accent_u32(0.24f), ui_accent_u32(0.08f), 0, 0);
+        ui_accent_u32(0.24f * anim), ui_accent_u32(0.08f * anim), 0, 0);
     dl->AddLine(ImVec2(win_pos.x + m.radius_lg, win_pos.y + 1.0f),
                 ImVec2(win_max.x - m.radius_lg, win_pos.y + 1.0f),
-                ui_with_alpha(ui_accent_u32(1.0f), 0.55f), 1.0f);
+                ui_with_alpha(ui_accent_u32(1.0f), 0.55f * anim), 1.0f);
 
     const float pad = m.space_5;
     const float art = 150.0f * ls;
@@ -315,7 +345,7 @@ void draw_song_about(AppState &state)
 
     // Soft accent glow behind the sleeve.
     dl->AddCircleFilled(ImVec2((art_min.x + art_max.x) * 0.5f, (art_min.y + art_max.y) * 0.5f),
-                        art * 0.78f, ui_accent_u32(0.16f), 48);
+                        art * 0.78f, ui_accent_u32(0.16f * anim), 48);
     draw_cover(dl, view.track.thumbnail_url, art_min, art_max, m.radius_md, anim);
 
     // The sleeve opens the album.
@@ -428,7 +458,7 @@ void draw_song_about(AppState &state)
         stats += view.track.album;
     }
     ui_push_small();
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, body_t);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, body_t * anim);
     ImGui::SetCursorScreenPos(ImVec2(text_x, ty + (1.0f - body_t) * 6.0f));
     ImGui::PushTextWrapPos(text_x + text_w);
     ImGui::TextColored(ui_c().text_dim, "%s", stats.c_str());
@@ -447,7 +477,7 @@ void draw_song_about(AppState &state)
                       ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
     smooth_scroll_child();
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, body_t);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, body_t * anim);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (1.0f - body_t) * 8.0f);
     if (view.local)
     {
@@ -537,7 +567,7 @@ void draw_song_about(AppState &state)
                     state.repaint_requested = true;
                 }
             }
-            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ca);
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ca * anim);
             ui_section_header("Comments", nullptr);
 
             std::vector<const SongComment *> tops;
@@ -561,13 +591,13 @@ void draw_song_about(AppState &state)
             auto draw_comment = [&](const SongComment &c, bool reply) {
                 const int ci = uid++;
                 ImGui::PushID(ci);
-                float caa = ca;
+                float caa = ca * anim;
                 if (ui_animations_enabled() && g_comments_start >= 0.0)
                 {
                     const float ct = (float)std::min(
                         1.0, (ImGui::GetTime() - g_comments_start - 0.06 * ci) / 0.42);
                     const float cl = std::max(0.0f, ct);
-                    caa = ca * (1.0f - std::exp2(-10.0f * cl));
+                    caa = ca * anim * (1.0f - std::exp2(-10.0f * cl));
                     const float u = cl - 1.0f;
                     const float back = 1.0f + 2.2f * u * u * u + 1.2f * u * u;
                     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
@@ -714,6 +744,8 @@ void draw_song_about(AppState &state)
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape) || clicked_outside)
         close_dialog();
+    if (closing_done)
+        finish_close();
 
     if (ui_animations_enabled() && anim < 0.999f)
         ImGui::PopStyleVar(); // alpha
