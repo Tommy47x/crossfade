@@ -552,9 +552,13 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                 const ImU32 base = ImGui::GetColorU32(ImGuiCol_Text);
                 for (size_t i = 0; i < names.size(); ++i)
                 {
+                    // The comma rides with the name so it can never overlap
+                    // the next credit, whatever the scale.
+                    const std::string label =
+                        names[i] + (i + 1 < names.size() ? "," : "");
                     dl->AddText(font, fs, ImVec2(x, y),
                                 hovered[i] ? ui_accent_text_u32() : base,
-                                names[i].c_str());
+                                label.c_str());
                     if (hovered[i])
                         dl->AddLine(ImVec2(x, y + line_h - ui_px(1.0f)),
                                     ImVec2(x + widths[i], y + line_h - ui_px(1.0f)),
@@ -563,12 +567,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                         open_artist_by_name(state, names[i],
                                             i == 0 ? display.artist_id
                                                    : std::string());
-                    x += widths[i];
-                    if (i + 1 < names.size())
-                    {
-                        dl->AddText(font, fs, ImVec2(x, y), base, sep);
-                        x += sep_w;
-                    }
+                    x += widths[i] + (i + 1 < names.size() ? sep_w : 0.0f);
                 }
                 ImGui::SetCursorScreenPos(ImVec2(row_start.x, y + line_h));
             }

@@ -52,6 +52,7 @@ void ui_draw_text_links(const std::string &text)
     ImGui::Dummy(ImVec2(0.0f, ui_m().space_2));
     ui_push_small();
     ImGui::PushStyleColor(ImGuiCol_Text, ui_c().accent_text);
+    ImGui::PushStyleColor(ImGuiCol_TextLink, ui_c().accent_text);
     for (const std::string &url : urls)
     {
         std::string open = url;
@@ -60,7 +61,7 @@ void ui_draw_text_links(const std::string &text)
         if (ImGui::TextLink(open.c_str()))
             ui_open_external_url(open);
     }
-    ImGui::PopStyleColor();
+    ImGui::PopStyleColor(2);
     ImGui::PopFont();
 }
 

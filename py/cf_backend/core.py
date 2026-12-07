@@ -341,6 +341,10 @@ def get_song_extras(video_id):
         'no_warnings': True,
         'skip_download': True,
         'getcomments': True,
+        # Metadata/comments only: never fail because no playable format was
+        # selected for an age-gated or DRM track.
+        'ignore_no_formats_error': True,
+        'format': 'bestaudio/best',
         'extractor_args': {'youtube': {'comment_sort': ['top'],
                                        'max_comments': ['5,5']}},
     }

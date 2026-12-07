@@ -689,10 +689,12 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
             ax = info_x;
             for (size_t k = 0; k < artist_names.size(); ++k)
             {
+                const std::string label =
+                    artist_names[k] + (k + 1 < artist_names.size() ? "," : "");
                 dl->AddText(g_ui_fonts.body, artist_base * m.text_scale, ImVec2(ax, artist_y),
                             hov[k] ? ui_with_alpha(ui_accent_text_u32(), in_t)
                                    : ui_with_alpha(ui_text_dim_u32(), in_t),
-                            artist_names[k].c_str());
+                            label.c_str());
                 if (hov[k])
                     dl->AddLine(ImVec2(ax, artist_y + artist_line - ui_px(1.0f)),
                                 ImVec2(ax + nw[k], artist_y + artist_line - ui_px(1.0f)),
@@ -700,13 +702,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
                 if (clk[k])
                     open_artist_by_name(state, artist_names[k],
                                         k == 0 ? display_track.artist_id : std::string());
-                ax += nw[k];
-                if (k + 1 < artist_names.size())
-                {
-                    dl->AddText(g_ui_fonts.body, artist_base * m.text_scale, ImVec2(ax, artist_y),
-                                ui_with_alpha(ui_text_dim_u32(), in_t), ",");
-                    ax += sep_w;
-                }
+                ax += nw[k] + (k + 1 < artist_names.size() ? sep_w : 0.0f);
             }
             artist_hovered = false;
             artist_clicked = false;
