@@ -820,15 +820,38 @@ static void apply_cover_accent(AppState &state)
         target.z = std::min(1.0f, target.z * k);
     }
 
-    if (std::fabs(target.x - g_accent.x) < 0.012f &&
-        std::fabs(target.y - g_accent.y) < 0.012f &&
-        std::fabs(target.z - g_accent.z) < 0.012f)
-        return;
-
+    // Glide instead of snapping: a track change (or a crossfade hand-off)
+    // used to recolour the whole UI in one frame, which read as a flash.
+    static ImVec4 s_shown(-1.0f, -1.0f, -1.0f, 1.0f);
+    static bool s_have_shown = false;
+    if (!s_active || !s_have_shown)
+    {
+        // First cover: start from the current accent so the entrance is a
+        // fade too, not a jump.
+        s_shown = g_accent;
+        s_have_shown = true;
+    }
     s_active = true;
-    accent_set_base(target);
+    float dt = ImGui::GetIO().DeltaTime;
+    if (!(dt > 0.0f) || dt > 0.1f)
+        dt = 1.0f / 60.0f;
+    const float k = 1.0f - std::exp(-dt * 3.2f); // ~0.7 s to settle
+    ImVec4 next(s_shown.x + (target.x - s_shown.x) * k,
+                s_shown.y + (target.y - s_shown.y) * k,
+                s_shown.z + (target.z - s_shown.z) * k, 1.0f);
+    const float dist = std::max({std::fabs(next.x - target.x),
+                                 std::fabs(next.y - target.y),
+                                 std::fabs(next.z - target.z)});
+    if (dist < 0.004f)
+        next = target;
+    else
+    {
+        ui_anim_request();
+        state.repaint_requested = true;
+    }
+    s_shown = next;
+    accent_set_base(next);
     ui_theme_refresh_accent();
-    state.repaint_requested = true;
 }
 
 int app_run(int argc, char **argv)
