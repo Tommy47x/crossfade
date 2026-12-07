@@ -482,7 +482,12 @@ void draw_song_about(AppState &state)
         desc_typing = (ImGui::GetTime() - g_desc_start) < dur;
     }
     const float status_h = 22.0f * ls;
-    if (view.extras_loading && !desc_typing && body_t >= 0.999f)
+    // Only start once the fast metadata pass has landed: before that
+    // `body_t` is still 1.0 (its clock starts when loading flips) and the
+    // line would type, get hidden by the description typing, then reappear
+    // fully typed. `!view.failed` keeps it off the error card.
+    if (view.extras_loading && !view.loading && !view.failed && !desc_typing &&
+        body_t >= 0.999f)
     {
         if (g_typing_start < 0.0)
             g_typing_start = ImGui::GetTime();

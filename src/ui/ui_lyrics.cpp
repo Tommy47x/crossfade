@@ -499,22 +499,34 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         {
             ImFont *font = ImGui::GetFont();
             const float fs = ImGui::GetFontSize();
-            const char *sep = ",";
-            const float sep_w = ui_measure_width(font, fs, ", ") +
-                                4.0f * ui_m().layout_scale;
+            // `fs` already includes the text scale (GetFontSize returns the
+            // scaled size), so measure at exactly the size the glyphs are
+            // drawn at. ui_measure_width() takes an unscaled base size and
+            // would shrink every credit by text_scale, letting the comma and
+            // the next name overlap.
+            auto measure = [&](const std::string &s) {
+                return font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.c_str()).x;
+            };
+            // Comma and a real word gap: the comma is drawn with the name, so
+            // this is the advance from one name to the next. space_1 is the
+            // design-system gap, not a magic pixel value.
+            const float sep_w = measure(", ") + ui_m().space_1;
             std::vector<float> widths(names.size());
             float total = 0.0f;
             for (size_t i = 0; i < names.size(); ++i)
             {
-                widths[i] = ui_measure_width(font, fs, names[i]);
+                widths[i] = measure(names[i]);
                 total += widths[i] + (i + 1 < names.size() ? sep_w : 0.0f);
             }
             const float avail = ImGui::GetContentRegionAvail().x;
             if (total > avail)
             {
                 // The row would be cut off: one link asks which credit to open.
+                // ui_ellipsize takes an unscaled base size, while fs is the
+                // final drawn size.
+                const float base_fs = fs / std::max(0.01f, ui_m().text_scale);
                 std::string artist_str =
-                    ui_ellipsize(font, fs, display.artist, std::min(content_w, avail));
+                    ui_ellipsize(font, base_fs, display.artist, std::min(content_w, avail));
                 if (centered_link("##lyrics_artist_link", artist_str.c_str(),
                                   !display.id.empty(), "Choose artist"))
                     ImGui::OpenPopup("##lyrics_artist_pick");
