@@ -180,6 +180,8 @@ void save_settings(const Settings &settings)
         << "\"volume_normalization\":" << (settings.volume_normalization ? "true" : "false") << ","
         << "\"skip_silence\":" << (settings.skip_silence ? "true" : "false") << ","
         << "\"show_notifications\":" << (settings.show_notifications ? "true" : "false") << ","
+        << "\"single_click_play\":" << (settings.single_click_play ? "true" : "false") << ","
+        << "\"search_on_enter\":" << (settings.search_on_enter ? "true" : "false") << ","
         << "\"endless_radio\":" << (settings.endless_radio ? "true" : "false") << ","
         << "\"ytdl_browser\":\"" << settings.ytdl_browser << "\","
         << "\"auth_mode\":\"" << (settings.auth_mode == "oauth" ? "oauth" : "browser") << "\","
@@ -354,6 +356,10 @@ Settings load_settings()
         if (json.find("\"skip_silence\"") != std::string::npos)
             s.skip_silence = get_bool("skip_silence");
         s.show_notifications = get_bool("show_notifications");
+        if (json.find("\"single_click_play\"") != std::string::npos)
+            s.single_click_play = get_bool("single_click_play");
+        if (json.find("\"search_on_enter\"") != std::string::npos)
+            s.search_on_enter = get_bool("search_on_enter");
         if (json.find("\"endless_radio\"") != std::string::npos)
             s.endless_radio = get_bool("endless_radio");
         if (json.find("\"download_cap_gb\"") != std::string::npos)
@@ -2525,7 +2531,23 @@ void draw_settings_panel(AppState &state)
 
     if (s_settings_category == SC_PLAYBACK)
     {
-        SettingsCard card("Playback", "Crossfade, speed and audio.", UiIcon::Play);
+        SettingsCard card("Playback", "Crossfade, controls and audio.", UiIcon::Play);
+
+        settings_group_label("Controls");
+        if (settings_toggle_row("##single_click_play", "Single-click plays tracks",
+                                &state.settings.single_click_play,
+                                "Start a song with one click instead of a double click. Touch taps already play on a single tap; Ctrl/Shift clicks and the Liked/Downloads selection lists keep their click-to-select behaviour."))
+            save = true;
+        if (settings_toggle_row("##search_on_enter", "Search only on Enter",
+                                &state.settings.search_on_enter,
+                                "Typing prefetches results and suggestions in the background, but the page only updates when you press Enter, so the committed search appears instantly. Applies to the header and Home search fields."))
+        {
+            // Carry the current query into the draft (or back out of it) so
+            // toggling the option never hides what is already on screen.
+            std::snprintf(state.search_draft, sizeof(state.search_draft), "%s",
+                          state.search_buffer);
+            save = true;
+        }
 
         settings_group_label("Crossfade");
         if (settings_slider_row("##crossfade", "End-of-track crossfade",

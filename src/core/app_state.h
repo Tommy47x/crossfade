@@ -226,6 +226,9 @@ struct AppState
 
     // Search
     char search_buffer[512] = "";
+    // With Settings -> Playback -> "Search only on Enter", the fields edit
+    // this draft and only copy it into search_buffer on commit.
+    char search_draft[512] = "";
     bool search_dirty = false;
     std::string queued_search; // snapshot taken when the debounce fires
     std::atomic<int> search_id{0};
@@ -233,6 +236,9 @@ struct AppState
     // queued_search instead of stacking up behind an in-flight request
     // (the backend answers one command at a time).
     std::atomic<bool> search_worker_active{false};
+    // Generation the active search worker was dispatched for, so a commit
+    // can promote an in-flight prefetch instead of queueing it twice.
+    std::atomic<int> search_worker_id{0};
     // Set when the search fetch failed, so results area shows why + Retry.
     bool search_failed = false;
     std::string search_error_msg;
@@ -244,6 +250,20 @@ struct AppState
     std::shared_ptr<const std::vector<ArtistSummary>> search_artist_results;
     // YouTube Music's "Top result" card after the local policy has run.
     std::shared_ptr<const TopResult> search_top;
+    // "Search only on Enter": typing still runs the debounced search, but the
+    // worker parks its result here instead of the visible fields. Enter swaps
+    // the matching generation in, so the page updates only on commit while
+    // the network work is already done.
+    std::shared_ptr<const std::vector<Track>> search_prefetch_results;
+    std::shared_ptr<const std::vector<AlbumSummary>> search_prefetch_album_results;
+    std::shared_ptr<const std::vector<ArtistSummary>> search_prefetch_artist_results;
+    std::shared_ptr<const TopResult> search_prefetch_top;
+    std::atomic<int> search_prefetch_id{0};
+    // Generation the user committed to; the worker publishes visibly when it
+    // matches, even if the request was originally a background prefetch.
+    std::atomic<int> search_promote_id{-1};
+    // Set by dispatch_search() and consumed by the main loop's worker spawn.
+    bool queued_search_prefetch = false;
     // Typeahead suggestions for the search bar (Home). Published by a worker;
     // requests carry a sequence id so stale replies are dropped.
     std::shared_ptr<const SearchSuggestions> search_suggestions;
@@ -270,6 +290,9 @@ struct AppState
 
     // Keyboard/shortcut state.
     bool focus_search_requested = false;
+    // True while either search field has keyboard focus. The SDL shortcut
+    // handler consults it so Enter never doubles as "full-screen lyrics".
+    bool search_editing = false;
     bool show_shortcuts = false;
     // Row hover piped from ui_track_row to the main loop: after a short dwell
     // on a row its stream URL is warmed speculatively. UI thread only.

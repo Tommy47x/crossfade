@@ -1095,6 +1095,8 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
                 }
                 state.search_dirty = true;
                 state.queued_search = state.search_buffer;
+                state.queued_search_prefetch = false;
+                state.search_loading = true;
                 state.repaint_requested = true;
             }
         }

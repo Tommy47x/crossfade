@@ -1539,8 +1539,18 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
             ui_play_track(state, track, index);
     }
 
-    if ((double_clicked || (result.clicked && ui_touch_tap_recent())) &&
-        !result.deleted && opt.auto_play_double_click && !result.activated)
+    // Play gesture. With the "single click plays" option on, a plain click
+    // starts the track and the second half of a double click is ignored (the
+    // first click already played it). Ctrl/Shift clicks stay selection-only.
+    // Touch taps already play through the synthesized-click path.
+    bool play_gesture;
+    if (state.settings.single_click_play)
+        play_gesture = result.clicked && !double_clicked && !result.ctrl_clicked &&
+                       !result.shift_clicked && state.selection_context.empty();
+    else
+        play_gesture = double_clicked || (result.clicked && ui_touch_tap_recent());
+    if (play_gesture && !result.deleted && opt.auto_play_double_click &&
+        !result.activated)
         ui_play_track(state, track, index);
 
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + m.row_gap));

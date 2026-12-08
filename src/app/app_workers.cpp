@@ -307,17 +307,20 @@ void merge_local_search_results(const std::string &query, SearchAllResult &resul
 }
 
 
-void search_all_and_update(const std::string &query, int expect_id)
+void search_all_and_update(const std::string &query, int expect_id, bool prefetch)
 {
     if (query.empty())
     {
-        std::atomic_store(&g_state.search_results,
-                          std::make_shared<const std::vector<Track>>());
-        std::atomic_store(&g_state.search_album_results,
-                          std::make_shared<const std::vector<AlbumSummary>>());
-        std::atomic_store(&g_state.search_artist_results,
-                          std::make_shared<const std::vector<ArtistSummary>>());
-        g_state.search_loading = false;
+        if (!prefetch)
+        {
+            std::atomic_store(&g_state.search_results,
+                              std::make_shared<const std::vector<Track>>());
+            std::atomic_store(&g_state.search_album_results,
+                              std::make_shared<const std::vector<AlbumSummary>>());
+            std::atomic_store(&g_state.search_artist_results,
+                              std::make_shared<const std::vector<ArtistSummary>>());
+            g_state.search_loading = false;
+        }
         return;
     }
 
@@ -331,6 +334,7 @@ void search_all_and_update(const std::string &query, int expect_id)
     }
 
 
+    bool visible_now = false;
     if (g_state.search_id == expect_id)
     {
         // Local library rows are authoritative and instant; put them first,
@@ -355,25 +359,46 @@ void search_all_and_update(const std::string &query, int expect_id)
         // list (the bulk runs on the meta channel and must not delay it).
         const std::string top_id =
             top.kind == TopKind::Song ? top.id : std::string();
-        std::atomic_store(&g_state.search_results,
-                          std::make_shared<const std::vector<Track>>(std::move(results.songs)));
-        std::atomic_store(&g_state.search_album_results,
-                          std::make_shared<const std::vector<AlbumSummary>>(std::move(results.albums)));
-        std::atomic_store(&g_state.search_artist_results,
-                          std::make_shared<const std::vector<ArtistSummary>>(std::move(results.artists)));
-        std::atomic_store(&g_state.search_top,
-                          std::make_shared<const TopResult>(std::move(top)));
+        // A background prefetch parks the page in the prefetch slot. Enter
+        // promotes the same generation and the UI swaps it in, so searching
+        // feels instant without showing uncommitted results.
+        const bool promote = g_state.search_promote_id.load() == expect_id;
+        visible_now = !prefetch || promote;
+        if (visible_now)
+        {
+            std::atomic_store(&g_state.search_results,
+                              std::make_shared<const std::vector<Track>>(std::move(results.songs)));
+            std::atomic_store(&g_state.search_album_results,
+                              std::make_shared<const std::vector<AlbumSummary>>(std::move(results.albums)));
+            std::atomic_store(&g_state.search_artist_results,
+                              std::make_shared<const std::vector<ArtistSummary>>(std::move(results.artists)));
+            std::atomic_store(&g_state.search_top,
+                              std::make_shared<const TopResult>(std::move(top)));
+            g_state.current_playlist_source = PlaylistSource::SEARCH;
+            g_state.search_loading = false;
+            g_state.search_promote_id.store(-1);
+        }
+        else
+        {
+            std::atomic_store(&g_state.search_prefetch_results,
+                              std::make_shared<const std::vector<Track>>(std::move(results.songs)));
+            std::atomic_store(&g_state.search_prefetch_album_results,
+                              std::make_shared<const std::vector<AlbumSummary>>(std::move(results.albums)));
+            std::atomic_store(&g_state.search_prefetch_artist_results,
+                              std::make_shared<const std::vector<ArtistSummary>>(std::move(results.artists)));
+            std::atomic_store(&g_state.search_prefetch_top,
+                              std::make_shared<const TopResult>(std::move(top)));
+            g_state.search_prefetch_id.store(expect_id);
+        }
         if (!top_id.empty())
             prefetch_hovered_track(top_id);
         // Warm the rest of the visible results: depth matches the rows a
         // search page shows, and the batch aborts when search_id changes.
         prefetch_urls_for(results.songs,
                           (size_t)tunable_int("search.prefetch_count"), expect_id);
-        g_state.current_playlist_source = PlaylistSource::SEARCH;
-        g_state.search_loading = false;
         // Success clears any previous failure state; a genuinely empty result
         // (no hits) keeps search_failed false so "no results" stays honest.
-        if (ok)
+        if (ok && visible_now)
         {
             std::lock_guard<std::mutex> lock(g_state.fetch_error_mutex);
             g_state.search_failed = false;
@@ -381,7 +406,7 @@ void search_all_and_update(const std::string &query, int expect_id)
         }
     }
     BackendError err = take_backend_error();
-    if (err)
+    if (err && visible_now)
     {
         ui_notify_backend_error(err);
         if (g_state.search_id == expect_id)

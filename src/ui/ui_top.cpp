@@ -40,11 +40,23 @@ static std::vector<Track> filter_tracks_locally(const std::vector<Track> &tracks
     return results;
 }
 
-static void on_search_edit(AppState &s);
+static void on_search_edit(AppState &s, bool commit = false);
+
+// Which buffer the search fields edit. With "Search only on Enter" this is a
+// draft that is copied into search_buffer (the displayed query) on commit.
+static char *search_edit_buffer(AppState &s)
+{
+    return s.settings.search_on_enter ? s.search_draft : s.search_buffer;
+}
+
+static double s_last_edit_time = 0.0;
+static bool s_pending_search = false;
+static bool s_pending_commit = false;
 
 static void reset_search_context(AppState &s)
 {
     s.search_buffer[0] = '\0';
+    s.search_draft[0] = '\0';
     s.local_search_active = false;
     s.local_search_results.clear();
     s.search_dirty = false;
@@ -55,6 +67,16 @@ static void reset_search_context(AppState &s)
     s.queued_artist_search.clear();
     std::atomic_store(&s.artist_search_results,
                       std::make_shared<const std::vector<ArtistSummary>>());
+    s.search_promote_id.store(-1);
+    s.search_prefetch_id.store(-1);
+    s.queued_search_prefetch = false;
+    std::atomic_store(&s.search_prefetch_results,
+                      std::make_shared<const std::vector<Track>>());
+    std::atomic_store(&s.search_prefetch_album_results,
+                      std::make_shared<const std::vector<AlbumSummary>>());
+    std::atomic_store(&s.search_prefetch_artist_results,
+                      std::make_shared<const std::vector<ArtistSummary>>());
+    std::atomic_store(&s.search_prefetch_top, std::make_shared<const TopResult>());
     ++s.search_id;
 }
 
@@ -72,7 +94,11 @@ void ui_reset_search(AppState &s)
 void ui_set_search(AppState &s, const std::string &query)
 {
     std::snprintf(s.search_buffer, sizeof(s.search_buffer), "%s", query.c_str());
-    on_search_edit(s);
+    std::snprintf(s.search_draft, sizeof(s.search_draft), "%s", query.c_str());
+    on_search_edit(s, true);
+    // Recent searches and suggestion picks are explicit commits: run now.
+    s_last_edit_time = 0.0;
+    s_pending_search = true;
 }
 
 static void activate_tab(AppState &s, Tab tab)
@@ -553,31 +579,107 @@ void draw_sidebar(AppState &state)
     ImGui::End();
 }
 
-static double s_last_edit_time = 0.0;
-static bool s_pending_search = false;
-
 static double s_suggest_edit_time = 0.0;
 static bool s_suggest_pending = false;
 static bool s_suggest_suppress = false;
 static bool s_suggest_enter_consumed = false;
 static int s_suggest_index = -1;
 
-static void on_search_edit(AppState &state)
+static void on_search_edit(AppState &state, bool commit)
 {
+    // Every draft gets its own generation so the prefetch worker for the
+    // latest text wins. With "Search only on Enter" the results are parked
+    // in the prefetch slot and the visible page stays put until commit.
     ++state.search_id;
-    if (state.current_tab == Tab::Artists)
+    const bool dispatch_now = commit || !state.settings.search_on_enter;
+    if (dispatch_now)
     {
-        state.artist_search_active = state.search_buffer[0] != '\0';
-        state.artist_search_loading = state.artist_search_active;
-        std::atomic_store(&state.artist_search_results,
-                          std::make_shared<const std::vector<ArtistSummary>>());
+        if (state.current_tab == Tab::Artists)
+        {
+            state.artist_search_active = state.search_buffer[0] != '\0';
+            state.artist_search_loading = state.artist_search_active;
+            std::atomic_store(&state.artist_search_results,
+                              std::make_shared<const std::vector<ArtistSummary>>());
+        }
+    }
+    else
+    {
+        // A fresh draft is not committed; a prefetch that finishes for it
+        // must not replace the page on screen.
+        state.search_promote_id.store(-1);
     }
     s_last_edit_time = ImGui::GetTime();
     s_pending_search = true;
-    s_suggest_edit_time = s_last_edit_time;
+    s_pending_commit = dispatch_now;
+    s_suggest_edit_time = ImGui::GetTime();
     s_suggest_pending = true;
     s_suggest_suppress = false;
     s_suggest_index = -1;
+}
+
+// Enter commits the draft (when the option is on). If the matching background
+// prefetch already finished, its page is swapped in immediately.
+static void commit_search(AppState &state)
+{
+    s_suggest_pending = false;
+    s_suggest_suppress = true;
+
+    if (!state.settings.search_on_enter)
+    {
+        s_last_edit_time = 0.0;
+        s_pending_search = true;
+        s_pending_commit = true;
+        return;
+    }
+
+    std::snprintf(state.search_buffer, sizeof(state.search_buffer), "%s",
+                  state.search_draft);
+    const int id = state.search_id.load();
+    if (state.search_prefetch_id.load() == id)
+    {
+        std::atomic_store(&state.search_results,
+                          std::atomic_load(&state.search_prefetch_results));
+        std::atomic_store(&state.search_album_results,
+                          std::atomic_load(&state.search_prefetch_album_results));
+        std::atomic_store(&state.search_artist_results,
+                          std::atomic_load(&state.search_prefetch_artist_results));
+        std::atomic_store(&state.search_top,
+                          std::atomic_load(&state.search_prefetch_top));
+        // Consumed: do not let a second Enter reuse this page.
+        state.search_prefetch_id.store(-1);
+        std::atomic_store(&state.search_prefetch_results,
+                          std::make_shared<const std::vector<Track>>());
+        std::atomic_store(&state.search_prefetch_album_results,
+                          std::make_shared<const std::vector<AlbumSummary>>());
+        std::atomic_store(&state.search_prefetch_artist_results,
+                          std::make_shared<const std::vector<ArtistSummary>>());
+        std::atomic_store(&state.search_prefetch_top,
+                          std::make_shared<const TopResult>());
+        {
+            std::lock_guard<std::mutex> lock(state.fetch_error_mutex);
+            state.search_failed = false;
+            state.search_error_msg.clear();
+        }
+        state.current_playlist_source = PlaylistSource::SEARCH;
+        state.search_loading = false;
+        state.search_promote_id.store(-1);
+        s_pending_search = false;
+        s_pending_commit = false;
+        s_last_edit_time = 0.0;
+    }
+    else
+    {
+        // No prefetched page yet: let the in-flight request (if it is the
+        // same generation) publish visibly, or queue one now.
+        state.search_promote_id.store(id);
+        state.search_loading = true;
+        const bool same_in_flight = state.search_worker_active.load() &&
+                                    state.search_worker_id.load() == id;
+        s_pending_search = !same_in_flight;
+        s_pending_commit = !same_in_flight;
+        s_last_edit_time = 0.0;
+    }
+    state.repaint_requested = true;
 }
 
 // Typeahead has its own, shorter debounce than the full search: the dropdown
@@ -587,9 +689,10 @@ static void dispatch_suggestions(AppState &state)
     if (!s_suggest_pending || ImGui::GetTime() - s_suggest_edit_time < tunable("search.suggest_debounce_sec"))
         return;
     s_suggest_pending = false;
-    if (state.current_tab != Tab::Home || state.search_buffer[0] == '\0')
+    const char *edit = search_edit_buffer(state);
+    if (state.current_tab != Tab::Home || edit[0] == '\0')
         return;
-    state.queued_search_suggest = state.search_buffer;
+    state.queued_search_suggest = edit;
     state.search_suggest_dirty = true;
     state.search_suggest_loading = true;
     ++state.search_suggest_id;
@@ -597,11 +700,27 @@ static void dispatch_suggestions(AppState &state)
 
 static void dispatch_search(AppState &state)
 {
-    if (!s_pending_search || (ImGui::GetTime() - s_last_edit_time) < tunable("search.debounce_sec"))
+    if (!s_pending_search)
+        return;
+    const bool prefetch = state.settings.search_on_enter && !s_pending_commit;
+    // Prefetch a little sooner than the visible search: by the time Enter is
+    // pressed the page is usually already parked and ready to swap in.
+    const double debounce = prefetch
+                                ? std::min(0.35, (double)tunable("search.debounce_sec"))
+                                : (double)tunable("search.debounce_sec");
+    if ((ImGui::GetTime() - s_last_edit_time) < debounce)
+        return;
+    // Only the Home results are worth prefetching; artist and podcast
+    // searches keep the visible page until Enter.
+    if (prefetch && state.current_tab != Tab::Home)
         return;
     s_pending_search = false;
+    s_pending_commit = false;
     const int current_id = state.search_id;
-    const std::string query(state.search_buffer);
+    const std::string query = prefetch ? std::string(search_edit_buffer(state))
+                                       : std::string(state.search_buffer);
+    if (prefetch && query.empty())
+        return;
 
     if (state.current_tab == Tab::Home)
     {
@@ -624,22 +743,28 @@ static void dispatch_search(AppState &state)
         }
         else
         {
-            auto it = std::find(state.search_recent.begin(), state.search_recent.end(), query);
-            if (it != state.search_recent.end())
-                state.search_recent.erase(it);
-            state.search_recent.insert(state.search_recent.begin(), query);
-            if (state.search_recent.size() > (size_t)tunable_int("search.recent_max"))
-                state.search_recent.resize((size_t)tunable_int("search.recent_max"));
-            save_search_recent(state.search_recent);
+            // Only a committed query becomes a recent search; prefetches for
+            // text the user is still editing do not.
+            if (!prefetch)
+            {
+                auto it = std::find(state.search_recent.begin(), state.search_recent.end(), query);
+                if (it != state.search_recent.end())
+                    state.search_recent.erase(it);
+                state.search_recent.insert(state.search_recent.begin(), query);
+                if (state.search_recent.size() > (size_t)tunable_int("search.recent_max"))
+                    state.search_recent.resize((size_t)tunable_int("search.recent_max"));
+                save_search_recent(state.search_recent);
+                state.search_loading = true;
+                state.search_category_dirty.store(0);
+            }
 
             // Keep the previous results and top card on screen until the new
             // ones land: clearing here made every pause while typing blank
             // the page for the whole round trip. The worker publishes local
             // and online rows together (merge_local_search_results).
             state.queued_search = query;
+            state.queued_search_prefetch = prefetch;
             state.search_dirty = true;
-            state.search_loading = true;
-            state.search_category_dirty.store(0);
         }
     }
     else if (state.current_tab == Tab::Podcasts)
@@ -907,7 +1032,7 @@ static void prepare_search_suggestions(AppState &state, ImVec2 field_min, ImVec2
         return;
 
     const UiMetrics &m = ui_m();
-    const std::string query(state.search_buffer);
+    const std::string query(search_edit_buffer(state));
     const std::string ql = suggest_lower(query);
 
     std::unordered_set<std::string> seen;
@@ -1035,19 +1160,23 @@ void ui_home_search_field(AppState &state, float width)
         ImGui::SetKeyboardFocusHere();
         state.focus_search_requested = false;
     }
-    if (ImGui::InputTextWithHint("##home_search", "Search songs, albums, artists",
-                                 state.search_buffer, sizeof(state.search_buffer)))
+    const bool home_entered =
+        ImGui::InputTextWithHint("##home_search", "Search songs, albums, artists",
+                                 search_edit_buffer(state), 512,
+                                 ImGuiInputTextFlags_EnterReturnsTrue);
+    if (ImGui::IsItemEdited() && !home_entered)
         on_search_edit(state);
     const ui_kbd::ItemResult home_search_kb = ui_kbd::item(m.radius_sm);
     if (home_search_kb.activated)
         state.focus_search_requested = true;
-    if (ui_kbd::enabled() && ImGui::IsItemActive() &&
-        (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
+    if (home_entered)
     {
-        s_last_edit_time = 0.0;
-        s_pending_search = true;
-        ImGui::ClearActiveID();
-        ui_kbd::request_default_focus();
+        commit_search(state);
+        if (ui_kbd::enabled())
+        {
+            ImGui::ClearActiveID();
+            ui_kbd::request_default_focus();
+        }
     }
     ImGui::PopStyleColor(6);
     ImGui::PopStyleVar(2);
@@ -1055,6 +1184,7 @@ void ui_home_search_field(AppState &state, float width)
     const ImVec2 field_pos = ImGui::GetItemRectMin();
     const ImVec2 field_max = ImGui::GetItemRectMax();
     const bool active = ImGui::IsItemActive();
+    state.search_editing = state.search_editing || active;
     const bool hovered = ImGui::IsItemHovered();
     ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRect(field_pos, field_max,
@@ -1065,7 +1195,7 @@ void ui_home_search_field(AppState &state, float width)
                         (field_pos.y + field_max.y) * 0.5f),
                  16.0f * m.layout_scale,
                  (active || hovered) ? ui_accent_text_u32() : ui_text_muted_u32(), 1.5f);
-    if (state.search_buffer[0])
+    if (search_edit_buffer(state)[0])
     {
         const float cb_size = field_h * 0.82f;
         ImGui::SetCursorScreenPos(
@@ -1443,6 +1573,7 @@ void draw_content_header(AppState &state)
                     ui_with_alpha(ui_text_dim_u32(), 0.78f * sub_t), sub_draw.c_str());
     }
 
+    state.search_editing = false;
     if (can_search)
     {
         const float field_h = m.control_h;
@@ -1466,8 +1597,11 @@ void draw_content_header(AppState &state)
             ImGui::SetKeyboardFocusHere();
             state.focus_search_requested = false;
         }
-        if (ImGui::InputTextWithHint("##global_search", "Search", state.search_buffer,
-                                     sizeof(state.search_buffer)))
+        const bool search_entered =
+            ImGui::InputTextWithHint("##global_search", "Search",
+                                     search_edit_buffer(state), 512,
+                                     ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ImGui::IsItemEdited() && !search_entered)
             on_search_edit(state);
         const ui_kbd::ItemResult search_kb = ui_kbd::item(m.radius_sm);
         if (search_kb.activated)
@@ -1478,6 +1612,7 @@ void draw_content_header(AppState &state)
         const ImVec2 field_pos = ImGui::GetItemRectMin();
         const ImVec2 field_max = ImGui::GetItemRectMax();
         const bool search_active = ImGui::IsItemActive();
+        state.search_editing = search_active;
         const bool search_hovered = ImGui::IsItemHovered();
         static float s_search_glow = 0.0f;
         const float glow_target = search_active ? 1.0f : (search_hovered ? 0.35f : 0.0f);
@@ -1503,7 +1638,7 @@ void draw_content_header(AppState &state)
                             (field_pos.y + field_max.y) * 0.5f),
                      16.0f * m.layout_scale,
                      s_search_glow > 0.01f ? ui_accent_text_u32() : ui_text_muted_u32(), 1.5f);
-        if (state.search_buffer[0])
+        if (search_edit_buffer(state)[0])
         {
             const float cb_size = m.control_h * 0.82f;
             ImGui::SetCursorScreenPos(ImVec2(field_max.x - cb_size - 4.0f * m.layout_scale,
@@ -1533,15 +1668,10 @@ void draw_content_header(AppState &state)
         prepare_search_suggestions(state, field_pos, field_max, search_active);
         // Enter with no highlighted suggestion dispatches the typed query
         // instead of waiting out the debounce (and closes the dropdown).
-        if (search_active &&
-            (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
+        if (search_entered)
         {
             if (!s_suggest_enter_consumed)
-            {
-                s_last_edit_time = 0.0;
-                s_pending_search = true;
-                s_suggest_suppress = true;
-            }
+                commit_search(state);
             // Vim navigation: Enter commits and hands the cursor back to the
             // results, so typing a query never traps the keyboard in the
             // field. Plain mode keeps the old stay-focused behaviour.

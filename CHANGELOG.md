@@ -2,6 +2,22 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.7.4 - 2026-12-08
+
+### New
+
+- **Single-click plays tracks** (Settings → Playback → Controls). A plain
+  click starts a song instead of requiring a double click. Ctrl/Shift clicks
+  and the Liked/Downloads selection lists keep their click-to-select
+  behaviour, and touch taps still play on a single tap.
+- **Search only on Enter** (Settings → Playback → Controls). Typing
+  prefetches the results and typeahead suggestions in the background, but the
+  page only updates when you press Enter. The committed search is swapped in
+  from the prefetched page, so it appears instantly instead of waiting for a
+  round trip.
+- **Esc exits full-screen lyrics**, including when the track context menu is
+  not open above it.
+
 ## 0.7.3 - 2026-12-08
 
 ### Fixes

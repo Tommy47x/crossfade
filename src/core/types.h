@@ -219,6 +219,12 @@ struct Settings
     // tail trimming needs stream buffering and would delay gapless playback).
     bool skip_silence = false;
     bool show_notifications = true;
+    // Desktop pointer behaviour: play a track with a single click instead of
+    // a double click. Touch taps already play on a single tap.
+    bool single_click_play = false;
+    // Search only commits when Enter is pressed. Typing still prefetches
+    // typeahead suggestions in the background.
+    bool search_on_enter = false;
     // Endless music: when the active list and queue run out, append tracks
     // from a radio seeded by the last played song.
     bool endless_radio = false;

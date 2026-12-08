@@ -1648,7 +1648,7 @@ int app_run(int argc, char **argv)
                 // rebinding keep priority over the shortcut.
                 if (event.type == SDL_KEYDOWN &&
                     g_state.rebind_shortcut_id.empty() &&
-                    !ImGui::GetIO().WantTextInput)
+                    !ImGui::GetIO().WantTextInput && !g_state.search_editing)
                 {
                     const SDL_Keymod mod = (SDL_Keymod)event.key.keysym.mod;
                     const uint32_t mods = shortcut_mods_from_sdl(mod);
@@ -1800,7 +1800,8 @@ int app_run(int argc, char **argv)
                                  g_state.current_tab != Tab::Artist &&
                                  g_state.current_tab != Tab::Queue &&
                                  g_state.current_tab != Tab::Settings &&
-                                 (g_state.search_buffer[0] || g_state.local_search_active ||
+                                 (g_state.search_buffer[0] || g_state.search_draft[0] ||
+                                  g_state.local_search_active ||
                                   g_state.artist_search_active))
                             ui_reset_search(g_state);
                         else
@@ -2572,8 +2573,10 @@ int app_run(int argc, char **argv)
                 g_state.search_dirty = false;
                 std::string query = g_state.queued_search;
                 int expect_id = g_state.search_id;
+                const bool prefetch = g_state.queued_search_prefetch;
+                g_state.search_worker_id.store(expect_id);
                 g_state.search_worker_active.store(true);
-                tasks::spawn("search", [query, expect_id]() {
+                tasks::spawn("search", [query, expect_id, prefetch]() {
                     // Reset on scope exit so a thrown/early-returning worker
                     // can never wedge the coalescing gate shut.
                     struct Release
@@ -2584,7 +2587,7 @@ int app_run(int argc, char **argv)
                             g_state.repaint_requested = true;
                         }
                     } release;
-                    search_all_and_update(query, expect_id);
+                    search_all_and_update(query, expect_id, prefetch);
                 });
             }
 
