@@ -11,6 +11,7 @@
 #include "guest_page.h"
 #include "texture.h"
 #include "ui.h"
+#include "bans.h"
 #include "ui_notify.h"
 #include "ytdlp.h"
 
@@ -458,6 +459,12 @@ party_api::AddResult process_add(AppState &state, InboxAdd item)
     if (g_state != PartyRunState::Running)
     {
         r = error_result(403, "party_closed", "This party has ended.");
+        finish_waiter(item.waiter, std::move(r));
+        return r;
+    }
+    if (bans_track_banned(item.track))
+    {
+        r = error_result(403, "banned", "The host has hidden that artist or song.");
         finish_waiter(item.waiter, std::move(r));
         return r;
     }

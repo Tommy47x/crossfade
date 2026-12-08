@@ -39,7 +39,7 @@ SECTIONS = {
         "files": [
             "library.db", "liked.json", "history.json", "queue.json",
             "play_counts.json", "play_log.json", "saved_albums.json",
-            "saved_artists.json", "saved_podcasts.json",
+            "saved_artists.json", "saved_podcasts.json", "bans.json",
             "recommendations_cache.json", "search_recent.txt",
             "radio_last.cache", "youtube_playlists_cache.json",
         ],

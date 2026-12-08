@@ -98,6 +98,7 @@ set(SOURCES
     src/core/tunables.cpp
     src/core/shortcuts.cpp
     src/data/accent.cpp
+    src/data/bans.cpp
     src/data/paths.cpp
     src/net/ytdlp.cpp
     src/playback/crossfade.cpp
@@ -346,39 +347,45 @@ if(CROSSFADE_BUILD_TESTS)
 
     add_executable(test_library tests/test_library.cpp
         src/data/library.cpp src/net/ytdlp.cpp src/data/paths.cpp
-        src/core/tunables.cpp external/sqlite/sqlite3.c)
+        src/data/bans.cpp src/core/tunables.cpp external/sqlite/sqlite3.c)
     p100_test(test_library)
     add_test(NAME library COMMAND test_library)
 
     add_executable(test_cache tests/test_cache.cpp
         src/net/ytdlp.cpp src/data/paths.cpp src/data/library.cpp
-        src/core/tunables.cpp external/sqlite/sqlite3.c)
+        src/data/bans.cpp src/core/tunables.cpp external/sqlite/sqlite3.c)
     p100_test(test_cache)
     add_test(NAME cache COMMAND test_cache)
 
     add_executable(test_json tests/test_json.cpp
         src/net/ytdlp.cpp src/data/paths.cpp src/data/library.cpp
-        src/core/tunables.cpp external/sqlite/sqlite3.c)
+        src/data/bans.cpp src/core/tunables.cpp external/sqlite/sqlite3.c)
     p100_test(test_json)
     add_test(NAME json COMMAND test_json)
 
     add_executable(test_session tests/test_session.cpp
         src/playback/session.cpp src/data/cache.cpp src/ui/playlists_io.cpp
         src/core/tasks.cpp src/net/ytdlp.cpp src/data/paths.cpp
+        src/data/bans.cpp
         src/data/library.cpp src/core/tunables.cpp external/sqlite/sqlite3.c)
     p100_test(test_session)
     add_test(NAME session COMMAND test_session)
 
     add_executable(test_playlists tests/test_playlists.cpp
         src/ui/playlists_io.cpp src/core/tasks.cpp src/net/ytdlp.cpp
-        src/data/paths.cpp src/data/library.cpp src/core/tunables.cpp
-        external/sqlite/sqlite3.c)
+        src/data/paths.cpp src/data/library.cpp src/data/bans.cpp
+        src/core/tunables.cpp external/sqlite/sqlite3.c)
     p100_test(test_playlists)
     add_test(NAME playlists COMMAND test_playlists)
 
     add_executable(test_settings tests/test_settings.cpp)
     p100_test(test_settings)
     add_test(NAME settings COMMAND test_settings)
+
+    add_executable(test_bans tests/test_bans.cpp
+        src/data/bans.cpp src/data/paths.cpp)
+    p100_test(test_bans)
+    add_test(NAME bans COMMAND test_bans)
 
     add_executable(test_rooms tests/test_rooms.cpp
         src/eq/rooms.cpp src/data/paths.cpp)

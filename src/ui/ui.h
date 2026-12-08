@@ -139,6 +139,9 @@ std::vector<Track> load_play_queue();
 bool queue_add_next(AppState &state, const Track &track);
 bool queue_add_end(AppState &state, const Track &track);
 void queue_remove_at(AppState &state, int index);
+
+// Re-applies the ban list to every loaded list/queue and to the current track.
+void bans_apply_to_state(AppState &state);
 void queue_move(AppState &state, int from, int to);
 void queue_clear(AppState &state);
 

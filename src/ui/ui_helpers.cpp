@@ -7,6 +7,7 @@
 #include "ui_icons.h"
 #include "library.h"
 #include "party.h"
+#include "bans.h"
 
 #include <SDL.h>
 
@@ -44,7 +45,8 @@ static bool queue_contains(const AppState &state, const std::string &id)
 
 bool queue_add_next(AppState &state, const Track &track)
 {
-    if (track.id.empty() || queue_contains(state, track.id))
+    if (track.id.empty() || bans_track_banned(track) ||
+        queue_contains(state, track.id))
         return false;
     Track pinned = track;
     pinned.from_queue_source = false;
@@ -56,7 +58,8 @@ bool queue_add_next(AppState &state, const Track &track)
 
 bool queue_add_end(AppState &state, const Track &track)
 {
-    if (track.id.empty() || queue_contains(state, track.id))
+    if (track.id.empty() || bans_track_banned(track) ||
+        queue_contains(state, track.id))
         return false;
     Track added = track;
     added.from_queue_source = false;
@@ -86,6 +89,51 @@ void queue_move(AppState &state, int from, int to)
     state.play_queue.erase(state.play_queue.begin() + from);
     state.play_queue.insert(state.play_queue.begin() + to, std::move(t));
     state.queue_dirty = true;
+    state.repaint_requested = true;
+}
+
+void bans_apply_to_state(AppState &state)
+{
+    // Shared list slots are published snapshots; replace them with a filtered
+    // copy so indices in the UI and in the playback source stay consistent.
+    auto refilter = [](std::shared_ptr<const std::vector<Track>> *slot) {
+        auto current = std::atomic_load(slot);
+        if (!current || current->empty())
+            return;
+        std::vector<Track> copy = *current;
+        const std::size_t before = copy.size();
+        bans_filter_tracks(copy);
+        if (copy.size() != before)
+            std::atomic_store(slot,
+                              std::make_shared<const std::vector<Track>>(std::move(copy)));
+    };
+    refilter(&state.recommendations);
+    refilter(&state.search_results);
+    refilter(&state.radio_results);
+    refilter(&state.search_radio_results);
+    refilter(&state.youtube_playlist_tracks);
+
+    for (Playlist &pl : state.playlists)
+        bans_filter_tracks(pl.tracks);
+    bans_filter_tracks(state.liked_tracks);
+    bans_filter_tracks(state.playback_history);
+    bans_filter_tracks(state.downloaded_tracks);
+    bans_filter_tracks(state.album_tracks);
+    bans_filter_tracks(state.artist_songs);
+    bans_filter_tracks(state.play_queue);
+
+    if (!state.selected_track_ids.empty())
+    {
+        state.selected_track_ids.clear();
+        state.selection_anchor.clear();
+    }
+
+    if (!state.current_track_id.empty() &&
+        bans_track_banned(state.current_track_id, state.current_title,
+                          state.current_artist) &&
+        state.playing.load())
+        state.next_requested = true;
+
     state.repaint_requested = true;
 }
 

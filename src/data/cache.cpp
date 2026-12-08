@@ -4,6 +4,7 @@
 #include "paths.h"
 #include "persist_util.h"
 #include "ytdlp.h"
+#include "bans.h"
 
 #include <algorithm>
 #include <atomic>
@@ -120,6 +121,7 @@ void load_downloaded_tracks(AppState &state)
         auto videos = get_cached_videos();
         state.downloaded_tracks.insert(state.downloaded_tracks.end(), videos.begin(), videos.end());
     }
+    bans_filter_tracks(state.downloaded_tracks);
     if (library::available())
         library::save_downloads(state.downloaded_tracks);
     state.downloaded_loaded = true;

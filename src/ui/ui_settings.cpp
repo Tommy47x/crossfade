@@ -12,6 +12,7 @@
 #include "ui_notify.h"
 #include "accent.h"
 #include "paths.h"
+#include "bans.h"
 #include "writeback.h"
 #include "library.h"
 #include "diagnostics.h"
@@ -814,6 +815,7 @@ enum SettingsCategory
     SC_YOUTUBE,
     SC_SHORTCUTS,
     SC_LIBRARY,
+    SC_FILTERS,
     SC_POWER,
     SC_WARMSTART,
     SC_DATA,
@@ -1289,6 +1291,7 @@ static const SettingsNavEntry kSettingsNav[] = {
     {SC_PARTY, UiIcon::Party, "Party", "CONNECT"},
     {SC_YOUTUBE, UiIcon::Playlist, "YouTube Music", nullptr},
     {SC_LIBRARY, UiIcon::Download, "Library", "SYSTEM"},
+    {SC_FILTERS, UiIcon::Close, "Filters", nullptr},
     {SC_SHORTCUTS, UiIcon::More, "Shortcuts", nullptr},
     {SC_POWER, UiIcon::Moon, "Power", nullptr},
     {SC_WARMSTART, UiIcon::Repeat, "Warm start", nullptr},
@@ -3292,6 +3295,76 @@ void draw_settings_panel(AppState &state)
     else
         settings_help(("Currently " + std::to_string((int)state.settings.download_cap_gb) + " GB. Songs re-download if you raise the cap.").c_str());
 
+    }
+    if (s_settings_category == SC_FILTERS)
+    {
+        SettingsCard card("Filters",
+                          "Hidden artists and songs stay out of feeds, search, "
+                          "radio, playlists and the queue.",
+                          UiIcon::Close);
+
+        auto bans = bans_snapshot();
+        bool changed = false;
+
+        settings_group_label("Artists");
+        if (bans->artists.empty())
+            ImGui::TextColored(ui_c().text_muted, "No artists are hidden.");
+        for (std::size_t i = 0; i < bans->artists.size(); ++i)
+        {
+            const BanArtist &ban = bans->artists[i];
+            const std::string label = ban.name.empty() ? ban.id : ban.name;
+            ImGui::PushID((int)i);
+            if (settings_button_row(label.c_str(), "Hidden everywhere in the app.",
+                                    "Unban", false, 120.0f))
+            {
+                bans_remove_artist(i);
+                changed = true;
+                ImGui::PopID();
+                break;
+            }
+            ImGui::PopID();
+        }
+
+        settings_gap();
+        settings_group_label("Songs");
+        if (bans->tracks.empty())
+            ImGui::TextColored(ui_c().text_muted, "No songs are hidden.");
+        for (std::size_t i = 0; i < bans->tracks.size(); ++i)
+        {
+            const BanTrack &ban = bans->tracks[i];
+            const std::string label = ban.title.empty() ? ban.id : ban.title;
+            const std::string desc = ban.artist.empty()
+                                         ? std::string("Hidden everywhere in the app.")
+                                         : ban.artist;
+            ImGui::PushID((int)(10000 + i));
+            if (settings_button_row(label.c_str(), desc.c_str(), "Unban", false, 120.0f))
+            {
+                bans_remove_track(i);
+                changed = true;
+                ImGui::PopID();
+                break;
+            }
+            ImGui::PopID();
+        }
+
+        if (!bans->artists.empty() || !bans->tracks.empty())
+        {
+            settings_gap();
+            if (settings_button_row("Clear all filters",
+                                    "Unhide every artist and song.",
+                                    "Clear", false, 120.0f))
+            {
+                bans_clear();
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            bans_apply_to_state(state);
+            ui_notify(UiNotifyType::Info, "Filters updated",
+                      "Unhidden items can appear again in new results.", 4.5f);
+        }
     }
     if (s_settings_category == SC_POWER)
     {

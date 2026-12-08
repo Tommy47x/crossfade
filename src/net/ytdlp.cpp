@@ -5,6 +5,7 @@
 #include "tunables.h"
 #include "json_util.h"
 #include "paths.h"
+#include "bans.h"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -1594,6 +1595,7 @@ std::vector<Track> parse_track_array(const std::string &json)
             count++;
         }
     }
+    bans_filter_tracks(tracks);
     return tracks;
 }
 
@@ -2781,6 +2783,7 @@ std::vector<Track> parse_youtube_playlist_tracks_response(const std::string &res
             guard++;
         }
     }
+    bans_filter_tracks(tracks);
     return tracks;
 }
 

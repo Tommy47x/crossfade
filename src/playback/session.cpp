@@ -2,6 +2,7 @@
 #include "mpvplayer.h"
 #include "paths.h"
 #include "json_util.h"
+#include "bans.h"
 
 #include <chrono>
 #include <cstdio>
@@ -166,6 +167,11 @@ void load_session(AppState &state)
     restore.playing          = get_bool("playing");
     restore.search_query     = get_str("search_query");
 
+    // A track hidden by the user's filters must not come back through the
+    // session restore either.
+    if (bans_track_banned(restore.track_id, restore.track_title, restore.track_artist))
+        return;
+
     // Album restore hints
     state.album_browse_id = get_str("album_browse_id");
     state.album_title = get_str("album_title");
@@ -178,6 +184,7 @@ void load_session(AppState &state)
         Album album;
         if (load_album_cache(state.album_browse_id, album))
             state.album_tracks = std::move(album.tracks);
+        bans_filter_tracks(state.album_tracks);
     }
     if (restore.source == "artist" && !state.artist_browse_id.empty())
     {
@@ -188,6 +195,7 @@ void load_session(AppState &state)
             state.artist_thumbnail_url = artist.thumbnail_url;
             state.artist_songs = std::move(artist.songs);
         }
+        bans_filter_tracks(state.artist_songs);
     }
 
     state.session_restore_pending = true;

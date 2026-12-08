@@ -1,6 +1,7 @@
 #include "tasks.h"
 #include "shortcuts.h"
 #include "tunables.h"
+#include "bans.h"
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
@@ -673,6 +674,7 @@ int app_run(int argc, char **argv)
     diagnostics::start_boot_clock();
     // ---- Load settings (needed to know whether single-instance is enabled) ----
     g_state.settings = load_settings();
+    bans_load();
 
     // Warm start: hand the command to a resident instance and exit without
     // touching SDL/GL/the backend or creating cache directories.
@@ -794,6 +796,8 @@ int app_run(int argc, char **argv)
         g_state.playback_history = load_playback_history();
         g_state.play_counts = load_play_counts();
         g_state.play_log = load_play_log();
+        bans_filter_tracks(g_state.liked_tracks);
+        bans_filter_tracks(g_state.playback_history);
 
         auto names = get_playlist_names();
         for (const auto &name : names)
@@ -801,6 +805,7 @@ int app_run(int argc, char **argv)
             Playlist pl;
             pl.name = name;
             pl.tracks = load_playlist_tracks(name);
+            bans_filter_tracks(pl.tracks);
             g_state.playlists.push_back(pl);
         }
     });
@@ -919,6 +924,7 @@ int app_run(int argc, char **argv)
     // next" pins.
     for (Track &t : g_state.play_queue)
         t.from_queue_source = true;
+    bans_filter_tracks(g_state.play_queue);
     g_state.search_recent = load_search_recent();
 
     // ---- Load session ----

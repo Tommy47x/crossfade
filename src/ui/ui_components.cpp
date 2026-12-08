@@ -8,6 +8,7 @@
 #include "texture.h"
 #include "writeback.h"
 #include "ui_notify.h"
+#include "bans.h"
 
 #include <algorithm>
 #include <cmath>
@@ -395,6 +396,47 @@ static void menu_scrollbar(float alpha){
                       ui_overlay_u32(a), bar_w * 0.5f);
 }
 
+// ---- Bans (filters) ------------------------------------------------------
+// One entry in the track menu can hide an artist or this exact song. Both go
+// through bans_apply_to_state() so the rows disappear immediately and the
+// queue/feed snapshots are refiltered.
+static void ban_artist_action(AppState &state, const std::string &artist_id,
+                              const std::string &name)
+{
+    bool added = false;
+    bans_add_artist(artist_id, name, &added);
+    if (!added)
+    {
+        ui_notify(UiNotifyType::Info, "Already banned",
+                  name.empty() ? "That artist is already hidden."
+                               : name + " is already hidden.",
+                  3.5f);
+        return;
+    }
+    bans_apply_to_state(state);
+    ui_notify(UiNotifyType::Info, "Artist banned",
+              (name.empty() ? std::string("The artist") : name) +
+                  " is now hidden from feeds, search and the queue.",
+              7.0f, "Undo", &bans_undo_toast_action);
+}
+
+static void ban_track_action(AppState &state, const Track &track)
+{
+    bool added = false;
+    bans_add_track(track, &added);
+    if (!added)
+    {
+        ui_notify(UiNotifyType::Info, "Already banned",
+                  "This song is already hidden.", 3.5f);
+        return;
+    }
+    bans_apply_to_state(state);
+    ui_notify(UiNotifyType::Info, "Song banned",
+              (track.title.empty() ? std::string("This song") : track.title) +
+                  " will no longer appear.",
+              7.0f, "Undo", &bans_undo_toast_action);
+}
+
 void ui_track_context_menu(AppState &state, const Track &track, bool allow_delete,
                            bool show_download, bool *download_requested,
                            bool *download_remove, bool *delete_requested)
@@ -548,6 +590,53 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
             ImGui::CloseCurrentPopup();
         }
     }
+
+    if (!local)
+    {
+        const std::vector<std::string> artists = bans_split_artists(track.artist);
+        if (artists.size() > 1)
+        {
+            if (menu_row("Ban artist", UiIcon::Close, false, true))
+                ImGui::OpenPopup("##ban_artist");
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                                ImVec2(m.space_4, m.space_3 + 2.0f * m.layout_scale));
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, ui_popup_bg());
+            ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+            ImGui::SetNextWindowSizeConstraints(ImVec2(220.0f * m.layout_scale, 0.0f),
+                                                ImVec2(340.0f * m.layout_scale, FLT_MAX));
+            if (ImGui::BeginPopup("##ban_artist"))
+            {
+                for (std::size_t a = 0; a < artists.size(); ++a)
+                {
+                    ImGui::PushID((int)a);
+                    if (menu_row(artists[a].c_str(), UiIcon::Close))
+                    {
+                        ban_artist_action(state,
+                                          a == 0 ? track.artist_id : std::string(),
+                                          artists[a]);
+                        ImGui::CloseCurrentPopup();
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::PopStyleVar(3);
+        }
+        else if (menu_row("Ban artist", UiIcon::Close))
+        {
+            ban_artist_action(state, track.artist_id,
+                              artists.empty() ? track.artist : artists.front());
+            ImGui::CloseCurrentPopup();
+        }
+        if (menu_row("Ban this song", UiIcon::Close))
+        {
+            ban_track_action(state, track);
+            ImGui::CloseCurrentPopup();
+        }    }
 
     if (!local && menu_row("Start Radio", UiIcon::Radio))
     {
