@@ -192,6 +192,63 @@ def main():
     check(core._classify_error("connection reset") == "network", "network classifier")
     check(core._classify_error("boom") == "backend", "backend classifier")
 
+    # Translation: symbol-only lines never reach the endpoint, and a payload
+    # that defeats language detection as a whole is retried in smaller chunks.
+    import urllib.error
+
+    class FakeResponse:
+        def __init__(self, data):
+            self._data = data
+
+        def read(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    sent = []
+
+    def fake_urlopen(req, timeout=None):
+        lines = json.loads(req.data.decode("utf-8"))["lines"]
+        sent.append(list(lines))
+        if len(lines) > 8:
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {},
+                io.BytesIO(b'{"error":"Could not detect source language"}'))
+        return FakeResponse(json.dumps({
+            "detectedLang": "ro",
+            "lines": [{"translation": "en: " + t} for t in lines],
+        }).encode("utf-8"))
+
+    saved_open = core.urllib.request.urlopen
+    core.urllib.request.urlopen = fake_urlopen
+    try:
+        source = [{"text": "\u266a"}]
+        source += [{"text": "linia %d" % i} for i in range(12)]
+        result = core._translate_lyrics({"lines": [dict(x) for x in source]})
+        check(result.get("translation_state") == "done",
+              "chunk fallback marks mixed lyrics translated")
+        check(sum(1 for x in result["lines"] if x.get("translation")) == 12,
+              "chunk fallback translates every real line")
+        check(all("\u266a" not in line for chunk in sent for line in chunk),
+              "symbol-only line is not sent to the translator")
+        check(len(sent) > 1, "whole-list detection failure retries in chunks")
+
+        def always_400(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {},
+                io.BytesIO(b'{"error":"Could not detect source language"}'))
+
+        core.urllib.request.urlopen = always_400
+        undetectable = core._translate_lyrics({"lines": [{"text": "Call 911 now"}]})
+        check(undetectable.get("translation_state") == "not_needed",
+              "undetectable text is cached instead of retried forever")
+    finally:
+        core.urllib.request.urlopen = saved_open
+
     # Both entry points must stay thin and call the shared loop.
     for name in ("p100-backend.py", "p100-backend-oauth.py"):
         path = os.path.join(ROOT, name)

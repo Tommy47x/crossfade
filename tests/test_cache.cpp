@@ -4,6 +4,10 @@ using testutil::write_file;
 using testutil::check;
 #include "paths.h"
 
+// Declared in ui.h; kept local so this test only links the small cache unit.
+bool load_lyrics_cache(const std::string &video_id, Lyrics &out);
+void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics);
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -108,11 +112,66 @@ int main()
     (void)get_cached_tracks();
     check(!fs::exists(cache / "orphan.webm.meta.json"), "orphan sidecar swept");
 
+    // Artwork validation: a sidecar is identity-scoped, but its URL must also
+    // carry the id. A URL copied from another row must never become the cover.
+    write_file(cache / "cover.webm.meta.json",
+               "{\"thumbnail_url\":\"https://i.ytimg.com/vi/cover/maxresdefault.jpg\"}");
+    write_file(cache / "stolen.webm.meta.json",
+               "{\"thumbnail_url\":\"https://yt3.googleusercontent.com/deftones\"}");
+    check(authoritative_thumbnail_url("cover", "https://wrong") ==
+              "https://i.ytimg.com/vi/cover/maxresdefault.jpg",
+          "id-matching sidecar artwork trusted");
+    check(authoritative_thumbnail_url("stolen", "https://wrong") ==
+              "https://img.youtube.com/vi/stolen/hqdefault.jpg",
+          "foreign sidecar artwork rejected");
+    check(authoritative_thumbnail_url("missing", "https://wrong") ==
+              "https://img.youtube.com/vi/missing/hqdefault.jpg",
+          "missing sidecar falls back to id-derived art");
+    check(authoritative_thumbnail_url("local:abc", "file:///cover.jpg") ==
+              "file:///cover.jpg",
+          "local media keeps its explicit artwork");
+
     // Clear keeps the current file and its sidecar.
     audio_cache_clear("meta");
     check(fs::exists(cache / "meta.webm"), "clear keeps current audio");
     check(fs::exists(cache / "meta.webm.meta.json"), "clear keeps current sidecar");
     check(!fs::exists(cache / "high.m4a"), "clear removes the rest");
+
+    // Lyrics caches: a failed translation pass must be refetched, but English
+    // lyrics with no translations are complete and stay cached.
+    const fs::path lyrics = root / "lyrics";
+    write_file(lyrics / "old.json",
+               "{\"version\":4,\"synced\":true,\"source\":\"LyricFind\","
+               "\"lines\":[{\"t\":1,\"text\":\"Salut\"}]}");
+    Lyrics cached;
+    check(!load_lyrics_cache("old", cached), "v4 lyrics cache is stale");
+    check(cached.lines.size() == 1, "stale cache is still a fallback");
+
+    write_file(lyrics / "english.json",
+               "{\"version\":5,\"synced\":true,\"translation_state\":\"not_needed\","
+               "\"lines\":[{\"t\":1,\"text\":\"Hello\"}]}");
+    check(load_lyrics_cache("english", cached), "English lyrics cache is fresh");
+    check(cached.translation_state == "not_needed", "translation state parsed");
+
+    write_file(lyrics / "failed.json",
+               "{\"version\":5,\"synced\":true,\"translation_state\":\"failed\","
+               "\"lines\":[{\"t\":1,\"text\":\"Salut\"}]}");
+    check(!load_lyrics_cache("failed", cached), "failed translation is refetched");
+
+    Lyrics fresh;
+    fresh.ok = true;
+    fresh.synced = true;
+    fresh.translation_state = "done";
+    RichLyricLine line;
+    line.start_ms = 1000;
+    line.text = "Salut";
+    line.translation = "Hello";
+    fresh.rich.push_back(line);
+    save_lyrics_cache("saved", fresh);
+    check(load_lyrics_cache("saved", cached), "saved v5 lyrics cache is fresh");
+    check(cached.translation_state == "done", "saved translation state kept");
+    check(cached.rich.size() == 1 && cached.rich[0].translation == "Hello",
+          "saved translation kept");
 
     set_audio_cache_rank(nullptr);
     fs::remove_all(root, ec);

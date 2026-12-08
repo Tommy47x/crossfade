@@ -354,6 +354,7 @@ if(CROSSFADE_BUILD_TESTS)
     add_test(NAME library COMMAND test_library)
 
     add_executable(test_cache tests/test_cache.cpp
+        src/data/cache.cpp src/ui/playlists_io.cpp src/core/tasks.cpp
         src/net/ytdlp.cpp src/data/paths.cpp src/data/library.cpp
         src/data/bans.cpp src/core/tunables.cpp external/sqlite/sqlite3.c)
     p100_test(test_cache)

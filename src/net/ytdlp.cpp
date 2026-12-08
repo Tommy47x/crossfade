@@ -6,6 +6,7 @@
 #include "json_util.h"
 #include "paths.h"
 #include "bans.h"
+#include "atomic_file.h"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -1809,7 +1810,17 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
     if (json.empty() || json.find("\"error\"") != std::string::npos)
         return false;
 
+    // A Lyrics object can be reused by a retry after a stale cache read;
+    // never append to the previous payload's lines.
     out.ok = true;
+    out.none = false;
+    out.synced = false;
+    out.source.clear();
+    out.language.clear();
+    out.translation_state.clear();
+    out.times.clear();
+    out.lines.clear();
+    out.rich.clear();
     out.version = json_get_int(json, "version");
     if (json_get_bool(json, "none"))
     {
@@ -1820,6 +1831,7 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
     out.synced = json_get_bool(json, "synced");
     out.source = json_get_string(json, "source");
     out.language = json_get_string(json, "language");
+    out.translation_state = json_get_string(json, "translation_state");
 
     size_t lines_key = json.find("\"lines\":");
     if (lines_key == std::string::npos)
@@ -2437,10 +2449,7 @@ static std::string json_escape(const std::string &s)
 static void save_metadata(const Track &t, const std::string &audio_path)
 {
     std::string meta_path = audio_path + ".meta.json";
-    std::ofstream out(meta_path);
-    if (!out)
-        return;
-
+    std::ostringstream out;
     out << "{"
         << "\"id\":\"" << json_escape(t.id) << "\","
         << "\"title\":\"" << json_escape(t.title) << "\","
@@ -2452,7 +2461,43 @@ static void save_metadata(const Track &t, const std::string &audio_path)
         << "\"thumbnail_url\":\"" << json_escape(t.thumbnail_url) << "\","
         << "\"duration_sec\":" << t.duration_sec
         << "}";
-    out.close();
+    atomic_file::replace_text(meta_path, out.str());
+}
+
+std::string authoritative_thumbnail_url(const std::string &video_id,
+                                        const std::string &fallback)
+{
+    if (video_id.empty() || video_id.rfind("local:", 0) == 0)
+        return fallback;
+
+    // Sidecars are named from the cached audio file, so they are identity-
+    // scoped. Only trust the URL when it also carries the video id; a channel
+    // avatar copied from another row must never become this track's cover.
+    const std::string dir = cache_dir() + "/audio_cache";
+    std::error_code ec;
+    if (std::filesystem::is_directory(dir, ec))
+    {
+        const std::string prefix = video_id + ".";
+        for (std::filesystem::directory_iterator it(dir, ec), end;
+             !ec && it != end; it.increment(ec))
+        {
+            const std::string name = it->path().filename().string();
+            if (name.rfind(prefix, 0) != 0 || name.size() < 10 ||
+                name.compare(name.size() - 10, 10, ".meta.json") != 0)
+                continue;
+            std::ifstream in(it->path());
+            if (!in)
+                continue;
+            std::ostringstream buf;
+            buf << in.rdbuf();
+            const std::string url = jsonutil::get_string(buf.str(), "thumbnail_url");
+            if (!url.empty() && url.find(video_id) != std::string::npos)
+                return url;
+        }
+    }
+
+    // id-derived YouTube art is always correct, even if lower resolution.
+    return "https://img.youtube.com/vi/" + video_id + "/hqdefault.jpg";
 }
 
 // ------------------ Metadata sidecar coordination ------------------

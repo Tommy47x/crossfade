@@ -63,7 +63,10 @@ struct Lyrics
     bool synced = false;
     std::string source;
     std::string language;
-    int version = 0; // 2 = rich word timings/translations
+    // "done" = translations applied, "not_needed" = English/symbol-only,
+    // "failed" = the translation request failed and must be retried.
+    std::string translation_state;
+    int version = 0; // 5 = translation status tracked
     std::vector<int> times;
     std::vector<std::string> lines;
     std::vector<RichLyricLine> rich;
@@ -565,6 +568,11 @@ std::string get_cached_audio_path(const std::string &video_id);
 // (yt-dlp's generic metadata does not know which show an episode belongs to).
 // No-op when the file is missing or the track is being deleted.
 void save_cached_track_metadata(const Track &track, const std::string &audio_path);
+// Artwork pulled from stale session/history rows can belong to a different
+// track. Prefer a sidecar whose URL contains the video id, otherwise fall back
+// to an id-derived thumbnail so the cover is always tied to the track.
+std::string authoritative_thumbnail_url(const std::string &video_id,
+                                        const std::string &fallback = "");
 // Resolve a direct streaming URL via the backend ("yt-dlp -g").
 std::string fetch_stream_url(const std::string &video_id);
 

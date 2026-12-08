@@ -13,8 +13,11 @@ struct AudioReactive
     float bass = 0.0f;   // < ~160 Hz
     float mid = 0.0f;    // ~160 Hz .. 2 kHz
     float treble = 0.0f; // > ~2 kHz
-    float beat = 0.0f;   // decaying impulse on bass transients
-    bool active = false; // capture running and delivering samples
+    float instrument = 0.0f; // ~320 Hz .. 2.5 kHz: guitar/keys/vocal body
+    float density = 0.0f;    // zero-crossing density: how "busy" the waveform is
+    float beat = 0.0f;       // decaying impulse on bass transients
+    float pluck = 0.0f;      // decaying impulse on instrument-band onsets
+    bool active = false;     // capture running and delivering samples
 };
 
 // Start/stop the capture thread. Safe to call repeatedly; start() is a no-op
