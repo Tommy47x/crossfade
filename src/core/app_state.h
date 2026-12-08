@@ -4,6 +4,7 @@
 #include "studio_project.h"
 
 #include <mutex>
+#include <utility>
 
 // ----------------------------------------------------------------------
 // Application state
@@ -138,6 +139,7 @@ struct AppState
         int playlist_index = -1;
         std::string album_id;
         std::string artist_id;
+        std::string artist_name;
     };
     NavSnapshot nav_forward;
     bool nav_forward_valid = false;
@@ -209,6 +211,10 @@ struct AppState
     Tab artist_return_tab = Tab::Home;
     PlaylistSource artist_return_source = PlaylistSource::HOME;
     int artist_return_playlist_index = -1;
+    // (browse_id, display name) of each artist page we drilled through via
+    // "Fans also like". The header Back button pops one entry so it returns
+    // to the previous artist instead of staying on the new page.
+    std::vector<std::pair<std::string, std::string>> artist_back;
     std::shared_ptr<const std::vector<ArtistSummary>> artist_search_results;
     std::string queued_artist_search;
     std::atomic<bool> artist_search_dirty{false};

@@ -305,8 +305,8 @@ static void load_more_artist_songs(AppState &state, const std::string &artist_id
     }
 }
 
-void open_artist_view(AppState &state, const std::string &browse_id,
-                      const std::string &display_name)
+void open_artist_view(AppState &state, std::string browse_id,
+                      std::string display_name, bool record_back)
 {
     if (browse_id.empty())
         return;
@@ -317,13 +317,34 @@ void open_artist_view(AppState &state, const std::string &browse_id,
         if (state.current_tab == Tab::Artist && state.artist_browse_id == browse_id)
             return;
 
-        ui_invalidate_forward(state);
-        state.artist_return_tab = state.current_tab;
-        state.artist_return_source = state.current_playlist_source;
-        if (state.artist_return_source == PlaylistSource::PLAYLIST)
-            state.artist_return_playlist_index = state.selected_playlist_index;
-        else
-            state.artist_return_playlist_index = -1;
+        // Back-navigation reopens the artist ui_go_back() just snapshotted
+        // into nav_forward, so that forward target must survive this call.
+        if (record_back)
+            ui_invalidate_forward(state);
+        const bool from_artist = state.current_tab == Tab::Artist;
+        if (record_back && from_artist && !state.artist_browse_id.empty() &&
+            state.artist_browse_id != browse_id &&
+            (state.artist_back.empty() ||
+             state.artist_back.back().first != state.artist_browse_id))
+        {
+            // "Fans also like" drill-down: remember the page we are leaving so
+            // Back can return to it. The actors passed by the caller may alias
+            // artist_related, which is cleared below, hence the copies.
+            state.artist_back.emplace_back(state.artist_browse_id,
+                                           state.artist_name);
+        }
+        if (!from_artist)
+        {
+            // A fresh artist chain starts outside the artist view; the old
+            // return tab (and any drill-down entries) no longer apply.
+            state.artist_back.clear();
+            state.artist_return_tab = state.current_tab;
+            state.artist_return_source = state.current_playlist_source;
+            if (state.artist_return_source == PlaylistSource::PLAYLIST)
+                state.artist_return_playlist_index = state.selected_playlist_index;
+            else
+                state.artist_return_playlist_index = -1;
+        }
 
         state.artist_browse_id = browse_id;
         state.artist_name = display_name;
@@ -949,93 +970,6 @@ void draw_artist_panel(AppState &state)
                 s_about_open = !s_about_open;
         }
         ui_draw_text_links(full);
-        ImGui::Dummy(ImVec2(0.0f, m.space_4));
-    }
-
-    // Stickiness: how much this artist keeps coming back, month by month.
-    // Wait for the songs so the card animates in after the page is populated.
-    if (!state.artist_loading && !state.artist_songs.empty())
-    {
-        int monthly[12] = {0};
-        static std::string s_sticky_key;
-        static double s_sticky_start = -1.0;
-        if (s_sticky_key != state.artist_browse_id)
-        {
-            s_sticky_key = state.artist_browse_id;
-            s_sticky_start = ImGui::GetTime();
-        }
-        float sticky = 1.0f;
-        if (ui_animations_enabled() && s_sticky_start >= 0.0)
-        {
-            const float tt = (float)std::min(
-                1.0, (ImGui::GetTime() - s_sticky_start) / ui_anim_duration(0.35));
-            sticky = 1.0f - std::exp2(-10.0f * tt);
-            if (tt < 1.0f)
-                ui_anim_request();
-        }
-        time_t now = time(nullptr);
-        struct tm today_tm;
-#ifdef _WIN32
-        localtime_s(&today_tm, &now);
-#else
-        localtime_r(&now, &today_tm);
-#endif
-        const std::string who = state.artist_name;
-        for (const PlayEvent &ev : state.play_log)
-        {
-            if (who.empty() || ev.artist.find(who) == std::string::npos)
-                continue;
-            time_t t = (time_t)ev.ts;
-            struct tm ev_tm;
-#ifdef _WIN32
-            localtime_s(&ev_tm, &t);
-#else
-            localtime_r(&t, &ev_tm);
-#endif
-            const int back = (today_tm.tm_year - ev_tm.tm_year) * 12 +
-                             (today_tm.tm_mon - ev_tm.tm_mon);
-            if (back >= 0 && back < 12)
-                monthly[11 - back]++;
-        }
-        int peak = 1;
-        for (int v : monthly)
-            peak = std::max(peak, v);
-        ImGui::Dummy(ImVec2(0.0f, (1.0f - sticky) * ui_anim_offset(10.0f)));
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float w = ImGui::GetContentRegionAvail().x;
-        const float h = 74.0f * m.layout_scale;
-        ImDrawList *dl = ImGui::GetWindowDrawList();
-        const ImVec2 p1(p.x + w, p.y + h);
-        dl->AddRectFilled(p, p1,
-                          ui_with_alpha(ui_overlay_u32(state.settings.day_mode ? 0.03f
-                                                                               : 0.045f),
-                                        sticky),
-                          m.radius_md);
-        dl->AddRect(p, p1, ui_with_alpha(ui_border_u32(), sticky), m.radius_md);
-        ui_push_micro();
-        dl->AddText(g_ui_fonts.body, 15.0f * m.text_scale,
-                    ImVec2(p.x + m.space_4, p.y + m.space_2),
-                    ui_with_alpha(ui_text_muted_u32(), sticky),
-                    "STICKINESS · PLAYS PER MONTH");
-        ImGui::PopFont();
-        const float chart_x = p.x + m.space_4;
-        const float chart_r = p.x + w - m.space_4;
-        const float bar_gap = 3.0f * m.layout_scale;
-        const float bar_w = std::max(2.0f, (chart_r - chart_x - bar_gap * 11.0f) / 12.0f);
-        const float base_y = p.y + h - m.space_3;
-        const float max_h = h - m.space_3 - 26.0f * m.layout_scale;
-        for (int i = 0; i < 12; ++i)
-        {
-            const float bh = std::max(2.0f, (float)monthly[i] / (float)peak * max_h) *
-                             sticky;
-            dl->AddRectFilled(ImVec2(chart_x + i * (bar_w + bar_gap), base_y - bh),
-                              ImVec2(chart_x + i * (bar_w + bar_gap) + bar_w, base_y),
-                              ui_with_alpha(i == 11 ? ui_accent_u32(0.95f)
-                                                    : ui_accent_u32(0.40f),
-                                            sticky),
-                              std::min(3.0f * m.layout_scale, bar_w * 0.5f));
-        }
-        ImGui::Dummy(ImVec2(w, h));
         ImGui::Dummy(ImVec2(0.0f, m.space_4));
     }
 

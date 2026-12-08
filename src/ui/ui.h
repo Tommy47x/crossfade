@@ -256,8 +256,11 @@ void open_album_from_track(AppState &state, const Track &track);
 void close_album_view(AppState &state);
 
 // Artist navigation
-void open_artist_view(AppState &state, const std::string &browse_id,
-                      const std::string &display_name = "");
+// Ids are taken by value: callers often pass a field from state.artist_related
+// and this function clears that vector, which used to leave the reference
+// dangling and send a garbage id to the backend.
+void open_artist_view(AppState &state, std::string browse_id,
+                      std::string display_name = "", bool record_back = true);
 void open_artist_from_track(AppState &state, const Track &track);
 void close_artist_view(AppState &state);
 // Split "A, B, C" credits into individual names (trimmed, deduplicated).

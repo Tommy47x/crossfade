@@ -272,9 +272,15 @@ void ui_go_back(AppState &state)
     else
         state.nav_forward.album_id.clear();
     if (state.current_tab == Tab::Artist)
+    {
         state.nav_forward.artist_id = state.artist_browse_id;
+        state.nav_forward.artist_name = state.artist_name;
+    }
     else
+    {
         state.nav_forward.artist_id.clear();
+        state.nav_forward.artist_name.clear();
+    }
     state.nav_forward_valid = true;
 
     if (state.current_tab == Tab::Album)
@@ -286,10 +292,21 @@ void ui_go_back(AppState &state)
     }
     else if (state.current_tab == Tab::Artist)
     {
-        state.current_tab = state.artist_return_tab;
-        state.current_playlist_source = state.artist_return_source;
-        if (state.current_tab == Tab::Playlists)
-            state.selected_playlist_index = state.artist_return_playlist_index;
+        if (!state.artist_back.empty())
+        {
+            // Drilled here from another artist: pop back to that page instead
+            // of leaving the artist view entirely.
+            const auto prev = state.artist_back.back();
+            state.artist_back.pop_back();
+            open_artist_view(state, prev.first, prev.second, false);
+        }
+        else
+        {
+            state.current_tab = state.artist_return_tab;
+            state.current_playlist_source = state.artist_return_source;
+            if (state.current_tab == Tab::Playlists)
+                state.selected_playlist_index = state.artist_return_playlist_index;
+        }
     }
     else if (state.current_tab == Tab::Queue)
     {
@@ -326,7 +343,7 @@ void ui_go_forward(AppState &state)
         break;
     case Tab::Artist:
         if (fwd.artist_id.empty() || fwd.artist_id != state.artist_browse_id)
-            open_artist_view(state, fwd.artist_id);
+            open_artist_view(state, fwd.artist_id, fwd.artist_name);
         else
             state.current_tab = Tab::Artist;
         break;

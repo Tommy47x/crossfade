@@ -2,6 +2,28 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.7.3 - 2026-12-08
+
+### Fixes
+
+- Lyrics: multi-artist credits are measured at the size they are actually
+  drawn at, so the comma and space can no longer overlap the next name at any
+  text or layout scale.
+- Song About: the "Loading comments and likes" line now starts only after the
+  fast metadata has arrived and the copy is on screen. It no longer types a
+  few letters, disappears while the description types, then reappears fully
+  typed.
+- Accent follows the cover: returning to the configured accent when playback
+  pauses, stops, or the option is turned off now glides over the same ~0.7 s
+  as the cover hand-off instead of snapping.
+- Artist page: opening an artist from **Fans also like** now sends the real
+  channel id. The old code passed a reference that was invalidated while
+  navigating, which sent a garbage id and left the page on
+  "Backend not running".
+- Artist navigation: **Back** returns to the previous artist after drilling
+  through **Fans also like**, and **Forward** restores it with its name.
+- Artist page: removed the **Stickiness** card.
+
 ## 0.7.2 - 2026-12-07
 
 ### Song About

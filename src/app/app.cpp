@@ -776,25 +776,20 @@ static void apply_window_chrome(SDL_Window *window)
 static void apply_cover_accent(AppState &state)
 {
     static bool s_active = false;
+    static ImVec4 s_shown(-1.0f, -1.0f, -1.0f, 1.0f);
+    static bool s_have_shown = false;
+    static ImVec4 s_default(110.0f / 255.0f, 178.0f / 255.0f, 1.0f, 1.0f);
+    static bool s_default_valid = false;
 
-    auto restore = [&]() {
-        if (!s_active)
-            return;
-        s_active = false;
-        update_accent(state.settings);
-        ui_theme_refresh_accent();
-        state.repaint_requested = true;
+    auto diff = [](const ImVec4 &a, const ImVec4 &b) {
+        return std::max({std::fabs(a.x - b.x), std::fabs(a.y - b.y),
+                         std::fabs(a.z - b.z)});
     };
-
-    if (!state.settings.accent_from_cover)
-    {
-        restore();
-        return;
-    }
 
     ImVec4 target;
     bool have = false;
-    if (state.playing && !state.current_thumbnail_url.empty())
+    if (state.settings.accent_from_cover && state.playing &&
+        !state.current_thumbnail_url.empty())
     {
         const TextureColor cover = texture_dominant_color(state.current_thumbnail_url);
         if (cover.ready && cover.valid)
@@ -822,27 +817,46 @@ static void apply_cover_accent(AppState &state)
             }
         }
     }
+    // We own the accent while a cover drives it *and* while it glides back
+    // to the configured colour, so pausing/stopping no longer snaps.
+    if (!have && !s_active)
+        return;
+
     if (!have)
     {
-        restore();
-        return;
+        if (!s_default_valid)
+        {
+            s_default = accent_default_color(state.settings);
+            s_default_valid = true;
+        }
+        else if (s_have_shown && diff(g_accent, s_shown) > 0.01f &&
+                 diff(g_accent, s_default) > 0.01f)
+        {
+            // Settings/nightly roll changed the accent while we were
+            // returning; adopt it instead of dragging the UI back.
+            s_default = g_accent;
+            s_shown = g_accent;
+        }
+        target = s_default;
     }
-
-    // Lift dark artwork toward a usable highlight, matching ui_backdrop.cpp's
-    // glow_tint(). Greyscale covers are already rejected by `valid`.
-    const float peak = std::max({target.x, target.y, target.z});
-    if (peak > 0.001f && peak < 0.76f)
+    else
     {
-        const float k = 0.76f / peak;
-        target.x = std::min(1.0f, target.x * k);
-        target.y = std::min(1.0f, target.y * k);
-        target.z = std::min(1.0f, target.z * k);
+        s_default_valid = false;
+
+        // Lift dark artwork toward a usable highlight, matching ui_backdrop.cpp's
+        // glow_tint(). Greyscale covers are already rejected by `valid`.
+        const float peak = std::max({target.x, target.y, target.z});
+        if (peak > 0.001f && peak < 0.76f)
+        {
+            const float k = 0.76f / peak;
+            target.x = std::min(1.0f, target.x * k);
+            target.y = std::min(1.0f, target.y * k);
+            target.z = std::min(1.0f, target.z * k);
+        }
     }
 
     // Glide instead of snapping: a track change (or a crossfade hand-off)
     // used to recolour the whole UI in one frame, which read as a flash.
-    static ImVec4 s_shown(-1.0f, -1.0f, -1.0f, 1.0f);
-    static bool s_have_shown = false;
     if (!s_active || !s_have_shown)
     {
         // First cover: start from the current accent so the entrance is a
@@ -861,7 +875,8 @@ static void apply_cover_accent(AppState &state)
     const float dist = std::max({std::fabs(next.x - target.x),
                                  std::fabs(next.y - target.y),
                                  std::fabs(next.z - target.z)});
-    if (dist < 0.004f)
+    const bool settled = dist < 0.004f;
+    if (settled)
         next = target;
     else
     {
@@ -871,6 +886,16 @@ static void apply_cover_accent(AppState &state)
     s_shown = next;
     accent_set_base(next);
     ui_theme_refresh_accent();
+
+    if (!have && settled)
+    {
+        // Landed exactly on the configured accent; hand control back so the
+        // 60 s refresh and the settings picker own it again.
+        s_active = false;
+        s_have_shown = false;
+        s_default_valid = false;
+        state.repaint_requested = true;
+    }
 }
 
 int app_run(int argc, char **argv)
