@@ -134,8 +134,10 @@ void start_radio_from_track(AppState &state, const Track &seed);
 std::string queue_file_path();
 void save_play_queue(const std::vector<Track> &tracks);
 std::vector<Track> load_play_queue();
-void queue_add_next(AppState &state, const Track &track);
-void queue_add_end(AppState &state, const Track &track);
+// Queue inserts are idempotent: a song already in the queue is not added a
+// second time. Returns true when the track was actually inserted.
+bool queue_add_next(AppState &state, const Track &track);
+bool queue_add_end(AppState &state, const Track &track);
 void queue_remove_at(AppState &state, int index);
 void queue_move(AppState &state, int from, int to);
 void queue_clear(AppState &state);
@@ -170,6 +172,9 @@ bool load_lyrics_cache(const std::string &video_id, Lyrics &out);
 void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics);
 
 // Shared UI helpers
+// Switch tabs through the same path the sidebar uses (loads playlist/library
+// data, invalidates forward navigation). Used by keyboard navigation.
+void ui_activate_tab(AppState &state, Tab tab);
 // Return to the previous logical view (album/artist/queue, or Home from
 // Settings). Used by the header back button and the Escape shortcut.
 void ui_go_back(AppState &state);
@@ -197,10 +202,6 @@ void draw_search_suggestions_overlay(AppState &state);
 bool is_track_liked(const AppState &state, const std::string &id);
 void toggle_like(AppState &state, const Track &track);
 
-// Smart playlists: (re)build state.smart_view from the local listening data.
-// Mode 0 = "On Repeat" (most played, all time), mode 1 = "Recently Played"
-// (most recent distinct tracks). Frozen snapshot, refreshed on tab entry.
-void build_smart_view(AppState &state);
 void load_downloaded_tracks(AppState &state);
 // Background repair for downloaded-track metadata. Older sidecars were written
 // from a truncated yt-dlp JSON capture, so they carry a title but no artist or
@@ -211,7 +212,7 @@ void load_downloaded_tracks(AppState &state);
 void start_download_metadata_repair(AppState &state, bool fetch_missing);
 bool download_metadata_repair_running();
 void download_metadata_repair_progress(int &done, int &total, int &updated);
-// Load the local-song index once. Smart/Stats/Studio need the on-disk paths
+// Load the local-song index once. Stats/Studio need the on-disk paths
 // for "local:" ids that appear in the play log.
 void ensure_local_tracks_loaded(AppState &state);
 std::string local_track_url(const AppState &state, const std::string &id);
@@ -255,10 +256,30 @@ void open_album_from_track(AppState &state, const Track &track);
 void close_album_view(AppState &state);
 
 // Artist navigation
-void open_artist_view(AppState &state, const std::string &browse_id,
-                      const std::string &display_name = "");
+// Ids are taken by value: callers often pass a field from state.artist_related
+// and this function clears that vector, which used to leave the reference
+// dangling and send a garbage id to the backend.
+void open_artist_view(AppState &state, std::string browse_id,
+                      std::string display_name = "", bool record_back = true);
 void open_artist_from_track(AppState &state, const Track &track);
 void close_artist_view(AppState &state);
+// Split "A, B, C" credits into individual names (trimmed, deduplicated).
+std::vector<std::string> split_artist_names(const std::string &artist);
+// URLs found in a description, rendered as clickable links.
+std::vector<std::string> extract_urls(const std::string &text);
+void ui_draw_text_links(const std::string &text);
+// Open one credit. `fallback_id` is used for the primary artist (the track's
+// artist_id); other names are resolved with a background artist search.
+void open_artist_by_name(AppState &state, const std::string &name,
+                         const std::string &fallback_id = std::string());
+// Consumes a resolved name lookup (called once a frame from the main content
+// window, like the playlist context tick).
+void ui_artist_open_tick(AppState &state);
+// Popup listing the credits of a multi-artist row. The caller opens `popup_id`
+// (e.g. on the truncated link) and calls this to render the choice.
+void ui_artist_picker_popup(AppState &state, const char *popup_id,
+                            const std::vector<std::string> &names,
+                            const std::string &first_artist_id);
 
 // ----------------------------------------------------------------------
 // Smooth scrolling
@@ -353,6 +374,18 @@ struct UiPageAnim
     }
 };
 bool is_ui_animating();
+// Staggered entrance for custom-drawn library rows (playlists, chips-like
+// lists). The caller draws with ImDrawList, so alpha/dx are returned and
+// applied to the colours and position. `start` is the list reveal timestamp
+// (ui_anim_list_reveal); rows snap in from the left and overshoot a hair.
+struct UiEntrance
+{
+    float alpha = 1.0f;
+    float dx = 0.0f;
+    bool animating = false;
+};
+UiEntrance ui_entrance(double start, int index, float delay_step = 0.03f,
+                       float base_delay = 0.05f, float slide_x = 32.0f);
 // Page-epoch: bumped on tab switch / search reset. Panels compare their
 // stored epoch against this to decide whether to replay their entrance.
 uint64_t ui_page_epoch();
@@ -425,6 +458,12 @@ void prefetch_urls_for_serial(const std::vector<Track> &tracks, size_t count,
 void draw_content_header(AppState &state);
 void draw_main_ui(AppState &state, MpvPlayer &player);
 void draw_playlists_panel(AppState &state);
+// Shared playlist right-click menu (Playlists tab and sidebar). The caller
+// opens `popup_id` in the row's PushID scope, then calls this to render it.
+void ui_playlist_context_menu(AppState &state, int index, const char *popup_id);
+// Applies deferred context-menu actions (delete, rename/export tab switch).
+// Call once per frame from the main content window.
+void ui_playlist_context_tick(AppState &state);
 void draw_albums_panel(AppState &state);
 void draw_album_panel(AppState &state);
 void draw_artists_panel(AppState &state);
@@ -433,6 +472,9 @@ void draw_youtube_panel(AppState &state);
 void draw_studio_panel(AppState &state, MpvPlayer &player);
 void draw_bottom_bar(AppState &state, MpvPlayer &player);
 void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float height);
+// Song "About" card: metadata dialog shared by every track context menu.
+void ui_song_about_request(const Track &track);
+void draw_song_about(AppState &state);
 // Full-window, effects-driven lyrics view. Drawn as a top-most modal takeover
 // so it also blocks the bottom bar / panels underneath.
 void draw_lyrics_immersive(AppState &state, MpvPlayer &player);

@@ -328,6 +328,52 @@ def track_to_dict(track):
     }
 
 
+def get_song_extras(video_id):
+    """Like count and top comments for the About panel (yt-dlp does the
+    authenticated watch fetch; ytmusicapi does not expose either)."""
+    try:
+        from yt_dlp import YoutubeDL
+    except ImportError:
+        return {'likes': '', 'comments': []}
+    browser = (os.environ.get('P100_BROWSER') or '').strip()
+    opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'skip_download': True,
+        'getcomments': True,
+        # Metadata/comments only: never fail because no playable format was
+        # selected for an age-gated or DRM track.
+        'ignore_no_formats_error': True,
+        'format': 'bestaudio/best',
+        'extractor_args': {'youtube': {'comment_sort': ['top'],
+                                       'max_comments': ['50,10']}},
+    }
+    if browser:
+        opts['cookiesfrombrowser'] = (browser,)
+    try:
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                'https://www.youtube.com/watch?v=' + video_id, download=False) or {}
+    except Exception as e:
+        return {'error': str(e)[:200], 'kind': 'network'}
+    comments = []
+    for c in (info.get('comments') or [])[:50]:
+        comments.append({
+            'id': c.get('id') or '',
+            'parent': c.get('parent') or '',
+            'author': c.get('author') or '',
+            'avatar': c.get('author_thumbnail') or '',
+            'text': (c.get('text') or '')[:400],
+            'likes': str(c.get('like_count') or ''),
+            'when': c.get('_time_text') or '',
+        })
+    upload = info.get('upload_date') or info.get('release_date') or ''
+    return {'likes': str(info.get('like_count') or ''),
+            'comment_count': info.get('comment_count') or 0,
+            'upload_date': upload,
+            'comments': comments}
+
+
 def get_track_meta(yt, video_id):
     """Metadata-only lookup for party mode. Never resolves a stream."""
     vid = (video_id or '').strip()
@@ -3969,6 +4015,8 @@ def execute_command(yt, cmd, arg, guest=False):
             result = analyze_audio(_json_arg(arg))
         elif cmd == 'meta':
             result = get_track_meta(yt, arg) if arg else {'error': 'Missing video_id'}
+        elif cmd == 'song_extras':
+            result = get_song_extras(arg) if arg else {'error': 'Missing video_id'}
         elif cmd == 'library_playlists':
             result = yt.get_library_playlists(limit=100)
         elif cmd == 'playlist':

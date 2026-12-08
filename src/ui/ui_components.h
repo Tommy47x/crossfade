@@ -55,6 +55,14 @@ struct TrackRowResult
     bool clicked = false;
     bool ctrl_clicked = false;
     bool shift_clicked = false;
+    // Vim navigation: Enter on the keyboard cursor row. Callers that own a
+    // custom play path (auto_play_double_click == false) treat this like a
+    // click; the shared row already plays when auto_play is on.
+    bool activated = false;
+    bool keyboard_focused = false;
+    // J / K (Shift) on an editable list: -1 / +1. The page defers the move
+    // until after its row loop.
+    int move_by = 0;
     bool drop_received = false;
     int drag_from = -1;
     int drop_to = -1;
@@ -159,4 +167,5 @@ struct MediaCardResult
 
 MediaCardResult ui_media_card(const char *id, const std::string &title, const std::string &meta,
                               const std::string &thumb_url, float width, float art_size,
-                              bool circular, bool current = false, float alpha = 1.0f);
+                              bool circular, bool current = false, float alpha = 1.0f,
+                              int nav_index = -1);

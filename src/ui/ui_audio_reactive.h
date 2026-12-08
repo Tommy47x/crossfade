@@ -2,8 +2,9 @@
 
 // Lightweight, real-time audio analysis for the UI.
 //
-// Captures the default sink's monitor (i.e. what the app is actually playing)
-// through `parec`, so the visuals follow the music without touching the
+// Captures what the app is actually playing — the default sink's monitor
+// through `parec` on Linux/macOS, the default render endpoint through WASAPI
+// loopback on Windows — so the visuals follow the music without touching the
 // player pipeline. All values are smoothed, normalised 0..1 and safe to read
 // from the render thread while the capture thread keeps writing.
 struct AudioReactive

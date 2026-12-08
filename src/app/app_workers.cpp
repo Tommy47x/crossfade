@@ -23,7 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -513,5 +515,101 @@ void load_lyrics_worker(std::string track_id, int expect_seq)
     std::atomic_store(&g_state.lyrics, std::shared_ptr<const LyricsView>(std::move(view)));
     g_state.lyrics_loading = false;
     g_state.repaint_requested = true;
+}
+
+// A cache hit is final on the normal path, so a library saved before word
+// timings existed (or before Unison had a song) stays line-synced forever.
+// Probe Unison once per cache generation for every synced-but-wordless entry
+// and swap in the word-timed payload when it exists. Version-1 files go
+// through the normal cascade instead, which also refreshes their format.
+void upgrade_word_timed_lyrics()
+{
+    static std::atomic<bool> started{false};
+    if (started.exchange(true))
+        return;
+    if (!native_word_lyrics_available())
+    {
+        started = false; // no native TLS/BE yet; a later call can still run it
+        return;
+    }
+    tasks::spawn("lyrics-upgrade", []() {
+        const std::string dir = lyrics_dir();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::string marker = dir + "/.word-upgrade-v1";
+        if (std::filesystem::exists(marker, ec))
+            return;
+
+        std::vector<std::string> ids;
+        for (auto it = std::filesystem::directory_iterator(dir, ec);
+             !ec && it != std::filesystem::directory_iterator(); ++it)
+        {
+            if (!it->is_regular_file(ec))
+                continue;
+            const auto path = it->path();
+            if (path.extension() != ".json")
+                continue;
+            const std::string id = path.stem().string();
+            if (id.size() == 11)
+                ids.push_back(id);
+        }
+
+        std::string upgraded_current;
+        for (const std::string &id : ids)
+        {
+            Lyrics cached;
+            const bool current_format = load_lyrics_cache(id, cached);
+            if (!current_format)
+            {
+                // Legacy version-1 cache: run the full cascade once. It tries
+                // Unison first, and the save upgrades the file to version 2.
+                Lyrics fresh;
+                if (fetch_lyrics(id, fresh))
+                    save_lyrics_cache(id, fresh);
+            }
+            else
+            {
+                bool has_words = false;
+                for (const RichLyricLine &line : cached.rich)
+                    if (!line.words.empty())
+                    {
+                        has_words = true;
+                        break;
+                    }
+                if (!has_words)
+                {
+                    Lyrics words;
+                    if (fetch_word_lyrics(id, words))
+                    {
+                        save_lyrics_cache(id, words);
+                        upgraded_current = id;
+                    }
+                }
+            }
+            // Unison is a small volunteer service; keep the scan gentle.
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        }
+
+        {
+            std::ofstream out(marker);
+            out << "1\n";
+        }
+
+        // If the panel is showing the track we just upgraded, reload it so the
+        // word timings appear without a track change.
+        if (!upgraded_current.empty())
+        {
+            auto view = std::atomic_load(&g_state.lyrics);
+            if (view && view->track_id == upgraded_current)
+            {
+                g_state.lyrics_seq++;
+                const int seq = g_state.lyrics_seq.load();
+                tasks::spawn("lyrics", [id = upgraded_current, seq]() {
+                    load_lyrics_worker(id, seq);
+                });
+            }
+        }
+        g_state.repaint_requested = true;
+    });
 }
 

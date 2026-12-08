@@ -215,9 +215,10 @@ static bool read_portal_accent(ImVec4 &out)
 }
 #endif // !P100_WINDOWS
 
-void update_accent(const Settings &settings)
+static bool s_portal_available = true;
+
+ImVec4 accent_default_color(const Settings &settings)
 {
-    static bool portal_available = true;
     ImVec4 base;
     bool have_color = false;
     const std::string mode = accent_read_mode();
@@ -240,12 +241,12 @@ void update_accent(const Settings &settings)
         have_color = accent_parse_hex(settings.accent_color.c_str(), base);
 
 #ifndef P100_WINDOWS
-    if (!have_color && !bus_daily && portal_available)
+    if (!have_color && !bus_daily && s_portal_available)
     {
         if (read_portal_accent(base))
             have_color = true;
         else
-            portal_available = false;
+            s_portal_available = false;
     }
 #endif
 
@@ -264,8 +265,18 @@ void update_accent(const Settings &settings)
         base = ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
     }
 
-    g_accent = base;
-    g_accent_hover = accent_mix_white(base, 0.18f);
-    g_accent_active = accent_mix_white(base, 0.32f);
-    g_accent_text = accent_mix_white(base, 0.45f);
+    return base;
+}
+
+void update_accent(const Settings &settings)
+{
+    accent_set_base(accent_default_color(settings));
+}
+
+void accent_set_base(const ImVec4 &base)
+{
+    g_accent = ImVec4(base.x, base.y, base.z, 1.0f);
+    g_accent_hover = accent_mix_white(g_accent, 0.18f);
+    g_accent_active = accent_mix_white(g_accent, 0.32f);
+    g_accent_text = accent_mix_white(g_accent, 0.45f);
 }

@@ -5,6 +5,7 @@
 #include "mpvplayer.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ui_notify.h"
 #include <thread>
@@ -394,6 +395,8 @@ void draw_albums_panel(AppState &state)
     cols = std::min(cols, 6);
     const float col_w = (available - gap * (cols - 1)) / cols;
     const float art = std::min(col_w, 210.0f * m.layout_scale);
+    auto kbd_grid = ui_kbd::list_begin("saved_albums", (int)state.saved_albums.size(),
+                                       art + 96.0f * m.layout_scale, cols);
 
     int remove_index = -1;
     for (int i = 0; i < (int)state.saved_albums.size(); ++i)
@@ -419,7 +422,8 @@ void draw_albums_panel(AppState &state)
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + off);
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, clamp01f(t));
         MediaCardResult r = ui_media_card("##album_card", album.title.empty() ? "Unknown Album" : album.title,
-                                          meta, album.thumbnail_url, col_w, art, false, false);
+                                          meta, album.thumbnail_url, col_w, art, false, false,
+                                          1.0f, i);
         ImGui::PopStyleVar();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - off);
         if (r.clicked && !r.double_clicked)
@@ -646,8 +650,11 @@ void draw_album_panel(AppState &state)
     const std::string reveal_key = std::string("album:") + state.album_browse_id;
     const double reveal_start = ui_anim_track_list_reveal(reveal_key.c_str(), state.album_tracks);
     const float row_pitch = ui_track_row_pitch(ui_elem("list_thumb", 44.0f));
+    auto kbd_list = ui_kbd::list_begin("album_tracks", (int)state.album_tracks.size(),
+                                       row_pitch, 1);
     ImGuiListClipper clipper;
     clipper.Begin((int)state.album_tracks.size(), row_pitch);
+    ui_kbd::list_include(clipper);
     while (clipper.Step())
     for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
     {

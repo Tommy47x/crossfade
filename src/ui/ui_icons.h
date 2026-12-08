@@ -44,7 +44,9 @@ enum class UiIcon
     Pencil,
     Copy,
     Plus,
-    ChevronDown
+    ChevronDown,
+    CloudUp,
+    Info
 };
 
 void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 center, float size, ImU32 color,

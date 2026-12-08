@@ -2,6 +2,106 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.7.3 - 2026-12-08
+
+### Fixes
+
+- Lyrics: multi-artist credits are measured at the size they are actually
+  drawn at, so the comma and space can no longer overlap the next name at any
+  text or layout scale.
+- Song About: the "Loading comments and likes" line now starts only after the
+  fast metadata has arrived and the copy is on screen. It no longer types a
+  few letters, disappears while the description types, then reappears fully
+  typed.
+- Accent follows the cover: returning to the configured accent when playback
+  pauses, stops, or the option is turned off now glides over the same ~0.7 s
+  as the cover hand-off instead of snapping.
+- Artist page: opening an artist from **Fans also like** now sends the real
+  channel id. The old code passed a reference that was invalidated while
+  navigating, which sent a garbage id and left the page on
+  "Backend not running".
+- Artist navigation: **Back** returns to the previous artist after drilling
+  through **Fans also like**, and **Forward** restores it with its name.
+- Artist page: removed the **Stickiness** card.
+
+## 0.7.2 - 2026-12-07
+
+### Song About
+
+- Track rows have **About this song**: it opens instantly with the cover,
+  description, views and publish date, then fills in likes, upload date and
+  comments (with avatars and nested replies) as they arrive. The card types its
+  description out letter by letter, counts the views/likes up, staggers the
+  comments in, and fades/slides both ways; click outside or press Esc to
+  dismiss.
+- Comments load as threads: two replies per thread with **Show more replies**,
+  and five more threads as you scroll. The "Loading comments and likes" line
+  waits until the About copy has finished typing and only starts typing once
+  it is actually on screen.
+
+### Artist page
+
+- Bios get **Read more**/**Show less**, links in bios and About text are
+  clickable, and **Fans also like** shows related artists as cards.
+- A **Stickiness** card draws after the popular songs, animating in like the
+  listening stats.
+
+### Playback and theme
+
+- Settings → Appearance has **Accent follows the cover**. The accent eases to a
+  new cover over ~0.7 s and blends between both covers across an automatic
+  crossfade instead of flashing.
+- Settings → Playback has **Skip silence**.
+- The playlist sidebar can duplicate a playlist or send it to YouTube Music,
+  and its right-click menu is shared with the playlist view.
+
+### Backend and session
+
+- The native backend answers first; the Python backend is only started for
+  commands the native path cannot serve (persistent when enabled, otherwise a
+  disposable one-shot process).
+- Session restore always lands on Home instead of replaying the last search,
+  and the search query is no longer persisted.
+
+### Windows
+
+- Immersive visuals react to the audio, and word-timed lyrics are cached.
+
+### Vim-style keyboard navigation
+
+- Settings → Shortcuts has a new **Vim-style navigation** switch (off by
+  default). It adds a visible keyboard cursor: `j`/`k` move through track
+  rows, card grids and the sidebar, `h`/`l` move between columns and panes,
+  `Enter` plays or opens the focused item, `gg`/`G` jump to the ends,
+  `Ctrl+D`/`Ctrl+U` move half a page and `Tab`/`Shift+Tab` cycle the sidebar,
+  content and bottom bar. `Ctrl+1`…`Ctrl+9` jump straight to a tab.
+- Focused track rows get single-key actions (`f` like, `e` queue, `a` add to
+  playlist, `r` radio, `o` album, `Shift+O` artist, `y` copy link, `d`
+  download, `Shift+D` delete, `x` select, `m` menu), all rebindable in the
+  shortcut editor. Context menus and combo boxes keep using ImGui's arrow-key
+  navigation, and text fields keep normal typing.
+- **Hint mode** (`f`) labels every visible control, row and card with a short
+  key sequence, Vimium-style; typing the label clicks it and `Esc` cancels.
+  Over 26 targets the labels automatically become two letters.
+- **Command palette** (`:`): `home`, `downloads`, `search <query>`, `play`,
+  `pause`, `next`, `like`, `lyrics`, `theme`, `vim`, and the rest of the tabs.
+- **Settings, lyrics and editing:** settings rails/toggles/sliders/text fields
+  and combo boxes are reachable by keyboard (`h`/`l` adjusts a focused slider),
+  lyric lines can be focused and seeked with `Enter`, `Shift+J`/`Shift+K`
+  reorders queue and playlist rows, and `Shift+V` starts a visual range
+  selection.
+- The mode is disabled in Studio so songwriting keeps its own single-letter
+  editing keys. `Shift+L` is the new full-screen lyrics binding while vim
+  navigation is on (Enter activates the cursor). Like moved to `Shift+F` so
+  `f` can be the Vimium hint key.
+
+### Shortcuts
+
+- Modifier shortcuts are compared correctly again: SDL's modifier bits are
+  converted to the shortcut table's mask instead of being compared directly.
+  Bindings such as `Ctrl+F`, `Ctrl+←/→`, `Shift+←/→` and `Shift+P` work as
+  documented, and rebinding a modifier combination stores the right mask.
+
 ## 0.7.1 - 2026-12-04
 
 ### Search

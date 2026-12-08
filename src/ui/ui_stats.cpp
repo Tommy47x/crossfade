@@ -2,6 +2,7 @@
 #include "texture.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 #include <algorithm>
 #include <cmath>
@@ -716,6 +717,8 @@ void draw_stats_panel(AppState &state)
     // Stagger from the first visible row; see ui_reveal_base().
     const int reveal_base = ui_reveal_base(ImGui::GetCursorScreenPos().y,
                                            ui_track_row_pitch(ui_elem("list_thumb", 44.0f)));
+    auto kbd_list = ui_kbd::list_begin("stats_tracks", list_size,
+                                       ui_track_row_pitch(ui_elem("list_thumb", 44.0f)), 1);
     for (int i = 0; i < list_size; ++i)
     {
         TrackRowOptions opt;

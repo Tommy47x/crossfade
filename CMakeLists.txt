@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(crossfade VERSION 0.7.1 LANGUAGES C CXX)
+project(crossfade VERSION 0.7.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -111,6 +111,7 @@ set(SOURCES
     src/eq/calibration.cpp
     src/eq/rooms.cpp
     src/ui/ui_helpers.cpp
+    src/ui/ui_kbd.cpp
     src/ui/format.cpp
     src/ui/playlists_io.cpp
     src/ui/ui_theme.cpp
@@ -130,6 +131,7 @@ set(SOURCES
     src/ui/ui_radio.cpp
     src/ui/ui_lyrics.cpp
     src/ui/ui_lyrics_immersive.cpp
+    src/ui/ui_song_about.cpp
     src/ui/ui_audio_reactive.cpp
     src/ui/ui_notify.cpp
     src/ui/ui_settings.cpp

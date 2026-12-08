@@ -1,4 +1,5 @@
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 
 #include <cmath>
@@ -326,6 +327,32 @@ void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, flo
         dl->PathStroke(col, 0, t);
         break;
     }
+    case UiIcon::CloudUp:
+    {
+        // Cloud outline with an upward arrow: "send to the account".
+        dl->PathClear();
+        dl->PathLineTo(p(c, s, -0.30f, 0.20f));
+        dl->PathBezierCubicCurveTo(p(c, s, -0.52f, 0.20f), p(c, s, -0.54f, -0.08f),
+                                   p(c, s, -0.30f, -0.10f));
+        dl->PathBezierCubicCurveTo(p(c, s, -0.28f, -0.38f), p(c, s, 0.06f, -0.46f),
+                                   p(c, s, 0.14f, -0.22f));
+        dl->PathBezierCubicCurveTo(p(c, s, 0.40f, -0.26f), p(c, s, 0.50f, 0.02f),
+                                   p(c, s, 0.30f, 0.20f));
+        dl->PathLineTo(p(c, s, -0.30f, 0.20f));
+        dl->PathStroke(col, 0, t);
+        dl->AddLine(p(c, s, 0.0f, 0.34f), p(c, s, 0.0f, -0.02f), col, t);
+        dl->AddLine(p(c, s, -0.14f, 0.12f), p(c, s, 0.0f, -0.02f), col, t);
+        dl->AddLine(p(c, s, 0.14f, 0.12f), p(c, s, 0.0f, -0.02f), col, t);
+        break;
+    }
+    case UiIcon::Info:
+    {
+        // Circled "i".
+        dl->AddCircle(c, s * 0.42f, col, 24, t);
+        dl->AddCircleFilled(p(c, s, 0.0f, -0.20f), s * 0.045f, col, 8);
+        dl->AddLine(p(c, s, 0.0f, -0.06f), p(c, s, 0.0f, 0.22f), col, t);
+        break;
+    }
     }
 }
 
@@ -333,17 +360,18 @@ bool ui_icon_button(const char *id, UiIcon icon, float hit_size, bool active, Im
 {
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton(id, ImVec2(hit_size, hit_size));
-    const bool hovered = ImGui::IsItemHovered();
-    const bool clicked = ImGui::IsItemClicked();
+    const ui_kbd::ItemResult kb = ui_kbd::item(ui_m().radius_sm);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
+    bool clicked = ImGui::IsItemClicked() || kb.activated;
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 max(pos.x + hit_size, pos.y + hit_size);
     if (active)
         dl->AddRectFilled(pos, max, ui_accent_u32(0.18f), ui_m().radius_sm);
-    else if (hovered)
-        dl->AddRectFilled(pos, max, ui_overlay_u32(0.06f), ui_m().radius_sm);
-    const ImU32 col = color ? color : (active ? ui_accent_text_u32() : (hovered ? ui_text_u32() : ui_text_dim_u32()));
+    else if (hovered || kb.focused)
+        dl->AddRectFilled(pos, max, ui_accent_u32(kb.focused ? 0.14f : 0.06f), ui_m().radius_sm);
+    const ImU32 col = color ? color : (active ? ui_accent_text_u32() : ((hovered || kb.focused) ? ui_text_u32() : ui_text_dim_u32()));
     ui_draw_icon(dl, icon, ImVec2(pos.x + hit_size * 0.5f, pos.y + hit_size * 0.5f), hit_size * 0.46f, col, 1.6f);
-    if (tooltip && hovered)
+    if (tooltip && ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", tooltip);
     return clicked;
 }

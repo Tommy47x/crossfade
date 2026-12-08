@@ -4,6 +4,7 @@
 #include "ui_backdrop.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_layout.h"
 #include "ui_theme.h"
 #include "ytdlp.h"
@@ -131,10 +132,6 @@ static void activate_tab(AppState &s, Tab tab)
         s.stats_dirty = true;
         s.stats_refresh_requested = true;
         break;
-    case Tab::Smart:
-        s.current_playlist_source = PlaylistSource::SMART;
-        build_smart_view(s);
-        break;
     case Tab::Studio:
         s.current_playlist_source = PlaylistSource::STUDIO;
         break;
@@ -143,6 +140,13 @@ static void activate_tab(AppState &s, Tab tab)
     default:
         break;
     }
+}
+
+// Public entry point for keyboard navigation (Ctrl+1..9 and similar).
+void ui_activate_tab(AppState &state, Tab tab)
+{
+    activate_tab(state, tab);
+    ui_kbd::request_default_focus();
 }
 
 static void nav_item(AppState &state, Tab tab, UiIcon icon, const char *label, bool rail,
@@ -155,16 +159,21 @@ static void nav_item(AppState &state, Tab tab, UiIcon icon, const char *label, b
     const float w = ImGui::GetContentRegionAvail().x;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton(label, ImVec2(w, h));
-    const bool hovered = ImGui::IsItemHovered();
-    const bool clicked = ImGui::IsItemClicked();
-    if (clicked)
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
+    if (ImGui::IsItemClicked() || kb.activated)
+    {
         activate_tab(state, tab);
+        // Keyboard users expect to land in the page they just opened.
+        ui_kbd::request_default_focus();
+    }
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     if (active)
         dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.13f), m.radius_sm);
     else if (hovered)
-        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_overlay_u32(0.045f), m.radius_sm);
+        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h),
+                          ui_accent_u32(kb.focused ? 0.10f : 0.045f), m.radius_sm);
 
     if (active)
         dl->AddRectFilled(ImVec2(pos.x, pos.y + m.space_1), ImVec2(pos.x + 3.0f * m.layout_scale, pos.y + h - m.space_1),
@@ -207,9 +216,13 @@ static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail
     const float w = ImGui::GetContentRegionAvail().x;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     std::string id = "##pl_" + std::to_string(index);
-    ImGui::InvisibleButton(id.c_str(), ImVec2(w, h));
-    const bool hovered = ImGui::IsItemHovered();
-    const bool clicked = ImGui::IsItemClicked();
+    ImGui::PushID(index);
+    ImGui::InvisibleButton(id.c_str(), ImVec2(w, h),
+                           ImGuiButtonFlags_MouseButtonLeft |
+                               ImGuiButtonFlags_MouseButtonRight);
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
+    const bool clicked = ImGui::IsItemClicked() || kb.activated;
     const bool active = state.current_tab == Tab::Playlists && state.selected_playlist_index == index;
     if (clicked)
     {
@@ -221,7 +234,10 @@ static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail
         state.selection_context.clear();
         state.selection_anchor.clear();
         reset_search_context(state);
+        ui_kbd::request_default_focus();
     }
+    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        ImGui::OpenPopup("##sidebar_playlist_ctx");
     ImDrawList *dl = ImGui::GetWindowDrawList();
     if (active)
         dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.11f), m.radius_sm);
@@ -233,6 +249,8 @@ static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail
                      18.0f * m.layout_scale, active ? ui_accent_text_u32() : ui_text_muted_u32(), 1.5f);
         if (hovered)
             ImGui::SetTooltip("%s", pl.name.c_str());
+        ui_playlist_context_menu(state, index, "##sidebar_playlist_ctx");
+        ImGui::PopID();
         return;
     }
     const float fs = 18.0f * m.text_scale;
@@ -240,6 +258,8 @@ static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail
     ImVec2 ts = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt.c_str());
     dl->AddText(g_ui_fonts.body, fs, ImVec2(pos.x + m.space_4, pos.y + (h - ts.y) * 0.5f),
                 active ? ui_accent_text_u32() : ui_text_dim_u32(), txt.c_str());
+    ui_playlist_context_menu(state, index, "##sidebar_playlist_ctx");
+    ImGui::PopID();
 }
 
 
@@ -279,9 +299,10 @@ static bool sidebar_theme_toggle(AppState &state, bool rail)
 
     ImGui::SetCursorScreenPos(pos);
     ImGui::InvisibleButton("##theme_toggle", ImVec2(width, height));
-    const bool hovered = ImGui::IsItemHovered();
+    const ui_kbd::ItemResult kb = ui_kbd::item(rail ? m.control_h * 0.5f : m.radius_sm);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
     const bool held = ImGui::IsItemActive();
-    const bool clicked = ImGui::IsItemClicked();
+    const bool clicked = ImGui::IsItemClicked() || kb.activated;
     if (hovered)
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
@@ -377,7 +398,10 @@ void draw_sidebar(AppState &state)
     const bool brand_hover = ImGui::IsItemHovered();
     const bool brand_click = ImGui::IsItemClicked();
     if (rail && brand_click)
+    {
         state.sidebar_collapsed = false;
+        state.sidebar_force_expanded = true;
+    }
 
     const float mark = 42.0f * m.layout_scale;
     const float mark_x = rail ? logo_pos.x + (avail_w - mark) * 0.5f : logo_pos.x + m.space_1;
@@ -445,7 +469,6 @@ void draw_sidebar(AppState &state)
     nav_item(state, Tab::Liked, UiIcon::Heart, "Liked", rail);
     nav_item(state, Tab::History, UiIcon::History, "History", rail);
     nav_item(state, Tab::Stats, UiIcon::Stats, "Stats", rail);
-    nav_item(state, Tab::Smart, UiIcon::Repeat, "Smart", rail);
     nav_item(state, Tab::Party, UiIcon::Party, "Party", rail);
     nav_item(state, Tab::Studio, UiIcon::Studio, "Studio", rail);
 
@@ -704,7 +727,6 @@ static const char *view_title(const AppState &s)
     case Tab::Artist: return "Artist";
     case Tab::Podcasts: return "Podcasts";
     case Tab::Settings: return "Settings";
-    case Tab::Smart: return "Smart";
     case Tab::Studio: return "Studio";
     }
     return "crossfade";
@@ -1016,6 +1038,17 @@ void ui_home_search_field(AppState &state, float width)
     if (ImGui::InputTextWithHint("##home_search", "Search songs, albums, artists",
                                  state.search_buffer, sizeof(state.search_buffer)))
         on_search_edit(state);
+    const ui_kbd::ItemResult home_search_kb = ui_kbd::item(m.radius_sm);
+    if (home_search_kb.activated)
+        state.focus_search_requested = true;
+    if (ui_kbd::enabled() && ImGui::IsItemActive() &&
+        (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
+    {
+        s_last_edit_time = 0.0;
+        s_pending_search = true;
+        ImGui::ClearActiveID();
+        ui_kbd::request_default_focus();
+    }
     ImGui::PopStyleColor(6);
     ImGui::PopStyleVar(2);
 
@@ -1436,6 +1469,9 @@ void draw_content_header(AppState &state)
         if (ImGui::InputTextWithHint("##global_search", "Search", state.search_buffer,
                                      sizeof(state.search_buffer)))
             on_search_edit(state);
+        const ui_kbd::ItemResult search_kb = ui_kbd::item(m.radius_sm);
+        if (search_kb.activated)
+            state.focus_search_requested = true;
         ImGui::PopStyleColor(6);
         ImGui::PopStyleVar(2);
 
@@ -1497,11 +1533,23 @@ void draw_content_header(AppState &state)
         prepare_search_suggestions(state, field_pos, field_max, search_active);
         // Enter with no highlighted suggestion dispatches the typed query
         // instead of waiting out the debounce (and closes the dropdown).
-        if (search_active && !s_suggest_enter_consumed &&
+        if (search_active &&
             (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
         {
-            s_last_edit_time = 0.0;
-            s_suggest_suppress = true;
+            if (!s_suggest_enter_consumed)
+            {
+                s_last_edit_time = 0.0;
+                s_pending_search = true;
+                s_suggest_suppress = true;
+            }
+            // Vim navigation: Enter commits and hands the cursor back to the
+            // results, so typing a query never traps the keyboard in the
+            // field. Plain mode keeps the old stay-focused behaviour.
+            if (ui_kbd::enabled())
+            {
+                ImGui::ClearActiveID();
+                ui_kbd::request_default_focus();
+            }
         }
     }
 

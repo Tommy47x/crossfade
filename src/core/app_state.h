@@ -4,6 +4,7 @@
 #include "studio_project.h"
 
 #include <mutex>
+#include <utility>
 
 // ----------------------------------------------------------------------
 // Application state
@@ -17,6 +18,9 @@ struct AppState
     // Current tab
     Tab current_tab = Tab::Home;
     bool sidebar_collapsed = false;
+    // Set when the user explicitly expands the rail on a narrow window, where
+    // the width heuristic would otherwise force the rail back on.
+    bool sidebar_force_expanded = false;
     // True when the window's bottom edge sits at the screen bottom. Used to
     // keep interactive controls out of shell/dock autohide input zones.
     bool window_at_screen_bottom = false;
@@ -47,11 +51,6 @@ struct AppState
     // entered, so a click's move-to-front doesn't reshuffle the visible list
     // mid-visit. Refreshed on the next tab (re-)entry.
     std::shared_ptr<const std::vector<Track>> history_view;
-    // Smart playlists ("On Repeat" / "Recently Played"): computed from play
-    // counts / play log when the tab is entered, same frozen-snapshot idiom
-    // as history_view. smart_mode: 0 = On Repeat, 1 = Recently Played.
-    std::shared_ptr<const std::vector<Track>> smart_view;
-    int smart_mode = 0;
     // Albums the user explicitly saved. Main-thread only; persisted
     // immediately whenever the list changes.
     std::vector<SavedAlbum> saved_albums;
@@ -140,6 +139,7 @@ struct AppState
         int playlist_index = -1;
         std::string album_id;
         std::string artist_id;
+        std::string artist_name;
     };
     NavSnapshot nav_forward;
     bool nav_forward_valid = false;
@@ -192,6 +192,8 @@ struct AppState
     std::string artist_thumbnail_url;
     std::vector<Track> artist_songs;
     std::vector<SavedAlbum> artist_albums;
+    // YouTube Music's "Fans might also like" shelf for this artist.
+    std::vector<SavedArtist> artist_related;
     std::string artist_songs_browse_id;
     bool artist_songs_loading = false;
     bool artist_songs_has_more = false;
@@ -209,6 +211,10 @@ struct AppState
     Tab artist_return_tab = Tab::Home;
     PlaylistSource artist_return_source = PlaylistSource::HOME;
     int artist_return_playlist_index = -1;
+    // (browse_id, display name) of each artist page we drilled through via
+    // "Fans also like". The header Back button pops one entry so it returns
+    // to the previous artist instead of staying on the new page.
+    std::vector<std::pair<std::string, std::string>> artist_back;
     std::shared_ptr<const std::vector<ArtistSummary>> artist_search_results;
     std::string queued_artist_search;
     std::atomic<bool> artist_search_dirty{false};
@@ -524,6 +530,9 @@ struct AppState
     bool podcast_search_loading = false;
     bool podcast_search_dirty = false;
     bool auth_refresh_requested = false;
+    // Settings toggled the Python backend on/off: stop or start the helper
+    // processes on the next loop tick (never from the UI thread).
+    bool backend_restart_requested = false;
     // Sign-in helper state (Settings -> YouTube Music). The helper runs as a
     // detached child and writes login-result.txt; the UI polls that and
     // login.log so a webview window can stay open without blocking the loop.

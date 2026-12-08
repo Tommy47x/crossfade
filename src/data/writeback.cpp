@@ -70,11 +70,150 @@ void write_server_id(const std::string &meta_path, const std::string &id)
     write_text_file(meta_path, "{\"server_id\":\"" + id + "\"}\n");
 }
 
-void notify_backend_failure()
+bool notify_backend_failure()
 {
     BackendError err = take_backend_error();
-    if (err)
-        ui_notify_backend_error(err);
+    if (!err)
+        return false;
+    ui_notify_backend_error(err);
+    return true;
+}
+
+enum class SyncResult
+{
+    Ok,
+    Reported,   // failure surfaced as a classified backend toast
+    Unreported, // failure with no backend error recorded
+};
+
+// Reconcile the local playlist with its server counterpart. Returns a
+// SyncResult; Reported/Unreported failures have already been handled as far
+// as the backend error allows (the manual path adds a generic toast for
+// Unreported).
+SyncResult sync_playlist(const std::string &name, const std::vector<Track> &tracks)
+{
+    auto failed = []() {
+        return notify_backend_failure() ? SyncResult::Reported : SyncResult::Unreported;
+    };
+
+    // Unique local ids, in playlist order. Only real YouTube video ids can be
+    // written back: local library tracks ("local:...") exist only on this
+    // machine and the server rejects the whole request if they are included.
+    std::vector<std::string> ids;
+    std::set<std::string> idset;
+    int skipped = 0;
+    for (const Track &t : tracks)
+    {
+        if (t.id.size() != 11)
+        {
+            if (!t.id.empty())
+                ++skipped;
+            continue;
+        }
+        if (idset.insert(t.id).second)
+            ids.push_back(t.id);
+    }
+    (void)skipped;
+
+    // 1. Ensure the server counterpart exists.
+    std::string meta = playlist_meta_path(name);
+    std::string server_id = read_server_id(meta);
+    if (server_id.empty())
+    {
+        server_id = backend_create_playlist(name, ids);
+        if (server_id.empty())
+            return failed();
+        write_server_id(meta, server_id);
+        return SyncResult::Ok; // created seeded with `ids`; server order already matches
+    }
+
+    // 2. Fetch current server contents (videoId, setVideoId) in order.
+    auto items = backend_playlist_items(server_id);
+    if (items.empty() && !ids.empty())
+    {
+        BackendError err = take_backend_error();
+        if (err)
+        {
+            ui_notify_backend_error(err);
+            return SyncResult::Reported;
+        }
+    }
+    else
+    {
+        take_backend_error();
+    }
+
+    // 3. Remove server items that no longer exist locally.
+    std::vector<std::pair<std::string, std::string>> removals;
+    for (const auto &item : items)
+    {
+        if (!idset.count(item.first))
+            removals.push_back(item);
+    }
+    if (!removals.empty())
+    {
+        if (!backend_remove_playlist_items(server_id, removals))
+            return failed();
+        items = backend_playlist_items(server_id);
+        take_backend_error();
+    }
+
+    // 4. Append local tracks missing server-side.
+    std::set<std::string> server_ids;
+    for (const auto &item : items)
+        server_ids.insert(item.first);
+    std::vector<std::string> additions;
+    for (const std::string &id : ids)
+    {
+        if (!server_ids.count(id))
+            additions.push_back(id);
+    }
+    if (!additions.empty())
+    {
+        if (!backend_add_playlist_items(server_id, additions))
+            return failed();
+        // Refetch so new items carry their setVideoId for the reorder.
+        items = backend_playlist_items(server_id);
+        take_backend_error();
+    }
+
+    // 5. Reorder: move every out-of-place item after its desired
+    // predecessor (desired[i-1] is already in place from prior moves).
+    std::map<std::string, std::string> setvideo_of;
+    std::vector<std::string> server_order;
+    for (const auto &item : items)
+    {
+        setvideo_of[item.first] = item.second;
+        server_order.push_back(item.first);
+    }
+    std::vector<std::string> desired;
+    for (const std::string &id : ids)
+    {
+        if (setvideo_of.count(id))
+            desired.push_back(id);
+    }
+    int moves = 0;
+    for (size_t i = 0; i < desired.size() && i < server_order.size(); ++i)
+    {
+        if (server_order[i] == desired[i])
+            continue;
+        size_t j = i;
+        while (j < server_order.size() && server_order[j] != desired[i])
+            ++j;
+        if (j >= server_order.size())
+            break;
+        std::string after =
+            (i == 0) ? std::string() : setvideo_of[desired[i - 1]];
+        if (i != 0 && after.empty())
+            break; // setVideoId unknown; retry on the next sync
+        if (!backend_move_playlist_item(server_id, setvideo_of[desired[i]], after))
+            return failed();
+        server_order.erase(server_order.begin() + j);
+        server_order.insert(server_order.begin() + i, desired[i]);
+        if (++moves > 200)
+            break;
+    }
+    return SyncResult::Ok;
 }
 
 } // namespace
@@ -139,125 +278,36 @@ void wb_sync_playlist(const std::string &name, const std::vector<Track> &tracks)
 {
     if (name.empty() || !g_wb_enabled.load())
         return;
+    writeback_enqueue([name, tracks] { (void)sync_playlist(name, tracks); });
+}
+
+void wb_push_playlist(const std::string &name, const std::vector<Track> &tracks)
+{
+    if (name.empty())
+        return;
     writeback_enqueue([name, tracks] {
-        // Unique local ids, in playlist order.
-        std::vector<std::string> ids;
-        std::set<std::string> idset;
-        for (const Track &t : tracks)
+        if (backend_is_guest())
         {
-            if (!t.id.empty() && idset.insert(t.id).second)
-                ids.push_back(t.id);
+            ui_notify(UiNotifyType::Error, "Not signed in",
+                      "Sign in to YouTube Music to send playlists.", 0.0f);
+            return;
         }
-
-        // 1. Ensure the server counterpart exists.
-        std::string meta = playlist_meta_path(name);
-        std::string server_id = read_server_id(meta);
-        if (server_id.empty())
+        const bool linked = !read_server_id(playlist_meta_path(name)).empty();
+        const size_t count = tracks.size();
+        const SyncResult result = sync_playlist(name, tracks);
+        if (result == SyncResult::Ok)
         {
-            server_id = backend_create_playlist(name, ids);
-            if (server_id.empty())
-            {
-                notify_backend_failure();
-                return;
-            }
-            write_server_id(meta, server_id);
-            return; // created seeded with `ids`; server order already matches
+            ui_notify(UiNotifyType::Success,
+                      linked ? "Playlist synced to YouTube Music"
+                             : "Playlist sent to YouTube Music",
+                      name + " \xC2\xB7 " + std::to_string(count) +
+                          (count == 1 ? " track" : " tracks"),
+                      6.0f);
         }
-
-        // 2. Fetch current server contents (videoId, setVideoId) in order.
-        auto items = backend_playlist_items(server_id);
-        if (items.empty() && !ids.empty())
+        else if (result == SyncResult::Unreported)
         {
-            BackendError err = take_backend_error();
-            if (err)
-            {
-                ui_notify_backend_error(err);
-                return;
-            }
-        }
-        else
-        {
-            take_backend_error();
-        }
-
-        // 3. Remove server items that no longer exist locally.
-        std::vector<std::pair<std::string, std::string>> removals;
-        for (const auto &item : items)
-        {
-            if (!idset.count(item.first))
-                removals.push_back(item);
-        }
-        if (!removals.empty())
-        {
-            if (!backend_remove_playlist_items(server_id, removals))
-            {
-                notify_backend_failure();
-                return;
-            }
-            items = backend_playlist_items(server_id);
-            take_backend_error();
-        }
-
-        // 4. Append local tracks missing server-side.
-        std::set<std::string> server_ids;
-        for (const auto &item : items)
-            server_ids.insert(item.first);
-        std::vector<std::string> additions;
-        for (const std::string &id : ids)
-        {
-            if (!server_ids.count(id))
-                additions.push_back(id);
-        }
-        if (!additions.empty())
-        {
-            if (!backend_add_playlist_items(server_id, additions))
-            {
-                notify_backend_failure();
-                return;
-            }
-            // Refetch so new items carry their setVideoId for the reorder.
-            items = backend_playlist_items(server_id);
-            take_backend_error();
-        }
-
-        // 5. Reorder: move every out-of-place item after its desired
-        // predecessor (desired[i-1] is already in place from prior moves).
-        std::map<std::string, std::string> setvideo_of;
-        std::vector<std::string> server_order;
-        for (const auto &item : items)
-        {
-            setvideo_of[item.first] = item.second;
-            server_order.push_back(item.first);
-        }
-        std::vector<std::string> desired;
-        for (const std::string &id : ids)
-        {
-            if (setvideo_of.count(id))
-                desired.push_back(id);
-        }
-        int moves = 0;
-        for (size_t i = 0; i < desired.size() && i < server_order.size(); ++i)
-        {
-            if (server_order[i] == desired[i])
-                continue;
-            size_t j = i;
-            while (j < server_order.size() && server_order[j] != desired[i])
-                ++j;
-            if (j >= server_order.size())
-                break;
-            std::string after =
-                (i == 0) ? std::string() : setvideo_of[desired[i - 1]];
-            if (i != 0 && after.empty())
-                break; // setVideoId unknown; retry on the next sync
-            if (!backend_move_playlist_item(server_id, setvideo_of[desired[i]], after))
-            {
-                notify_backend_failure();
-                return;
-            }
-            server_order.erase(server_order.begin() + j);
-            server_order.insert(server_order.begin() + i, desired[i]);
-            if (++moves > 200)
-                break;
+            ui_notify(UiNotifyType::Error, "Couldn't send playlist",
+                      "YouTube Music did not accept the request.", 0.0f);
         }
     });
 }

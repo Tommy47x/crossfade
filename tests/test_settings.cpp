@@ -28,6 +28,7 @@ int main()
     check(s.party.tunnel_path.empty(), "default cloudflared path");
     check(!s.party.allow_controls, "guest controls default off");
     check(!s.glow_separators, "glowing separators default off");
+    check(!s.vim_navigation, "vim navigation default off");
 
     Settings a, b;
     check(a == b, "defaults compare equal");
@@ -42,6 +43,9 @@ int main()
     b = a;
     b.low_power = true;
     check(!(a == b), "low power change compares unequal");
+    b = a;
+    b.vim_navigation = true;
+    check(!(a == b), "vim navigation change compares unequal");
     b = a;
     b.low_power_on_battery = false;
     check(!(a == b), "low power battery change compares unequal");

@@ -51,7 +51,6 @@ static inline ImVec4 accent_alpha(const ImVec4 &c, float a)
         Podcasts,
         Settings,
         YouTube,
-        Smart,
         Party,
         Studio
     };
@@ -72,7 +71,6 @@ static inline ImVec4 accent_alpha(const ImVec4 &c, float a)
         ARTIST,
         PODCAST,
         YOUTUBE_PLAYLIST,
-        SMART,
         STUDIO
     };
 
@@ -217,6 +215,9 @@ struct Settings
     //   2 = all manual track changes (also queue rows)
     int skip_crossfade_scope = 0;
     bool volume_normalization = false;
+    // Trim silent intros through the same lavfi chain (leading silence only:
+    // tail trimming needs stream buffering and would delay gapless playback).
+    bool skip_silence = false;
     bool show_notifications = true;
     // Endless music: when the active list and queue run out, append tracks
     // from a radio seeded by the last played song.
@@ -262,6 +263,10 @@ struct Settings
     // desktop accent (XDG portal) or the date-seeded daily colour. P100_ACCENT
     // still takes precedence over both.
     std::string accent_color;
+    // Follow the playing cover's dominant colour instead of the chosen accent
+    // while a track is loaded. Paused / no cover falls back to the normal
+    // accent. Same colour source as the ambient backdrop.
+    bool accent_from_cover = false;
     // Ambient backdrop: tint the background with the playing album's dominant
     // colour (or the app accent when nothing is loaded). Fades smoothly between
     // tracks. `album_backdrop_strength` scales the glow (0.1 - 1.0).
@@ -295,6 +300,12 @@ struct Settings
     // four. Speculative work shares the main channel; saves a few hundred MB.
     // Applied when the backends start (next launch).
     bool low_memory_mode = false;
+    // Python backend: spawn the Python helper processes (main/play/prefetch/
+    // meta) and their reader threads. Off by default: the native C++ backend
+    // answers search, browse, streams, lyrics and library writes without any
+    // Python. Spotify import, video sync and Studio analysis still need it.
+    // Applied live (the backend threads are stopped or started when toggled).
+    bool python_backend_enabled = false;
     // Warm start: keep a background instance for instant relaunches. The
     // window may be hidden while the GL context and (per warm_start_mode)
     // backends stay warm. 0 = everything, 1 = main backend only, 2 = UI only.
@@ -314,6 +325,11 @@ struct Settings
     // Slowly rotate the backdrop's light arrangement every so often, so the
     // glow drifts to a different corner instead of sitting still.
     bool backdrop_drift = true;
+    // Vim-style keyboard navigation: j/k/h/l move a visible cursor through
+    // lists, grids, the sidebar and controls; Enter activates. Off by default
+    // so the existing mouse-first shortcuts stay unchanged. Studio is always
+    // excluded (its own single-letter editing keys keep working).
+    bool vim_navigation = false;
     // Playback modes. Repeat: 0 = off, 1 = all, 2 = one. Repeat-all is the
     // default so existing installs keep the old wrap-around behaviour.
     bool shuffle_enabled = false;
@@ -431,6 +447,7 @@ struct Settings
                low_power == o.low_power &&
                low_power_on_battery == o.low_power_on_battery &&
                low_memory_mode == o.low_memory_mode &&
+               python_backend_enabled == o.python_backend_enabled &&
                warm_start == o.warm_start &&
                warm_start_mode == o.warm_start_mode &&
                warm_close_hides == o.warm_close_hides &&
@@ -438,6 +455,7 @@ struct Settings
                glow_separators == o.glow_separators &&
                glow_separator_strength == o.glow_separator_strength &&
                backdrop_drift == o.backdrop_drift &&
+               vim_navigation == o.vim_navigation &&
                shuffle_enabled == o.shuffle_enabled &&
                repeat_mode == o.repeat_mode && ui_elements == o.ui_elements &&
                notes == o.notes && download_cap_gb == o.download_cap_gb &&

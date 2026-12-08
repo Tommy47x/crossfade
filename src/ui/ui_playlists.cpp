@@ -2,6 +2,7 @@
 #include "ui_backdrop.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ui_notify.h"
 #include "ytdlp.h"
@@ -31,6 +32,17 @@ struct ExportPopupState
     char path[512] = "";
 };
 static ExportPopupState s_export;
+
+// Deferred playlist-context actions. The same menu is opened from the
+// Playlists tab and from the sidebar, and some actions must not run inside
+// the list loop that opened the menu (deleting would invalidate the vector
+// being iterated) or need the Playlists tab to be active (rename/export
+// dialogs live there). Actions are recorded here and applied by
+// ui_playlist_context_tick() and draw_playlists_panel().
+static std::string g_pending_rename_name;
+static std::string g_pending_export_name;
+static bool g_pending_export_xspf = false;
+static int g_pending_delete = -1;
 
 static std::string expand_tilde(const std::string &p)
 {
@@ -309,7 +321,7 @@ static void spotify_library_row(AppState &state, const SpotifyPlaylistSummary &e
     ImGui::PopID();
 }
 
-static void open_export(AppState &state, int index, bool xspf)
+static void begin_export_popup(AppState &state, int index, bool xspf)
 {
     if (index < 0 || index >= (int)state.playlists.size())
         return;
@@ -325,6 +337,17 @@ static void open_export(AppState &state, int index, bool xspf)
                             (xspf ? ".xspf" : ".m3u");
     std::snprintf(s_export.path, sizeof(s_export.path), "%s", def.c_str());
     ImGui::OpenPopup("Export playlist###ExportPlaylistPopup");
+}
+
+// Record an export request. The popup itself is opened later in the frame,
+// at the same window/ID scope as its BeginPopupModal, so it also works when
+// the menu was opened from the sidebar or from inside a child window.
+static void open_export(AppState &state, int index, bool xspf)
+{
+    if (index < 0 || index >= (int)state.playlists.size())
+        return;
+    g_pending_export_name = state.playlists[index].name;
+    g_pending_export_xspf = xspf;
 }
 
 static Playlist g_deleted_playlist;
@@ -370,6 +393,141 @@ static void delete_playlist_at(AppState &state, int index)
               &undo_delete_playlist);
 }
 
+static int find_playlist_by_name(const AppState &state, const std::string &name)
+{
+    for (int i = 0; i < (int)state.playlists.size(); ++i)
+        if (state.playlists[i].name == name)
+            return i;
+    return -1;
+}
+
+// Shared playlist right-click menu (Playlists tab rows and sidebar rows).
+// The caller opens `popup_id` inside the row's PushID scope, then calls this
+// to render the menu. Destructive or tab-switching actions are only recorded
+// here; ui_playlist_context_tick() and draw_playlists_panel() apply them once
+// the list iteration is over.
+void ui_playlist_context_menu(AppState &state, int index, const char *popup_id)
+{
+    if (index < 0 || index >= (int)state.playlists.size())
+        return;
+    const Playlist &pl = state.playlists[index];
+    const UiMetrics &m = ui_m();
+    static double s_ctx_start = -1.0;
+    static uint64_t s_ctx_frame = 0;
+    const uint64_t ctx_frame = ImGui::GetFrameCount();
+    if (ctx_frame > s_ctx_frame + 1)
+        s_ctx_start = -1.0;
+    const bool pl_glass = ui_popup_glass_supported();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(m.space_4, m.space_3 + 2.0f * m.layout_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg,
+                          pl_glass ? ImVec4(0, 0, 0, 0) : ui_popup_bg());
+    ImGui::PushStyleColor(ImGuiCol_Border,
+                          pl_glass ? ImVec4(0, 0, 0, 0) : ui_c().border_soft);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(230.0f * m.layout_scale, 0.0f),
+                                        ImVec2(380.0f * m.layout_scale, FLT_MAX));
+    if (ImGui::BeginPopup(popup_id))
+    {
+        s_ctx_frame = ctx_frame;
+        if (ImGui::IsWindowAppearing())
+        {
+            s_ctx_start = ImGui::GetTime();
+            if (ui_animations_enabled())
+                ui_anim_request();
+        }
+        float ctx_a = 1.0f;
+        float ctx_scale = 1.0f;
+        if (ui_animations_enabled() && s_ctx_start >= 0.0)
+        {
+            const float t = (float)std::min(
+                1.0, (ImGui::GetTime() - s_ctx_start) / ui_anim_duration(0.16));
+            const float t2 = 1.0f - std::exp2(-10.0f * t); // expo-out
+            ctx_a = t2;
+            ctx_scale = 0.86f + 0.14f * t2;
+            if (t < 1.0f)
+                ui_anim_request();
+        }
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ctx_a);
+        ImDrawList *pdl = ImGui::GetWindowDrawList();
+        if (pl_glass)
+        {
+            pdl->ChannelsSplit(2);
+            pdl->ChannelsSetCurrent(1);
+        }
+        if (ui_menu_row("Rename", UiIcon::Pencil))
+            g_pending_rename_name = pl.name;
+        if (ui_menu_row("Duplicate playlist", UiIcon::Copy))
+        {
+            // Local-only copy: it gets its own name and is not linked to the
+            // server counterpart until the user explicitly sends it.
+            std::string name = pl.name + " copy";
+            int n = 2;
+            while (find_playlist_by_name(state, name) >= 0)
+                name = pl.name + " copy " + std::to_string(n++);
+            Playlist copy = pl;
+            copy.name = name;
+            state.playlists.push_back(copy);
+            save_playlist(name, copy.tracks);
+            ui_notify(UiNotifyType::Success, "Playlist duplicated", name, 4.0f);
+            state.repaint_requested = true;
+        }
+        if (ui_menu_row("Send to YouTube Music", UiIcon::CloudUp))
+            wb_push_playlist(pl.name, pl.tracks);
+        if (ui_menu_row("Export as MP3", UiIcon::Download))
+            open_playlist_mp3_export(state, pl.name, pl.tracks);
+        if (ui_menu_row("Export as M3U", UiIcon::Download))
+            open_export(state, index, false);
+        if (ui_menu_row("Export as XSPF", UiIcon::Download))
+            open_export(state, index, true);
+        if (ui_menu_row("Delete playlist", UiIcon::Close, true))
+            g_pending_delete = index;
+        if (pl_glass)
+        {
+            pdl->ChannelsSetCurrent(0);
+            const ImVec2 wp = ImGui::GetWindowPos();
+            const ImVec2 ws = ImGui::GetWindowSize();
+            const ImVec2 wmax(wp.x + ws.x, wp.y + ws.y);
+            const ImTextureID tex = ui_popup_blur_attach(pdl, wp, wmax);
+            if (tex)
+                ui_popup_glass_paint(pdl, tex, wp, wmax, m.radius_md, ctx_a);
+            pdl->ChannelsMerge();
+        }
+        if (ctx_scale < 0.999f && pdl->VtxBuffer.Size > 0)
+        {
+            const ImVec2 anchor = ImGui::GetWindowPos();
+            ImDrawVert *verts = pdl->VtxBuffer.Data;
+            for (int v = 0; v < pdl->VtxBuffer.Size; ++v)
+            {
+                verts[v].pos.x = anchor.x + (verts[v].pos.x - anchor.x) * ctx_scale;
+                verts[v].pos.y = anchor.y + (verts[v].pos.y - anchor.y) * ctx_scale;
+            }
+        }
+        ImGui::PopStyleVar(); // ImGuiStyleVar_Alpha
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+}
+
+// Apply context-menu actions that must run outside the list loop. Called once
+// per frame from the main content window (see draw_main_ui).
+void ui_playlist_context_tick(AppState &state)
+{
+    if (g_pending_delete >= 0)
+    {
+        const int index = g_pending_delete;
+        g_pending_delete = -1;
+        delete_playlist_at(state, index);
+    }
+    // Rename/export dialogs live in the Playlists panel; bring it up so the
+    // pending request can be consumed there.
+    if ((!g_pending_rename_name.empty() || !g_pending_export_name.empty()) &&
+        state.current_tab != Tab::Playlists)
+        ui_activate_tab(state, Tab::Playlists);
+}
+
 void draw_playlists_panel(AppState &state)
 {
     const UiMetrics &m = ui_m();
@@ -389,6 +547,18 @@ void draw_playlists_panel(AppState &state)
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
     smooth_scroll_child();
     ui_scroll_top_begin();
+
+    // Library entrance: the header leads, then the playlist rows cascade in
+    // from the left. ui_anim_list_reveal restarts on a tab switch or when the
+    // set of playlists changes, so adding one replays the stagger.
+    const std::string first_pl =
+        state.playlists.empty() ? std::string() : state.playlists.front().name;
+    const std::string last_pl =
+        state.playlists.empty() ? std::string() : state.playlists.back().name;
+    const double list_start = ui_anim_list_reveal("playlist_library", 0,
+                                                  state.playlists.size(), first_pl, last_pl);
+    const UiEntrance head_in = ui_entrance(list_start, -1);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, head_in.alpha);
 
     ui_section_header("Your Library", nullptr);
     {
@@ -455,6 +625,7 @@ void draw_playlists_panel(AppState &state)
         ImGui::SetCursorScreenPos(
             ImVec2(pill_pos.x, pill_pos.y + pill_size.y));
     }
+    ImGui::PopStyleVar(); // head_in.alpha
     if (state.spotify_open_import_requested.exchange(false))
         ImGui::OpenPopup("##spotify_import");
     // Same frosted window as the MP3 export dialog.
@@ -654,18 +825,22 @@ void draw_playlists_panel(AppState &state)
 
     ImGui::Dummy(ImVec2(0.0f, m.space_3));
 
-    int delete_index = -1;
+    const float pl_row_h = std::max(m.control_h, m.row_art * 0.86f);
+    auto kbd_playlists = ui_kbd::list_begin(
+        "playlists_left", (int)state.playlists.size(),
+        pl_row_h + ImGui::GetStyle().ItemSpacing.y, 1);
     for (int i = 0; i < (int)state.playlists.size(); ++i)
     {
         const Playlist &pl = state.playlists[i];
-        const float h = std::max(m.control_h, m.row_art * 0.86f);
+        const float h = pl_row_h;
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         const float w = ImGui::GetContentRegionAvail().x;
         ImGui::PushID(i);
         ImGui::InvisibleButton("##playlist_item", ImVec2(w, h),
                                ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-        const bool hovered = ImGui::IsItemHovered();
-        const bool clicked = ImGui::IsItemClicked();
+        const bool kbd_focused = ui_kbd::row_focused(i);
+        const bool hovered = ImGui::IsItemHovered() || kbd_focused;
+        const bool clicked = ImGui::IsItemClicked() || ui_kbd::row_activated(i);
         const bool active = i == state.selected_playlist_index;
         if (clicked)
         {
@@ -677,110 +852,45 @@ void draw_playlists_panel(AppState &state)
             state.selection_context.clear();
             state.selection_anchor.clear();
         }
-        if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        if ((hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ||
+            ui_kbd::row_menu_requested(i))
             ImGui::OpenPopup("##playlist_ctx");
 
+        const UiEntrance in = ui_entrance(list_start, i);
+        const ImVec2 dp(pos.x + in.dx, pos.y);
         ImDrawList *dl = ImGui::GetWindowDrawList();
-        if (active)
-            dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.13f), m.radius_sm);
+        if (kbd_focused)
+            dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                              ui_with_alpha(ui_accent_u32(0.10f), in.alpha), m.radius_sm);
+        else if (active)
+            dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                              ui_with_alpha(ui_accent_u32(0.13f), in.alpha), m.radius_sm);
         else if (hovered)
-            dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_overlay_u32(0.045f), m.radius_sm);
+            dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                              ui_with_alpha(ui_overlay_u32(0.045f), in.alpha), m.radius_sm);
+        if (kbd_focused)
+            ui_kbd::draw_ring(dp, ImVec2(dp.x + w, dp.y + h), m.radius_sm);
         if (active)
-            dl->AddRectFilled(ImVec2(pos.x, pos.y + m.space_1), ImVec2(pos.x + 3.0f * m.layout_scale, pos.y + h - m.space_1),
-                              ui_accent_u32(1.0f), 1.5f);
-        ui_draw_icon(dl, UiIcon::Playlist, ImVec2(pos.x + m.space_3 + 9.0f * m.layout_scale, pos.y + h * 0.5f),
-                     18.0f * m.layout_scale, active ? ui_accent_text_u32() : ui_text_muted_u32(), 1.5f);
-        const float tx = pos.x + m.space_3 + 22.0f * m.layout_scale;
-        const float tw = w - (tx - pos.x) - m.space_2;
+            dl->AddRectFilled(ImVec2(dp.x, dp.y + m.space_1),
+                              ImVec2(dp.x + 3.0f * m.layout_scale, dp.y + h - m.space_1),
+                              ui_with_alpha(ui_accent_u32(1.0f), in.alpha), 1.5f);
+        ui_draw_icon(dl, UiIcon::Playlist,
+                     ImVec2(dp.x + m.space_3 + 9.0f * m.layout_scale, dp.y + h * 0.5f),
+                     18.0f * m.layout_scale,
+                     ui_with_alpha(active ? ui_accent_text_u32() : ui_text_muted_u32(),
+                                   in.alpha),
+                     1.5f);
+        const float tx = dp.x + m.space_3 + 22.0f * m.layout_scale;
+        const float tw = w - (tx - dp.x) - m.space_2;
         std::string name = ui_ellipsize(g_ui_fonts.medium, 19.0f, pl.name, tw);
         dl->AddText(g_ui_fonts.medium, 19.0f * m.text_scale,
-                    ImVec2(tx, pos.y + (h - 19.0f * m.text_scale * 1.2f) * 0.5f),
-                    active ? ui_accent_text_u32() : (hovered ? ui_text_u32() : ui_text_dim_u32()), name.c_str());
+                    ImVec2(tx, dp.y + (h - 19.0f * m.text_scale * 1.2f) * 0.5f),
+                    ui_with_alpha(active ? ui_accent_text_u32()
+                                         : (hovered ? ui_text_u32() : ui_text_dim_u32()),
+                                  in.alpha),
+                    name.c_str());
 
-        static double s_ctx_start = -1.0;
-        static uint64_t s_ctx_frame = 0;
-        const uint64_t ctx_frame = ImGui::GetFrameCount();
-        if (ctx_frame > s_ctx_frame + 1)
-            s_ctx_start = -1.0;
-        const bool pl_glass = ui_popup_glass_supported();
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                            ImVec2(m.space_4, m.space_3 + 2.0f * m.layout_scale));
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
-        ImGui::PushStyleColor(ImGuiCol_PopupBg,
-                              pl_glass ? ImVec4(0, 0, 0, 0) : ui_popup_bg());
-        ImGui::PushStyleColor(ImGuiCol_Border,
-                              pl_glass ? ImVec4(0, 0, 0, 0) : ui_c().border_soft);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(230.0f * m.layout_scale, 0.0f),
-                                            ImVec2(380.0f * m.layout_scale, FLT_MAX));
-        if (ImGui::BeginPopup("##playlist_ctx"))
-        {
-            s_ctx_frame = ctx_frame;
-            if (ImGui::IsWindowAppearing())
-            {
-                s_ctx_start = ImGui::GetTime();
-                if (ui_animations_enabled())
-                    ui_anim_request();
-            }
-            float ctx_a = 1.0f;
-            float ctx_scale = 1.0f;
-            if (ui_animations_enabled() && s_ctx_start >= 0.0)
-            {
-                const float t = (float)std::min(
-                    1.0, (ImGui::GetTime() - s_ctx_start) / ui_anim_duration(0.16));
-                const float t2 = 1.0f - std::exp2(-10.0f * t); // expo-out
-                ctx_a = t2;
-                ctx_scale = 0.86f + 0.14f * t2;
-                if (t < 1.0f)
-                    ui_anim_request();
-            }
-            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ctx_a);
-            ImDrawList *pdl = ImGui::GetWindowDrawList();
-            if (pl_glass)
-            {
-                pdl->ChannelsSplit(2);
-                pdl->ChannelsSetCurrent(1);
-            }
-            if (ui_menu_row("Rename", UiIcon::Pencil))
-            {
-                rename_index = i;
-                std::snprintf(rename_buf, sizeof(rename_buf), "%s", pl.name.c_str());
-                open_rename = true;
-            }
-            if (ui_menu_row("Export as MP3", UiIcon::Download))
-                open_playlist_mp3_export(state, pl.name, pl.tracks);
-            if (ui_menu_row("Export as M3U", UiIcon::Download))
-                open_export(state, i, false);
-            if (ui_menu_row("Export as XSPF", UiIcon::Download))
-                open_export(state, i, true);
-            if (ui_menu_row("Delete playlist", UiIcon::Close, true))
-                delete_index = i;
-            if (pl_glass)
-            {
-                pdl->ChannelsSetCurrent(0);
-                const ImVec2 wp = ImGui::GetWindowPos();
-                const ImVec2 ws = ImGui::GetWindowSize();
-                const ImVec2 wmax(wp.x + ws.x, wp.y + ws.y);
-                const ImTextureID tex = ui_popup_blur_attach(pdl, wp, wmax);
-                if (tex)
-                    ui_popup_glass_paint(pdl, tex, wp, wmax, m.radius_md, ctx_a);
-                pdl->ChannelsMerge();
-            }
-            if (ctx_scale < 0.999f && pdl->VtxBuffer.Size > 0)
-            {
-                const ImVec2 anchor = ImGui::GetWindowPos();
-                ImDrawVert *verts = pdl->VtxBuffer.Data;
-                for (int v = 0; v < pdl->VtxBuffer.Size; ++v)
-                {
-                    verts[v].pos.x = anchor.x + (verts[v].pos.x - anchor.x) * ctx_scale;
-                    verts[v].pos.y = anchor.y + (verts[v].pos.y - anchor.y) * ctx_scale;
-                }
-            }
-            ImGui::PopStyleVar(); // ImGuiStyleVar_Alpha
-            ImGui::EndPopup();
-        }
-        ImGui::PopStyleColor(2);
-        ImGui::PopStyleVar(3);
+        ui_playlist_context_menu(state, i, "##playlist_ctx");
         ImGui::PopID();
     }
 
@@ -892,8 +1002,12 @@ void draw_playlists_panel(AppState &state)
             const double reveal_start = ui_anim_track_list_reveal(reveal_key.c_str(), tracks);
             const int count = (int)tracks.size();
             const float row_pitch = ui_track_row_pitch(ui_elem("list_thumb", 44.0f));
+            auto kbd_list = ui_kbd::list_begin("playlist_tracks", count, row_pitch, 1);
             ImGuiListClipper clipper;
             clipper.Begin(count, row_pitch);
+            ui_kbd::list_include(clipper);
+            int pending_move_from = -1;
+            int pending_move_to = -1;
             while (clipper.Step())
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
             {
@@ -908,6 +1022,16 @@ void draw_playlists_panel(AppState &state)
                 opt.draggable = !state.local_search_active;
                 opt.drag_type = "P100_PLAYLIST";
                 TrackRowResult row = ui_track_row(state, track, i, opt);
+
+                if (row.move_by != 0 && !state.local_search_active)
+                {
+                    const int to = i + row.move_by;
+                    if (to >= 0 && to < count)
+                    {
+                        pending_move_from = i;
+                        pending_move_to = to;
+                    }
+                }
 
                 if (row.drop_received && !state.local_search_active &&
                     row.drag_from >= 0 && row.drag_from < (int)pl.tracks.size())
@@ -961,6 +1085,17 @@ void draw_playlists_panel(AppState &state)
                     }
                 }
             }
+            if (pending_move_from >= 0 && !state.local_search_active &&
+                pending_move_from < (int)pl.tracks.size())
+            {
+                Track moved = pl.tracks[pending_move_from];
+                pl.tracks.erase(pl.tracks.begin() + pending_move_from);
+                const int to = std::max(0, std::min((int)pl.tracks.size(), pending_move_to));
+                pl.tracks.insert(pl.tracks.begin() + to, std::move(moved));
+                save_playlist(pl.name, pl.tracks);
+                wb_sync_playlist(pl.name, pl.tracks);
+                ui_kbd::row_clicked(to);
+            }
             ImGui::Dummy(ImVec2(0.0f, m.space_4));
         }
     }
@@ -968,8 +1103,30 @@ void draw_playlists_panel(AppState &state)
     ui_draw_scroll_edge_fades(state.settings.edge_fade_height);
     ImGui::EndChild();
 
-    if (delete_index >= 0)
-        delete_playlist_at(state, delete_index);
+    if (!g_pending_rename_name.empty())
+    {
+        const int idx = find_playlist_by_name(state, g_pending_rename_name);
+        g_pending_rename_name.clear();
+        if (idx >= 0)
+        {
+            rename_index = idx;
+            std::snprintf(rename_buf, sizeof(rename_buf), "%s",
+                          state.playlists[idx].name.c_str());
+            open_rename = true;
+            state.selected_playlist_index = idx;
+        }
+    }
+    if (!g_pending_export_name.empty())
+    {
+        const int idx = find_playlist_by_name(state, g_pending_export_name);
+        const bool xspf = g_pending_export_xspf;
+        g_pending_export_name.clear();
+        if (idx >= 0)
+        {
+            state.selected_playlist_index = idx;
+            begin_export_popup(state, idx, xspf);
+        }
+    }
 
     if (open_rename)
         ImGui::OpenPopup("Rename playlist###RenamePlaylistPopup");

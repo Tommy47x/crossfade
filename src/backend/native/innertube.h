@@ -70,6 +70,8 @@ bool search_artists(const std::string &query, int limit, std::string &json,
 // response, no stream selection. Produces the Python backend's "meta" JSON
 // shape. Returns false when the caller should fall back to Python.
 bool fetch_meta(const std::string &video_id, std::string &json, std::string &error);
+// Raw WEB watch-next page (likes, comments continuation) for the About panel.
+bool watch_next(const std::string &video_id, std::string &json, std::string &error);
 
 // Resolve a muxed video + audio pair from the same VISIONOS player reply.
 // Produces {"video":"...","audio":"..."} (audio omitted for progressive

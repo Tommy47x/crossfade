@@ -763,6 +763,37 @@ and security notes are in [`docs/PARTY-MODE.md`](docs/PARTY-MODE.md).
 Every shortcut is rebindable in **Settings → Shortcuts** (click a binding, then press
 the new keys; Esc cancels).
 
+### Vim navigation
+
+**Settings → Shortcuts → Vim-style navigation** adds a visible keyboard cursor.
+It is off by default, so the plain shortcuts above keep working for everyone.
+
+| Action | Keys |
+|---|---|
+| Move the cursor | `j` / `k` (rows, cards, sidebar items, settings rows, lyric lines) |
+| Move left / right | `h` / `l` (grid columns, panes, settings columns; `l` on a track list opens the lyrics panel) |
+| Adjust a focused slider | `h` / `l` (or `←` / `→`) |
+| Play / open the focused item | `Enter` |
+| First / last | `gg` / `G` |
+| Half page | `Ctrl+D` / `Ctrl+U` |
+| Cycle regions | `Tab` / `Shift+Tab` |
+| Jump to a tab | `Ctrl+1` … `Ctrl+9` |
+| Hints (Vimium style) | `f`, then type the label over any control |
+| Command palette | `:` then type `home`, `search <query>`, `play`, `like`, `theme`, … |
+| Visual selection | `Shift+V`, move with `j`/`k`, `Esc` to leave |
+| Reorder a queue/playlist row | `Shift+J` / `Shift+K` |
+| Focused row actions | `Shift+F` like · `e` queue · `a` add to playlist · `r` radio · `o` album · `Shift+O` artist · `y` copy link · `d` download · `Shift+D` delete · `x` select · `m` menu |
+| Full-screen lyrics | `Shift+L` (Enter now activates the cursor) |
+
+**Hint mode** works like Vimium: press `f` and every visible control, row and
+card gets a short label; type the label to click it (rows play/open, buttons
+press, lyric lines seek), or `Esc` to cancel. Labels lengthen to two letters
+when a screen has more than 26 targets.
+
+Text fields keep normal typing (`/` focuses search, `Esc` leaves it). Menus and
+combo boxes use the arrow keys and `Enter`. Studio (songwriting mode) always
+keeps its own keys (`C`, `F`, `[`, `]`, `Ctrl+Z`).
+
 ### Mouse and touch
 
 | Action | How |

@@ -159,6 +159,10 @@ extern bool g_video_follow_track;
 
 void show_notification(const std::string &title, const std::string &body,
                        const std::string &icon_path = "");
+#ifndef P100_WINDOWS
+// Stop the notification worker before libnotify is torn down.
+void stop_notifications();
+#endif
 
 // ---- Background workers (app_workers.cpp) ----
 void cover_sweep_worker(std::vector<Track> tracks);
@@ -198,6 +202,9 @@ void search_suggest_and_update(const std::string &query, int expect_id);
 void load_lyrics_worker(std::string track_id, int expect_seq);
 // Warm the lyrics cache for upcoming queue rows without touching the panel.
 void prefetch_lyrics(const std::vector<std::string> &track_ids);
+// One-time background pass: probe Unison for word/syllable timings on every
+// cached line-level lyric and replace the cache entry when it has them.
+void upgrade_word_timed_lyrics();
 
 // ---- Touch / wheel input (app_input.cpp) ----
 void reset_wheel_scroll();
