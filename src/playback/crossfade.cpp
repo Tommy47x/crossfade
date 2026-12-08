@@ -61,11 +61,14 @@ Gains gains(double progress)
 std::string audio_filter(const Settings &s)
 {
     std::string af;
-    auto add = [&af](const char *filter) {
+    auto add_str = [&af](const std::string &filter) {
+        if (filter.empty())
+            return;
         if (!af.empty())
             af += ',';
         af += filter;
     };
+    auto add = [&](const char *filter) { add_str(filter); };
     if (s.volume_normalization)
     {
         char norm[96];
@@ -75,17 +78,37 @@ std::string audio_filter(const Settings &s)
                       (double)tunable("playback.normalize_lra"));
         af = norm;
     }
-    auto add_band = [&](const EqBand &b) {
+    // Everything that shapes the response goes into one chain. mpv bridges
+    // each top-level `af` filter through libavfilter separately, and every
+    // bridged filter gets its own executor pool sized to the CPU count: a
+    // 32-band room correction spawned ~260 threads (8 per band), and adding
+    // the bass/treble shelves as separate entries cost two more pools. One
+    // `lavfi=[...]` graph keeps a single pool, with the same filters in the
+    // same order.
+    std::string chain;
+    auto append_chain = [&chain](const char *filter) {
+        if (!chain.empty())
+            chain += ',';
+        chain += filter;
+    };
+    if (s.skip_silence)
+    {
+        // Leading silence only. `stop_periods` would buffer the whole stream
+        // to find the tail, which delays playback and breaks gapless hand-off.
+        append_chain("silenceremove=start_periods=1:start_duration=0.05:"
+                     "start_silence=0.02:start_threshold=-50dB");
+    }
+    auto append_band = [&](const EqBand &b) {
         if (std::fabs(b.gain) < 0.05f || b.freq < 20.0f || b.freq > 20000.0f)
             return; // flat bands cost nothing
         char band[80];
         std::snprintf(band, sizeof(band), "equalizer=f=%.1f:t=q:w=%.3f:g=%.2f",
                       (double)b.freq, (double)b.q, (double)b.gain);
-        add(band);
+        append_chain(band);
     };
     if (s.eq_enabled)
         for (const EqBand &b : s.eq_bands)
-            add_band(b);
+            append_band(b);
     if (s.room_eq_enabled)
     {
         // Trim first so boosted room filters cannot clip the output.
@@ -94,10 +117,10 @@ std::string audio_filter(const Settings &s)
             char trim[48];
             std::snprintf(trim, sizeof(trim), "volume=volume=%.2fdB",
                           (double)s.room_eq_preamp);
-            add(trim);
+            append_chain(trim);
         }
         for (const EqBand &b : s.room_eq_bands)
-            add_band(b);
+            append_band(b);
     }
     // Live tone trim. Deliberately independent of room_eq_enabled: moving a
     // tone slider should be audible immediately, even before a measurement is
@@ -106,14 +129,21 @@ std::string audio_filter(const Settings &s)
     {
         char shelf[56];
         std::snprintf(shelf, sizeof(shelf), "bass=g=%.2f:f=120", (double)s.room_eq_bass_db);
-        add(shelf);
+        append_chain(shelf);
     }
     if (std::fabs(s.room_eq_treble_db) >= 0.05f)
     {
         char shelf[56];
         std::snprintf(shelf, sizeof(shelf), "treble=g=%.2f:f=4000",
                       (double)s.room_eq_treble_db);
-        add(shelf);
+        append_chain(shelf);
+    }
+    if (!chain.empty())
+    {
+        if (chain.find(',') == std::string::npos)
+            add_str(chain); // a single filter is already one bridge
+        else
+            add_str("lavfi=[" + chain + "]");
     }
     return af;
 }

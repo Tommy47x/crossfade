@@ -2,6 +2,7 @@
 #include "tunables.h"
 #include "ui_backdrop.h"
 #include "ui_components.h"
+#include "ui_kbd.h"
 #include "mpvplayer.h"
 #include "texture.h"
 #include <algorithm>
@@ -82,8 +83,9 @@ bool centered_link(const char *id, const char *text, bool enabled,
         ImGui::SetCursorPosX(x + (avail - ts.x) * 0.5f);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton(id, ImVec2(std::max(1.0f, ts.x), ImGui::GetTextLineHeight()));
-    const bool hovered = enabled && ImGui::IsItemHovered();
-    const bool clicked = hovered && ImGui::IsItemClicked();
+    const ui_kbd::ItemResult kb = enabled ? ui_kbd::item(3.0f) : ui_kbd::ItemResult{};
+    const bool hovered = enabled && (ImGui::IsItemHovered() || kb.focused);
+    const bool clicked = enabled && (ImGui::IsItemClicked() || kb.activated);
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddText(font, font_size, pos, ImGui::GetColorU32(ImGuiCol_Text), text);
@@ -107,7 +109,9 @@ bool centered_button(const char *label)
     float x = ImGui::GetCursorPosX();
     if (w < avail)
         ImGui::SetCursorPosX(x + (avail - w) * 0.5f);
-    return ImGui::Button(label);
+    const bool clicked = ImGui::Button(label);
+    const ui_kbd::ItemResult kb = ui_kbd::item(ui_m().radius_sm);
+    return clicked || kb.activated;
 }
 
 // Loading treatment: three breathing dots plus a shimmering skeleton of
@@ -434,25 +438,32 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             cover_uv(ti, art, art, u0, v0, u1, v1);
             const ImVec2 ip = ImGui::GetCursorScreenPos();
             ImGui::InvisibleButton("##lyrics_cover", ImVec2(art, art));
-            const bool cover_hovered = ImGui::IsItemHovered();
-            const bool cover_clicked = ImGui::IsItemClicked();
+            const ImGuiID cover_id = ImGui::GetItemID();
+            const ImVec2 cover_min = ImGui::GetItemRectMin();
+            const ImVec2 cover_max = ImGui::GetItemRectMax();
+            const bool cover_mouse = ImGui::IsItemHovered();
+            const bool cover_mouse_clicked = ImGui::IsItemClicked();
             ImDrawList *cover_dl = ImGui::GetWindowDrawList();
             const ImVec2 iq(ip.x + art, ip.y + art);
             cover_dl->AddImage((void *)(intptr_t)ti.id, ip, iq, ImVec2(u0, v0),
                                ImVec2(u1, v1),
-                               cover_hovered ? IM_COL32(255, 255, 255, 240)
-                                             : IM_COL32(255, 255, 255, 255));
+                               cover_mouse ? IM_COL32(255, 255, 255, 240)
+                                           : IM_COL32(255, 255, 255, 255));
             cover_dl->AddRect(ip, iq,
-                              cover_hovered ? IM_COL32(255, 255, 255, 70)
-                                            : IM_COL32(255, 255, 255, 28),
+                              cover_mouse ? IM_COL32(255, 255, 255, 70)
+                                          : IM_COL32(255, 255, 255, 28),
                               4.0f);
-            if (cover_hovered)
+            // Register after the image so the keyboard focus ring is painted
+            // on top of the cover instead of being hidden underneath it.
+            const ui_kbd::ItemResult cover_kb =
+                ui_kbd::item_rect(cover_id, cover_min, cover_max, 4.0f);
+            if (cover_mouse || cover_kb.focused)
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+            if (cover_mouse && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
                 ImGui::OpenPopup("TrackContextMenu");
             // Same gesture as the full-screen lyrics button: click the art to
             // dive into the immersive view, click it there to come back.
-            if (cover_clicked)
+            if (cover_mouse_clicked || cover_kb.activated)
                 ui_toggle_immersive_lyrics(state);
         }
         else
@@ -482,21 +493,116 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         ImGui::OpenPopup("TrackContextMenu");
     if (!display.artist.empty())
     {
-        std::string artist_str = ui_ellipsize(g_ui_fonts.body, 26.0f,
-                                             display.artist, content_w);
+        const std::vector<std::string> names = split_artist_names(display.artist);
         ImGui::PushStyleColor(ImGuiCol_Text, ui_c().text_dim);
-        if (centered_link("##lyrics_artist_link", artist_str.c_str(),
-                          !display.id.empty(), "Open artist"))
+        if (names.size() > 1)
         {
-            Track t;
-            t.id = display.id;
-            t.title = display.title;
-            t.artist = display.artist;
-            t.thumbnail_url = display.thumbnail_url;
-            t.url = display.url;
-            t.album_id = display.album_id;
-            t.artist_id = display.artist_id;
-            open_artist_from_track(state, t);
+            ImFont *font = ImGui::GetFont();
+            const float fs = ImGui::GetFontSize();
+            // `fs` already includes the text scale (GetFontSize returns the
+            // scaled size), so measure at exactly the size the glyphs are
+            // drawn at. ui_measure_width() takes an unscaled base size and
+            // would shrink every credit by text_scale, letting the comma and
+            // the next name overlap.
+            auto measure = [&](const std::string &s) {
+                return font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.c_str()).x;
+            };
+            // Comma and a real word gap: the comma is drawn with the name, so
+            // this is the advance from one name to the next. space_1 is the
+            // design-system gap, not a magic pixel value.
+            const float sep_w = measure(", ") + ui_m().space_1;
+            std::vector<float> widths(names.size());
+            float total = 0.0f;
+            for (size_t i = 0; i < names.size(); ++i)
+            {
+                widths[i] = measure(names[i]);
+                total += widths[i] + (i + 1 < names.size() ? sep_w : 0.0f);
+            }
+            const float avail = ImGui::GetContentRegionAvail().x;
+            if (total > avail)
+            {
+                // The row would be cut off: one link asks which credit to open.
+                // ui_ellipsize takes an unscaled base size, while fs is the
+                // final drawn size.
+                const float base_fs = fs / std::max(0.01f, ui_m().text_scale);
+                std::string artist_str =
+                    ui_ellipsize(font, base_fs, display.artist, std::min(content_w, avail));
+                if (centered_link("##lyrics_artist_link", artist_str.c_str(),
+                                  !display.id.empty(), "Choose artist"))
+                    ImGui::OpenPopup("##lyrics_artist_pick");
+            }
+            else
+            {
+                // Every credit is visible: make each name its own link.
+                const ImVec2 row_start = ImGui::GetCursorScreenPos();
+                float x = row_start.x;
+                if (total < avail)
+                    x += (avail - total) * 0.5f;
+                const float base_x = x;
+                const float y = row_start.y;
+                const float line_h = ImGui::GetTextLineHeight();
+                ImDrawList *dl = ImGui::GetWindowDrawList();
+                std::vector<bool> hovered(names.size(), false);
+                std::vector<bool> clicked(names.size(), false);
+                for (size_t i = 0; i < names.size(); ++i)
+                {
+                    ImGui::PushID((int)i);
+                    ImGui::SetCursorScreenPos(ImVec2(x, y));
+                    ImGui::InvisibleButton("##lyrics_artist_part",
+                                           ImVec2(std::max(1.0f, widths[i]), line_h));
+                    hovered[i] = ImGui::IsItemHovered();
+                    clicked[i] = ImGui::IsItemClicked();
+                    if (hovered[i])
+                    {
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        ImGui::SetTooltip("Open artist");
+                    }
+                    ImGui::PopID();
+                    x += widths[i] + (i + 1 < names.size() ? sep_w : 0.0f);
+                }
+                x = base_x;
+                const ImU32 base = ImGui::GetColorU32(ImGuiCol_Text);
+                for (size_t i = 0; i < names.size(); ++i)
+                {
+                    // The comma rides with the name so it can never overlap
+                    // the next credit, whatever the scale.
+                    const std::string label =
+                        names[i] + (i + 1 < names.size() ? "," : "");
+                    dl->AddText(font, fs, ImVec2(x, y),
+                                hovered[i] ? ui_accent_text_u32() : base,
+                                label.c_str());
+                    if (hovered[i])
+                        dl->AddLine(ImVec2(x, y + line_h - ui_px(1.0f)),
+                                    ImVec2(x + widths[i], y + line_h - ui_px(1.0f)),
+                                    ui_accent_text_u32(), ui_px(1.2f));
+                    if (clicked[i])
+                        open_artist_by_name(state, names[i],
+                                            i == 0 ? display.artist_id
+                                                   : std::string());
+                    x += widths[i] + (i + 1 < names.size() ? sep_w : 0.0f);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(row_start.x, y + line_h));
+            }
+            ui_artist_picker_popup(state, "##lyrics_artist_pick", names,
+                                   display.artist_id);
+        }
+        else
+        {
+            std::string artist_str = ui_ellipsize(g_ui_fonts.body, 26.0f,
+                                                 display.artist, content_w);
+            if (centered_link("##lyrics_artist_link", artist_str.c_str(),
+                              !display.id.empty(), "Open artist"))
+            {
+                Track t;
+                t.id = display.id;
+                t.title = display.title;
+                t.artist = display.artist;
+                t.thumbnail_url = display.thumbnail_url;
+                t.url = display.url;
+                t.album_id = display.album_id;
+                t.artist_id = display.artist_id;
+                open_artist_from_track(state, t);
+            }
         }
         ImGui::PopStyleColor();
     }
@@ -655,6 +761,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             int active = -1;
             bool seek_requested = false;
             double seek_pos = 0.0f;
+            bool lyric_focus_scrolled = false;
+            float lyric_focus_centre = -1.0f;
             // Glow-weighted centre of the lyrics: a continuous blend of the
             // line centres, each weighted by that line's eased active-ness.
             // When the active line changes the weight slides from the old line
@@ -742,6 +850,23 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                     if (is_active)
                         active_center = centre;
 
+                    // Keyboard focus target for this line (Vim navigation).
+                    ImGui::PushID(i);
+                    const ImGuiID line_id = ImGui::GetID("##lyric_line");
+                    ImGui::PopID();
+                    const ui_kbd::ItemResult line_kb = ui_kbd::item_rect(
+                        line_id, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), 4.0f);
+                    if (line_kb.scrolled)
+                    {
+                        lyric_focus_scrolled = true;
+                        lyric_focus_centre = centre;
+                    }
+                    if (line_kb.activated && i < (int)lx.times.size())
+                    {
+                        seek_pos = (double)lx.times[i] + (double)state.settings.lyrics_offset;
+                        seek_requested = true;
+                    }
+
                     // Click a line to seek to its timestamp; hover feedback + hand.
                     if (lx.synced && i < (int)lx.times.size() && ImGui::IsItemHovered())
                     {
@@ -769,11 +894,23 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                 g_anim.last_active = -2;
 
                 // Unsynced lyrics: a plain, evenly dimmed block (no highlight).
-                for (const auto &line : lx.lines)
+                for (int i = 0; i < (int)lx.lines.size(); ++i)
                 {
                     const ImU32 ucol = ui_with_alpha(
                         ui_text_dim_u32(), alpha * panel_alpha * 0.85f);
-                    centered_wrapped_text(line.c_str(), ucol, 0.0f, content_w);
+                    centered_wrapped_text(lx.lines[i].c_str(), ucol, 0.0f, content_w);
+                    ImGui::PushID(i);
+                    const ImGuiID line_id = ImGui::GetID("##lyric_line_plain");
+                    ImGui::PopID();
+                    const ui_kbd::ItemResult line_kb = ui_kbd::item_rect(
+                        line_id, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), 4.0f);
+                    if (line_kb.scrolled)
+                    {
+                        lyric_focus_scrolled = true;
+                        lyric_focus_centre =
+                            (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5f -
+                            ImGui::GetWindowPos().y + ImGui::GetScrollY();
+                    }
                 }
             }
 
@@ -783,6 +920,16 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             // ---- Scroll: unified target eased toward (wheel + auto-centre) ----
             float real = ImGui::GetScrollY();
             float max_scroll = ImGui::GetScrollMaxY();
+            if (lyric_focus_scrolled && lyric_focus_centre >= 0.0f)
+            {
+                // Keyboard cursor moved to a line: centre it and stop the
+                // playback-driven auto-scroll from fighting the cursor.
+                g_anim.auto_scroll = false;
+                g_anim.hold = 0.0f;
+                float tgt = lyric_focus_centre - child_h * 0.5f;
+                tgt = std::max(0.0f, std::min(max_scroll, tgt));
+                g_anim.scroll_target = tgt;
+            }
             if (!g_anim.scroll_init)
             {
                 g_anim.scroll_init = true;

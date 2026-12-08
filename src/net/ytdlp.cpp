@@ -136,6 +136,11 @@ struct BackendChannel
 static BackendChannel g_backend;
 static BackendChannel g_play_backend;
 static BackendChannel g_prefetch_backend;
+// One-shot worker: started for a single command the native backend does not
+// implement (Spotify import, Studio analysis, ...), then stopped. Lets those
+// rare features work without keeping a persistent Python process (and its
+// reader threads) resident.
+static BackendChannel g_oneshot_backend;
 // Background metadata (lyrics today): slow provider cascades must never share
 // the interactive main pipe with search/browse. Also hosts speculative
 // prefetch batches so the hover/hero channel stays free.
@@ -146,6 +151,10 @@ static std::atomic<bool> g_backend_stopping{false};
 static std::atomic<bool> g_backend_guest{false};
 static std::atomic<bool> g_optional_backends_enabled{true};
 static std::atomic<bool> g_backend_deferred{false};
+// Master switch for the Python helper processes. Default true here so tests
+// and callers that never touch the setting keep the historical behaviour; the
+// app applies the persisted setting (off by default) before starting.
+static std::atomic<bool> g_python_backend_enabled{true};
 
 // ---- Live backend command log (for the in-app debug window) ----
 static std::mutex g_backend_log_mutex;
@@ -162,6 +171,8 @@ static const char *backend_channel_name(const BackendChannel &ch)
         return "prefetch";
     if (&ch == &g_meta_backend)
         return "meta";
+    if (&ch == &g_oneshot_backend)
+        return "oneshot";
     return "?";
 }
 
@@ -358,7 +369,10 @@ static BackendErrKind parse_error_kind(const std::string &response)
         lower += (char)tolower((unsigned char)c);
     if (lower.find("auth") != std::string::npos || lower.find("cookie") != std::string::npos ||
         lower.find("browser.json") != std::string::npos || lower.find("oauth") != std::string::npos ||
-        lower.find("forbidden") != std::string::npos || lower.find("unauthorized") != std::string::npos)
+        lower.find("forbidden") != std::string::npos || lower.find("unauthorized") != std::string::npos ||
+        lower.find("sign in") != std::string::npos || lower.find("sign-in") != std::string::npos ||
+        lower.find("expired") != std::string::npos ||
+        lower.find("http 401") != std::string::npos || lower.find("http 403") != std::string::npos)
         return BackendErrKind::Auth;
     if (lower.find("name resolution") != std::string::npos ||
         lower.find("name or service not known") != std::string::npos ||
@@ -1213,6 +1227,32 @@ static void teardown_channel(BackendChannel &ch)
     ch.dead.store(false, std::memory_order_relaxed);
 }
 
+// Run one command on a private Python backend and stop it immediately. Used
+// for commands the native backend cannot answer (Spotify import, Studio
+// waveform analysis, ...) when the persistent backend is off. Serialised so
+// two rare actions cannot race two interpreter startups; the process is always
+// torn down, even on a failed handshake.
+static std::string run_one_shot_backend(const std::string &cmd)
+{
+    if (g_backend_stopping.load(std::memory_order_relaxed))
+        return "{\"error\":\"Backend stopping\",\"kind\":\"backend\"}";
+    static std::mutex one_shot_mutex;
+    std::lock_guard<std::mutex> lock(one_shot_mutex);
+    BackendChannel &ch = g_oneshot_backend;
+    // Leftovers from a previous run (a crashed interpreter, an interrupted
+    // command) must not be reused.
+    teardown_channel(ch);
+    if (!spawn_backend(ch))
+    {
+        teardown_channel(ch);
+        return "";
+    }
+    backend_write_line(ch, cmd);
+    std::string response = backend_read_line(ch);
+    teardown_channel(ch);
+    return response;
+}
+
 // Optional workers can die (a crashed backend, a killed process) or be marked
 // dead after a wedged reply. Bring one back instead of degrading the whole
 // session: play falls back to main, but meta death silently killed lyrics and
@@ -1246,9 +1286,32 @@ void set_optional_backends_enabled(bool enabled)
     g_optional_backends_enabled.store(enabled, std::memory_order_relaxed);
 }
 
+void set_python_backend_enabled(bool enabled)
+{
+    g_python_backend_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool python_backend_enabled()
+{
+    return g_python_backend_enabled.load(std::memory_order_relaxed);
+}
+
 void set_backend_deferred(bool deferred)
 {
     g_backend_deferred.store(deferred, std::memory_order_relaxed);
+}
+
+// True when browser.json / browseroauth.json exists and carries a cookie.
+// With the Python backend off there is no ready handshake to report guest
+// mode, so infer it from the same auth file the native backend reads.
+static bool backend_auth_file_has_cookie()
+{
+    std::ifstream in(backend_auth_file_path());
+    if (!in.good())
+        return false;
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    return !json_get_string(text, "cookie").empty();
 }
 
 bool start_backend()
@@ -1258,6 +1321,18 @@ bool start_backend()
     {
         ch->ready.store(false, std::memory_order_relaxed);
         ch->dead.store(false, std::memory_order_relaxed);
+    }
+    // Python backend disabled: do not spawn a process, pipes or reader
+    // threads. Every command is answered by the native backend (or fails
+    // fast); report the backend as started so the UI does not wait for it.
+    if (!g_python_backend_enabled.load(std::memory_order_relaxed))
+    {
+        if (g_optional_backend_thread.joinable())
+            g_optional_backend_thread.join();
+        // Guest state still matters for the sign-in prompts: with no Python
+        // handshake, infer it from the auth file the native backend reads.
+        g_backend_guest.store(!backend_auth_file_has_cookie(), std::memory_order_relaxed);
+        return true;
     }
     // Only the main channel blocks startup. The play/prefetch workers are
     // optimizations: spawning them takes ~2.5 s of Python startup, so they
@@ -1933,14 +2008,46 @@ static std::string send_command_job(BackendChannel &ch, const std::string &cmd)
 }
 
 // Handled entirely in C++ when it succeeds; false means "ask Python".
-static bool native_handle_command(const std::string &cmd, std::string &out);
+static bool native_handle_command(const std::string &cmd, std::string &out,
+                                 std::string &error_out);
 
 static std::string send_command_on(BackendChannel &ch, const std::string &cmd)
 {
+    std::string native_error;
     {
         std::string native_out;
-        if (native_handle_command(cmd, native_out))
+        if (native_handle_command(cmd, native_out, native_error))
             return native_out;
+    }
+    // Python backend disabled: the native path above is the only source. Do
+    // not wait for a process that will never start. Report the native failure
+    // instead of a generic "disabled" message: a 401 here is what the user
+    // needs to see (their YouTube Music sign-in expired), not a backend
+    // configuration note.
+    if (!g_python_backend_enabled.load(std::memory_order_relaxed))
+    {
+        if (!native_error.empty())
+        {
+            const std::string response =
+                "{\"error\":\"" + jsonutil::escape(native_error) + "\",\"kind\":\"" +
+                (parse_error_kind("{\"error\":\"" + jsonutil::escape(native_error) + "\"}") ==
+                         BackendErrKind::Auth
+                     ? "auth"
+                     : "backend") +
+                "\"}";
+            record_backend_error(response);
+            return response;
+        }
+        // Not implemented natively (Spotify import, Studio analysis, ...):
+        // run a disposable Python backend for this one command, then stop it.
+        const std::string response = run_one_shot_backend(cmd);
+        if (!response.empty())
+        {
+            if (response.find("\"error\"") != std::string::npos)
+                record_backend_error(response);
+            return response;
+        }
+        return "{\"error\":\"Python backend disabled\",\"kind\":\"backend\"}";
     }
     // A command can arrive while the main worker is still importing Python
     // (session restore does exactly this). Wait on the caller's thread rather
@@ -2140,6 +2247,10 @@ static std::string send_meta_command(const std::string &cmd)
 // background workers instead (they start a few seconds after main).
 static std::string send_background_command(const std::string &cmd)
 {
+    // No Python worker will ever become usable: let the native router answer
+    // (or fail fast) instead of sleeping for a worker that never starts.
+    if (!g_python_backend_enabled.load(std::memory_order_relaxed))
+        return send_command_on(g_backend, cmd);
     // Low-memory mode runs only the main worker; it is concurrent, so
     // speculative work can share it without blocking anything else.
     if (!g_optional_backends_enabled.load(std::memory_order_relaxed))
@@ -3081,6 +3192,67 @@ std::vector<std::pair<std::string, std::string>> backend_playlist_items(
     return parse_playlist_item_pairs(response);
 }
 
+SongAboutData backend_song_about(const std::string &video_id)
+{
+    SongAboutData out;
+    if (video_id.size() != 11)
+    {
+        out.error = "About is only available for YouTube tracks";
+        return out;
+    }
+    const std::string response = send_command("song_about " + video_id);
+    if (response.empty() || response.find("\"error\"") != std::string::npos)
+    {
+        out.error = json_get_string(response, "error");
+        if (out.error.empty())
+            out.error = "Couldn't load song details";
+        return out;
+    }
+    out.ok = true;
+    out.description = json_get_string(response, "description");
+    out.view_count = json_get_string(response, "viewCount");
+    out.publish_date = json_get_string(response, "publishDate");
+    out.category = json_get_string(response, "category");
+    out.likes = json_get_string(response, "likes");
+    for_each_json_object(response, "comments", [&](const std::string &obj) {
+        SongComment c;
+        c.author = json_get_string(obj, "author");
+        c.text = json_get_string(obj, "text");
+        c.likes = json_get_string(obj, "likes");
+        c.when = json_get_string(obj, "when");
+        if (!c.text.empty())
+            out.comments.push_back(std::move(c));
+    });
+    return out;
+}
+
+
+SongAboutData backend_song_extras(const std::string &video_id)
+{
+    SongAboutData out;
+    if (video_id.size() != 11)
+        return out;
+    const std::string extra = send_command("song_extras " + video_id);
+    if (extra.empty() || extra.find("\"error\"") != std::string::npos)
+        return out;
+    out.ok = true;
+    out.likes = json_get_string(extra, "likes");
+    out.upload_date = json_get_string(extra, "upload_date");
+    for_each_json_object(extra, "comments", [&](const std::string &obj) {
+        SongComment c;
+        c.id = json_get_string(obj, "id");
+        c.parent = json_get_string(obj, "parent");
+        c.author = json_get_string(obj, "author");
+        c.avatar = json_get_string(obj, "avatar");
+        c.text = json_get_string(obj, "text");
+        c.likes = json_get_string(obj, "likes");
+        c.when = json_get_string(obj, "when");
+        if (!c.text.empty())
+            out.comments.push_back(std::move(c));
+    });
+    return out;
+}
+
 static PodcastShow parse_podcast_show(const std::string &obj)
 {
     PodcastShow p;
@@ -3368,6 +3540,16 @@ bool fetch_artist(const std::string &browse_id, ArtistInfo &out)
         a.type = json_get_string(obj, "type");
         if (!a.browse_id.empty() && !a.title.empty())
             out.albums.push_back(std::move(a));
+    });
+
+    for_each_json_object(response, "related", [&](const std::string &obj) {
+        ArtistSummary a;
+        a.browse_id = json_get_string(obj, "browse_id");
+        a.name = json_get_string(obj, "name");
+        a.thumbnail_url = json_get_string(obj, "thumbnail_url");
+        a.subscribers = json_get_string(obj, "subscribers");
+        if (!a.browse_id.empty() && !a.name.empty())
+            out.related.push_back(std::move(a));
     });
 
     return !out.name.empty() || !out.songs.empty();
@@ -3914,7 +4096,8 @@ bool native_backend_enabled()
     return g_native_backend.load() != 0;
 }
 
-static bool native_handle_command(const std::string &cmd, std::string &out)
+static bool native_handle_command(const std::string &cmd, std::string &out,
+                                 std::string &error_out)
 {
     if (!native_backend_enabled() || !native::http_available())
         return false;
@@ -3927,54 +4110,72 @@ static bool native_handle_command(const std::string &cmd, std::string &out)
         std::string error;
         if (native::fetch_meta(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "search" && !arg.empty())
     {
         std::string error;
         if (native::search(arg, 20, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "album_search" && !arg.empty())
     {
         std::string error;
         if (native::search_albums(arg, 20, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "artist_search" && !arg.empty())
     {
         std::string error;
         if (native::search_artists(arg, 20, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "suggest")
     {
         std::string error;
         if (native::suggest(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "album" && !arg.empty())
     {
         std::string error;
         if (native::album(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "album_of" && arg.size() == 11)
     {
         std::string error;
         if (native::album_of(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "artist" && !arg.empty())
     {
         std::string error;
         if (native::artist(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "artist_of" && arg.size() == 11)
     {
         std::string error;
         if (native::artist_of(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "artist_songs")
     {
@@ -3998,12 +4199,16 @@ static bool native_handle_command(const std::string &cmd, std::string &out)
         std::string error;
         if (native::playlist(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "radio" && arg.size() == 11)
     {
         std::string error;
         if (native::radio(arg, 50, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "recommendations")
     {
@@ -4011,6 +4216,8 @@ static bool native_handle_command(const std::string &cmd, std::string &out)
         const int limit = arg.empty() ? 40 : std::atoi(arg.c_str());
         if (native::home(limit, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "home_more" && !arg.empty())
     {
@@ -4028,36 +4235,48 @@ static bool native_handle_command(const std::string &cmd, std::string &out)
         std::string error;
         if (native::search_all(arg, 20, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "library_playlists")
     {
         std::string error;
         if (native::library_playlists(out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "podcasts_library")
     {
         std::string error;
         if (native::podcasts_library(out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "podcasts_search" && !arg.empty())
     {
         std::string error;
         if (native::podcasts_search(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "podcast" && !arg.empty())
     {
         std::string error;
         if (native::podcast(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "episodes_later")
     {
         std::string error;
         if (native::episodes_later(out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "prefetch")
     {
@@ -4076,54 +4295,80 @@ static bool native_handle_command(const std::string &cmd, std::string &out)
         std::string error;
         if (!ids.empty() && native::prefetch_urls(ids, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "musicvideo" && arg.size() == 11)
     {
         std::string error;
         if (native::musicvideo(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "lyrics" && arg.size() == 11)
     {
         std::string error;
         if (native::lyrics(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
+    }
+    if (word == "song_about" && arg.size() == 11)
+    {
+        std::string error;
+        if (native::song_about(arg, out, error))
+            return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "rate_song")
     {
         std::string error;
         if (native::rate_song(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "create_playlist")
     {
         std::string error;
         if (native::create_playlist(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "delete_playlist")
     {
         std::string error;
         if (native::delete_playlist(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "edit_playlist")
     {
         std::string error;
         if (native::edit_playlist(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "add_playlist_items")
     {
         std::string error;
         if (native::add_playlist_items(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "remove_playlist_items")
     {
         std::string error;
         if (native::remove_playlist_items(arg, out, error))
             return true;
+        if (!error.empty())
+            error_out = error;
     }
     if (word == "play_video" || word == "play_video_fast" ||
         word == "play_video_fresh")
@@ -4177,6 +4422,10 @@ std::string fetch_stream_url_prefetch(const std::string &video_id)
 {
     if (is_local_media_id(video_id))
         return "";
+    // Without Python the prefetch worker does not exist; warm the URL on the
+    // native resolver instead so crossfade/gapless still gets a stream.
+    if (!g_python_backend_enabled.load(std::memory_order_relaxed))
+        return try_native_stream(video_id);
     std::string response = send_prefetch_command("play " + video_id);
     if (response.find("\"error\"") != std::string::npos)
         return "";
@@ -4839,6 +5088,11 @@ std::string sniff_audio_container_ext(const std::string &path, const std::string
 // ------------------ Backend/auth diagnostics ------------------
 bool backend_running()
 {
+    // With the Python backend disabled there is no process to check. Treat
+    // the native backend as "running" so the UI does not keep trying to start
+    // a backend that is intentionally off.
+    if (!g_python_backend_enabled.load(std::memory_order_relaxed))
+        return native_backend_enabled() && native::http_available();
 #ifdef P100_WINDOWS
     return g_backend.h_in_write != NULL && g_backend.pid != NULL &&
            !g_backend.dead.load();

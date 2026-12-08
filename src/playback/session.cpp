@@ -35,7 +35,6 @@ const char *playlist_source_name(PlaylistSource source)
     case PlaylistSource::PODCAST: return "podcast";
     case PlaylistSource::HISTORY: return "history";
     case PlaylistSource::STATS: return "stats";
-    case PlaylistSource::SMART: return "smart";
     case PlaylistSource::YOUTUBE_PLAYLIST: return "youtube_playlist";
     case PlaylistSource::STUDIO: return "studio";
     }
@@ -49,7 +48,7 @@ PlaylistSource playlist_source_from_name(const std::string &name)
                              PlaylistSource::LIKED, PlaylistSource::PLAYLIST,
                              PlaylistSource::ALBUM, PlaylistSource::ARTIST,
                              PlaylistSource::PODCAST, PlaylistSource::HISTORY,
-                             PlaylistSource::STATS, PlaylistSource::SMART,
+                             PlaylistSource::STATS,
                              PlaylistSource::YOUTUBE_PLAYLIST,
                              PlaylistSource::STUDIO})
     {
@@ -94,7 +93,7 @@ std::string session_json(const AppState &state, double position, int volume)
         << "\"position\":" << position << ","
         << "\"volume\":" << volume << ","
         << "\"playing\":" << (state.playing ? "true" : "false") << ","
-        << "\"search_query\":\"" << esc(state.search_buffer) << "\""
+        << "\"search_query\":\"\""
         << "}";
     return out.str();
 }

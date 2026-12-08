@@ -80,7 +80,9 @@ int main()
     check(restored.session_restore.position > 123.24 &&
               restored.session_restore.position < 123.26, "round-trip position");
     check(restored.session_restore.playing, "round-trip playing");
-    check(restored.session_restore.search_query == "search query", "round-trip search");
+    // Search is a transient view, not a place to return to: the query is not
+    // written to the session, so a restart lands on Home.
+    check(restored.session_restore.search_query.empty(), "search query not persisted");
     check(restored.album_browse_id == "ALB1", "round-trip album hint");
     check(restored.album_title == "Album", "round-trip album title");
     check(restored.artist_browse_id == "ART1", "round-trip artist hint");

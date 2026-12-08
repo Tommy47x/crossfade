@@ -12,11 +12,148 @@
 #include <SDL.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <cmath>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+std::vector<std::string> extract_urls(const std::string &text)
+{
+    std::vector<std::string> out;
+    for (const char *prefix : {"https://", "http://", "www."})
+    {
+        size_t pos = 0;
+        while ((pos = text.find(prefix, pos)) != std::string::npos)
+        {
+            size_t end = pos;
+            while (end < text.size() &&
+                   !std::isspace((unsigned char)text[end]) &&
+                   text[end] != ')' && text[end] != ']' && text[end] != '"' &&
+                   text[end] != '<' && text[end] != '>')
+                ++end;
+            std::string url = text.substr(pos, end - pos);
+            while (!url.empty() && (url.back() == '.' || url.back() == ','))
+                url.pop_back();
+            std::string norm = url;
+            for (char &ch : norm)
+                ch = (char)std::tolower((unsigned char)ch);
+            bool dup = false;
+            for (const std::string &seen : out)
+            {
+                std::string s2 = seen;
+                for (char &ch : s2)
+                    ch = (char)std::tolower((unsigned char)ch);
+                if (s2 == norm)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (url.size() > 6 && !dup)
+                out.push_back(url);
+            pos = end;
+        }
+    }
+    return out;
+}
+
+void ui_draw_text_links(const std::string &text)
+{
+    const std::vector<std::string> urls = extract_urls(text);
+    if (urls.empty())
+        return;
+    ImGui::Dummy(ImVec2(0.0f, ui_m().space_2));
+    ui_push_small();
+    ImGui::PushStyleColor(ImGuiCol_Text, ui_c().accent_text);
+    ImGui::PushStyleColor(ImGuiCol_TextLink, ui_c().accent_text);
+    for (size_t i = 0; i < urls.size(); ++i)
+    {
+        std::string open = urls[i];
+        if (open.rfind("www.", 0) == 0)
+            open = "https://" + open;
+        // Two identical links in one window would share an ImGui ID.
+        ImGui::PushID((int)i);
+        if (ImGui::TextLink(open.c_str()))
+            ui_open_external_url(open);
+        ImGui::PopID();
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::PopFont();
+}
+
+std::vector<std::string> split_artist_names(const std::string &artist)
+{
+    std::vector<std::string> out;
+    auto push = [&](size_t a, size_t b) {
+        while (a < b && std::isspace((unsigned char)artist[a]))
+            ++a;
+        while (b > a && std::isspace((unsigned char)artist[b - 1]))
+            --b;
+        if (b <= a)
+            return;
+        std::string name = artist.substr(a, b - a);
+        if (std::find(out.begin(), out.end(), name) == out.end())
+            out.push_back(std::move(name));
+    };
+    // Separators used by YouTube Music credits: commas/semicolons, " & ",
+    // "feat."/"ft."/"featuring", "with", and the " x " collab form. The
+    // spaces around "&" and "x" keep names like "Charli xcx" intact.
+    auto lower_at = [&](size_t i) {
+        return (char)std::tolower((unsigned char)artist[i]);
+    };
+    auto matches = [&](size_t i, const char *word) {
+        size_t n = std::strlen(word);
+        if (i + n > artist.size())
+            return false;
+        for (size_t k = 0; k < n; ++k)
+            if (lower_at(i + k) != word[k])
+                return false;
+        return true;
+    };
+    size_t start = 0;
+    for (size_t i = 0; i < artist.size(); ++i)
+    {
+        const char c = artist[i];
+        if (c == ',' || c == ';')
+        {
+            push(start, i);
+            start = i + 1;
+            continue;
+        }
+        auto at_word = [&](const char *word, size_t &skip) {
+            if (!matches(i, word))
+                return false;
+            const size_t end = i + std::strlen(word);
+            const bool left_ok = i > 0 && std::isspace((unsigned char)artist[i - 1]);
+            const bool right_ok = end < artist.size() &&
+                                  (std::isspace((unsigned char)artist[end]) ||
+                                   artist[end] == '.');
+            if (!left_ok || !right_ok)
+                return false;
+            skip = end;
+            return true;
+        };
+        size_t skip = 0;
+        if (at_word("&", skip) || at_word("x", skip) || at_word("with", skip) ||
+            at_word("feat.", skip) || at_word("feat", skip) || at_word("ft.", skip) ||
+            at_word("ft", skip) || at_word("featuring", skip))
+        {
+            push(start, i);
+            start = skip;
+            while (start < artist.size() &&
+                   (std::isspace((unsigned char)artist[start]) || artist[start] == '.'))
+                ++start;
+            i = start > 0 ? start - 1 : 0;
+        }
+    }
+    push(start, artist.size());
+    if (out.empty())
+        out.push_back(artist);
+    return out;
+}
 
 // Open a URL in the user's browser (song pages, links copied from a track).
 bool ui_open_external_url(const std::string &url)
@@ -183,9 +320,15 @@ void ui_go_back(AppState &state)
     else
         state.nav_forward.album_id.clear();
     if (state.current_tab == Tab::Artist)
+    {
         state.nav_forward.artist_id = state.artist_browse_id;
+        state.nav_forward.artist_name = state.artist_name;
+    }
     else
+    {
         state.nav_forward.artist_id.clear();
+        state.nav_forward.artist_name.clear();
+    }
     state.nav_forward_valid = true;
 
     if (state.current_tab == Tab::Album)
@@ -197,10 +340,21 @@ void ui_go_back(AppState &state)
     }
     else if (state.current_tab == Tab::Artist)
     {
-        state.current_tab = state.artist_return_tab;
-        state.current_playlist_source = state.artist_return_source;
-        if (state.current_tab == Tab::Playlists)
-            state.selected_playlist_index = state.artist_return_playlist_index;
+        if (!state.artist_back.empty())
+        {
+            // Drilled here from another artist: pop back to that page instead
+            // of leaving the artist view entirely.
+            const auto prev = state.artist_back.back();
+            state.artist_back.pop_back();
+            open_artist_view(state, prev.first, prev.second, false);
+        }
+        else
+        {
+            state.current_tab = state.artist_return_tab;
+            state.current_playlist_source = state.artist_return_source;
+            if (state.current_tab == Tab::Playlists)
+                state.selected_playlist_index = state.artist_return_playlist_index;
+        }
     }
     else if (state.current_tab == Tab::Queue)
     {
@@ -237,7 +391,7 @@ void ui_go_forward(AppState &state)
         break;
     case Tab::Artist:
         if (fwd.artist_id.empty() || fwd.artist_id != state.artist_browse_id)
-            open_artist_view(state, fwd.artist_id);
+            open_artist_view(state, fwd.artist_id, fwd.artist_name);
         else
             state.current_tab = Tab::Artist;
         break;
@@ -274,81 +428,6 @@ std::string local_track_url(const AppState &state, const std::string &id)
     return "";
 }
 
-void build_smart_view(AppState &state)
-{
-    ensure_local_tracks_loaded(state);
-    // Track metadata comes from the play log (title/artist/thumbnail per
-    // play event); play counts only know ids. Newest entry per id wins.
-    std::unordered_map<std::string, const PlayEvent *> meta;
-    meta.reserve(state.play_log.size());
-    for (const PlayEvent &ev : state.play_log)
-        meta.emplace(ev.id, &ev); // log is newest-first: first hit is newest
-
-    std::vector<Track> out;
-    if (state.smart_mode == 0)
-    {
-        // On Repeat: most-played tracks, all time, top 50.
-        std::vector<std::pair<int, const PlayEvent *>> ranked;
-        ranked.reserve(meta.size());
-        for (const auto &[id, ev] : meta)
-        {
-            int plays = 1;
-            auto it = state.play_counts.find(id);
-            if (it != state.play_counts.end() && it->second > 0)
-                plays = it->second;
-            ranked.emplace_back(plays, ev);
-        }
-        std::sort(ranked.begin(), ranked.end(),
-                  [](const auto &a, const auto &b) { return a.first > b.first; });
-        for (const auto &[plays, ev] : ranked)
-        {
-            if ((int)out.size() >= 50)
-                break;
-            Track t;
-            t.id = ev->id;
-            t.title = ev->title;
-            t.artist = ev->artist;
-            t.thumbnail_url = ev->thumbnail_url;
-            if (ev->id.rfind("local:", 0) == 0)
-            {
-                t.url = local_track_url(state, ev->id);
-                if (t.url.empty())
-                    continue; // local file no longer indexed
-            }
-            else
-                t.url = "https://www.youtube.com/watch?v=" + ev->id;
-            out.push_back(std::move(t));
-        }
-    }
-    else
-    {
-        // Recently Played: most recent distinct tracks, top 100.
-        std::unordered_set<std::string> seen;
-        for (const PlayEvent &ev : state.play_log)
-        {
-            if ((int)out.size() >= 100)
-                break;
-            if (!seen.insert(ev.id).second)
-                continue;
-            Track t;
-            t.id = ev.id;
-            t.title = ev.title;
-            t.artist = ev.artist;
-            t.thumbnail_url = ev.thumbnail_url;
-            if (ev.id.rfind("local:", 0) == 0)
-            {
-                t.url = local_track_url(state, ev.id);
-                if (t.url.empty())
-                    continue; // local file no longer indexed
-            }
-            else
-                t.url = "https://www.youtube.com/watch?v=" + ev.id;
-            out.push_back(std::move(t));
-        }
-    }
-    state.smart_view = std::make_shared<const std::vector<Track>>(std::move(out));
-}
-
 // ----------------------------------------------------------------------
 // Playlist source helper. Returns an immutable snapshot; network-fed
 // lists are shared_ptrs swapped atomically by worker threads, and
@@ -378,7 +457,6 @@ PlaylistSource playlist_source_for_tab(Tab tab)
     case Tab::Podcasts: return PlaylistSource::PODCAST;
     case Tab::Settings: return PlaylistSource::HOME;
     case Tab::YouTube: return PlaylistSource::YOUTUBE_PLAYLIST;
-    case Tab::Smart: return PlaylistSource::SMART;
     case Tab::Party: return PlaylistSource::HOME;
     case Tab::Studio: return PlaylistSource::STUDIO;
     }
@@ -422,10 +500,6 @@ TrackListPtr get_playlist(const AppState &state)
         return alias_of(state.playback_history);
     case PlaylistSource::STATS:
         return alias_of(state.stats.tracks);
-    case PlaylistSource::SMART:
-        if (state.smart_view)
-            return state.smart_view;
-        return alias_of(state.playback_history);
     default:
         return nullptr;
     }

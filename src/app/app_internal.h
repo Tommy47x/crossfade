@@ -159,6 +159,10 @@ extern bool g_video_follow_track;
 
 void show_notification(const std::string &title, const std::string &body,
                        const std::string &icon_path = "");
+#ifndef P100_WINDOWS
+// Stop the notification worker before libnotify is torn down.
+void stop_notifications();
+#endif
 
 // ---- Background workers (app_workers.cpp) ----
 void cover_sweep_worker(std::vector<Track> tracks);
@@ -188,7 +192,7 @@ void invalidate_home_fetch();
 void artist_search_and_update(const std::string &query, int expect_id);
 bool text_matches_query(const std::string &haystack, const std::string &needle);
 void merge_local_search_results(const std::string &query, SearchAllResult &results);
-void search_all_and_update(const std::string &query, int expect_id);
+void search_all_and_update(const std::string &query, int expect_id, bool prefetch);
 void search_category_and_update(const std::string &query, int category, int expect_id);
 void prefetch_hovered_track(const std::string &video_id);
 // "Prefetch the world": when enabled, warm the visible list on the background

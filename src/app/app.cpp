@@ -11,6 +11,8 @@
 #include <memory>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
 #include <queue>
 #include <map>
 #include <set>
@@ -40,6 +42,7 @@
 #include "local_audio.h"
 #include "crossfade.h"
 #include "ui.h"
+#include "ui_kbd.h"
 #include "ui_backdrop.h"
 #include "texture.h"
 #include "mpris.h"
@@ -59,6 +62,7 @@
 // ---- libnotify (Linux) / toast notifications (Windows) ----
 #ifndef P100_WINDOWS
 #include <libnotify/notify.h>
+#include <gio/gio.h>
 #else
 #include "notifications.h"
 #include <SDL_syswm.h>
@@ -71,6 +75,21 @@
 #endif
 
 // DLOG / DNOW live in app_internal.h so the split app modules share them.
+
+// SDL's modifier bits (KMOD_CTRL = 0xC0, KMOD_SHIFT = 0x3, ...) are not the
+// ShortcutMods bitmask the shortcut table and the keyboard-navigation layer
+// use (Ctrl = 1, Shift = 2, Alt = 4). Convert at the event boundary.
+static uint32_t shortcut_mods_from_sdl(SDL_Keymod mod)
+{
+    uint32_t out = 0;
+    if (mod & KMOD_CTRL)
+        out |= SHORTCUT_MOD_CTRL;
+    if (mod & KMOD_SHIFT)
+        out |= SHORTCUT_MOD_SHIFT;
+    if (mod & KMOD_ALT)
+        out |= SHORTCUT_MOD_ALT;
+    return out;
+}
 
 // ----------------------------------------------------------------------
 // Global state and player
@@ -287,6 +306,127 @@ std::chrono::steady_clock::time_point g_pending_restore_seek_deadline;
 // ----------------------------------------------------------------------
 // Notification helper
 // ----------------------------------------------------------------------
+#ifndef P100_WINDOWS
+namespace
+{
+struct NotifyRequest
+{
+    std::string title;
+    std::string body;
+    std::string icon;
+};
+
+std::mutex g_notify_mutex;
+std::condition_variable g_notify_cv;
+std::deque<NotifyRequest> g_notify_queue;
+bool g_notify_stop = false;
+bool g_notify_started = false;
+std::thread g_notify_thread;
+// Cache for the notification-daemon presence check (see below).
+std::atomic<long long> g_notify_checked_ms{-1};
+std::atomic<int> g_notify_present{-1};
+
+// True when something owns org.freedesktop.Notifications on the session bus.
+// A minimal window-manager setup (dwm + no notification daemon) has no owner,
+// and libnotify's show call then waits for D-Bus activation -- blocking the
+// caller for the full activation timeout on every track. Cache the answer and
+// re-check periodically so starting a daemon later just works.
+bool notification_daemon_present()
+{
+    const long long now =
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    const long long last = g_notify_checked_ms.load(std::memory_order_relaxed);
+    const int cached = g_notify_present.load(std::memory_order_relaxed);
+    const long long ttl = cached == 1 ? 60000 : 30000;
+    if (last >= 0 && now - last < ttl)
+        return cached == 1;
+
+    bool has = false;
+    GError *error = nullptr;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &error);
+    if (bus)
+    {
+        GVariant *reply = g_dbus_connection_call_sync(
+            bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "NameHasOwner",
+            g_variant_new("(s)", "org.freedesktop.Notifications"),
+            G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &error);
+        if (reply)
+        {
+            gboolean owned = FALSE;
+            g_variant_get(reply, "(b)", &owned);
+            has = owned != FALSE;
+            g_variant_unref(reply);
+        }
+        g_object_unref(bus);
+    }
+    if (error)
+        g_error_free(error);
+    g_notify_present.store(has ? 1 : 0, std::memory_order_relaxed);
+    g_notify_checked_ms.store(now, std::memory_order_relaxed);
+    return has;
+}
+
+// Every toast is shown here, never on the UI thread: a slow or missing daemon
+// must not stall the main loop (which is what made track changes hang).
+void notification_worker()
+{
+    NotifyNotification *n = nullptr;
+    for (;;)
+    {
+        NotifyRequest req;
+        {
+            std::unique_lock<std::mutex> lock(g_notify_mutex);
+            g_notify_cv.wait(lock, [] { return g_notify_stop || !g_notify_queue.empty(); });
+            if (g_notify_queue.empty())
+                break; // stop requested
+            req = std::move(g_notify_queue.front());
+            g_notify_queue.pop_front();
+        }
+        if (!notification_daemon_present())
+            continue;
+
+        const char *icon = req.icon.empty() ? nullptr : req.icon.c_str();
+        if (!n)
+            n = notify_notification_new(req.title.c_str(), req.body.c_str(), icon);
+        else
+            notify_notification_update(n, req.title.c_str(), req.body.c_str(), icon);
+        notify_notification_set_timeout(
+            n, (int)(tunable("ui.notification_timeout_sec") * 1000.0f));
+
+        GError *error = nullptr;
+        if (!notify_notification_show(n, &error))
+        {
+            if (error && strstr(error->message, "MaxNotificationsExceeded") == nullptr)
+                fprintf(stderr, "Notification error: %s\n", error->message);
+            if (error)
+                g_error_free(error);
+            // The service may have vanished between the check and the call;
+            // forget the cached "present" so the next toast re-checks instead
+            // of blocking on a dead daemon.
+            g_notify_checked_ms.store(-1, std::memory_order_relaxed);
+        }
+    }
+    if (n)
+        g_object_unref(n);
+}
+} // namespace
+
+void stop_notifications()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_notify_mutex);
+        g_notify_stop = true;
+        g_notify_queue.clear();
+    }
+    g_notify_cv.notify_all();
+    if (g_notify_thread.joinable())
+        g_notify_thread.join();
+}
+#endif
+
 void show_notification(const std::string &title, const std::string &body, const std::string &icon_path)
 {
     if (!notify_init_done || !g_state.settings.show_notifications)
@@ -301,30 +441,19 @@ void show_notification(const std::string &title, const std::string &body, const 
     toast.image = icon_path;
     win_notify::show(toast);
 #else
-    static NotifyNotification *n = nullptr;
-    if (!n)
+    // Queue and return immediately; the worker owns libnotify and checks for a
+    // notification daemon before touching D-Bus.
     {
-        n = notify_notification_new(title.c_str(), body.c_str(),
-                                    icon_path.empty() ? nullptr : icon_path.c_str());
-        notify_notification_set_timeout(n, (int)(tunable("ui.notification_timeout_sec") * 1000.0f));
-    }
-    else
-    {
-        notify_notification_update(n, title.c_str(), body.c_str(),
-                                   icon_path.empty() ? nullptr : icon_path.c_str());
-        notify_notification_set_timeout(n, (int)(tunable("ui.notification_timeout_sec") * 1000.0f));
-    }
-
-    GError *error = nullptr;
-    if (!notify_notification_show(n, &error))
-    {
-        if (error && strstr(error->message, "MaxNotificationsExceeded") == nullptr)
+        std::lock_guard<std::mutex> lock(g_notify_mutex);
+        if (!g_notify_started)
         {
-            fprintf(stderr, "Notification error: %s\n", error->message);
+            g_notify_started = true;
+            g_notify_thread = std::thread(notification_worker);
         }
-        if (error)
-            g_error_free(error);
+        if (g_notify_queue.size() < 16)
+            g_notify_queue.push_back({title, body, icon_path});
     }
+    g_notify_cv.notify_one();
 #endif
 }
 
@@ -451,7 +580,6 @@ static const char *tab_name(Tab t)
     case Tab::Podcasts: return "Podcasts";
     case Tab::Settings: return "Settings";
     case Tab::YouTube: return "YouTube";
-    case Tab::Smart: return "Smart";
     case Tab::Party: return "Party";
     case Tab::Studio: return "Studio";
     }
@@ -641,6 +769,136 @@ static void apply_window_chrome(SDL_Window *window)
 }
 #endif
 
+// "Accent follows the cover": drive g_accent from the playing track's
+// dominant colour, lifted the same way the ambient backdrop lifts it so the
+// two always agree. Runs once a frame; only re-derives the palette when the
+// sampled colour actually changes. Falls back to the normal accent when the
+// option is off, the track is paused, or the cover has no usable colour.
+static void apply_cover_accent(AppState &state)
+{
+    static bool s_active = false;
+    static ImVec4 s_shown(-1.0f, -1.0f, -1.0f, 1.0f);
+    static bool s_have_shown = false;
+    static ImVec4 s_default(110.0f / 255.0f, 178.0f / 255.0f, 1.0f, 1.0f);
+    static bool s_default_valid = false;
+
+    auto diff = [](const ImVec4 &a, const ImVec4 &b) {
+        return std::max({std::fabs(a.x - b.x), std::fabs(a.y - b.y),
+                         std::fabs(a.z - b.z)});
+    };
+
+    ImVec4 target;
+    bool have = false;
+    if (state.settings.accent_from_cover && state.playing &&
+        !state.current_thumbnail_url.empty())
+    {
+        const TextureColor cover = texture_dominant_color(state.current_thumbnail_url);
+        if (cover.ready && cover.valid)
+        {
+            target = ImVec4(cover.r, cover.g, cover.b, 1.0f);
+            have = true;
+        }
+        // During an automatic crossfade the incoming cover is already
+        // published, so blending the two dominant colours over the same
+        // 34-66% window as the backdrop keeps the accent moving with the
+        // audio instead of snapping at the hand-off.
+        if (have && state.crossfade_active && state.crossfade_seconds > 0.15f &&
+            !state.crossfade_from_track.thumbnail_url.empty())
+        {
+            const TextureColor from =
+                texture_dominant_color(state.crossfade_from_track.thumbnail_url);
+            if (from.ready && from.valid)
+            {
+                float t = (state.crossfade_progress - 0.34f) / 0.32f;
+                t = std::max(0.0f, std::min(1.0f, t));
+                t = t * t * (3.0f - 2.0f * t); // smoothstep
+                target.x = from.r + (cover.r - from.r) * t;
+                target.y = from.g + (cover.g - from.g) * t;
+                target.z = from.b + (cover.b - from.b) * t;
+            }
+        }
+    }
+    // We own the accent while a cover drives it *and* while it glides back
+    // to the configured colour, so pausing/stopping no longer snaps.
+    if (!have && !s_active)
+        return;
+
+    if (!have)
+    {
+        if (!s_default_valid)
+        {
+            s_default = accent_default_color(state.settings);
+            s_default_valid = true;
+        }
+        else if (s_have_shown && diff(g_accent, s_shown) > 0.01f &&
+                 diff(g_accent, s_default) > 0.01f)
+        {
+            // Settings/nightly roll changed the accent while we were
+            // returning; adopt it instead of dragging the UI back.
+            s_default = g_accent;
+            s_shown = g_accent;
+        }
+        target = s_default;
+    }
+    else
+    {
+        s_default_valid = false;
+
+        // Lift dark artwork toward a usable highlight, matching ui_backdrop.cpp's
+        // glow_tint(). Greyscale covers are already rejected by `valid`.
+        const float peak = std::max({target.x, target.y, target.z});
+        if (peak > 0.001f && peak < 0.76f)
+        {
+            const float k = 0.76f / peak;
+            target.x = std::min(1.0f, target.x * k);
+            target.y = std::min(1.0f, target.y * k);
+            target.z = std::min(1.0f, target.z * k);
+        }
+    }
+
+    // Glide instead of snapping: a track change (or a crossfade hand-off)
+    // used to recolour the whole UI in one frame, which read as a flash.
+    if (!s_active || !s_have_shown)
+    {
+        // First cover: start from the current accent so the entrance is a
+        // fade too, not a jump.
+        s_shown = g_accent;
+        s_have_shown = true;
+    }
+    s_active = true;
+    float dt = ImGui::GetIO().DeltaTime;
+    if (!(dt > 0.0f) || dt > 0.1f)
+        dt = 1.0f / 60.0f;
+    const float k = 1.0f - std::exp(-dt * 3.2f); // ~0.7 s to settle
+    ImVec4 next(s_shown.x + (target.x - s_shown.x) * k,
+                s_shown.y + (target.y - s_shown.y) * k,
+                s_shown.z + (target.z - s_shown.z) * k, 1.0f);
+    const float dist = std::max({std::fabs(next.x - target.x),
+                                 std::fabs(next.y - target.y),
+                                 std::fabs(next.z - target.z)});
+    const bool settled = dist < 0.004f;
+    if (settled)
+        next = target;
+    else
+    {
+        ui_anim_request();
+        state.repaint_requested = true;
+    }
+    s_shown = next;
+    accent_set_base(next);
+    ui_theme_refresh_accent();
+
+    if (!have && settled)
+    {
+        // Landed exactly on the configured accent; hand control back so the
+        // 60 s refresh and the settings picker own it again.
+        s_active = false;
+        s_have_shown = false;
+        s_default_valid = false;
+        state.repaint_requested = true;
+    }
+}
+
 int app_run(int argc, char **argv)
 {
     bool autoplay_last = false;
@@ -755,6 +1013,7 @@ int app_run(int argc, char **argv)
     set_ytdl_browser(g_state.settings.ytdl_browser);
     set_auth_mode(g_state.settings.auth_mode);
     set_warm_stream_resolver(g_state.settings.warm_stream_resolver);
+    set_python_backend_enabled(g_state.settings.python_backend_enabled);
     const int warm_keep = std::max(0, std::min(2, g_state.settings.warm_start_mode));
     const bool defer_backend = start_hidden && warm_keep == 2;
     set_backend_deferred(defer_backend);
@@ -1045,6 +1304,10 @@ int app_run(int argc, char **argv)
     {
         const auto &r = g_state.session_restore;
         g_state.current_playlist_source = playlist_source_from_name(r.source);
+        // A search is a transient view, not a place to return to: always land
+        // on Home instead of replaying the last query.
+        if (g_state.current_playlist_source == PlaylistSource::SEARCH)
+            g_state.current_playlist_source = PlaylistSource::HOME;
     if (g_state.current_playlist_source == PlaylistSource::PLAYLIST && !r.playlist_name.empty())
     {
         for (int i = 0; i < (int)g_state.playlists.size(); ++i)
@@ -1054,8 +1317,7 @@ int app_run(int argc, char **argv)
                 break;
             }
     }
-        if (!r.search_query.empty())
-            strncpy(g_state.search_buffer, r.search_query.c_str(), sizeof(g_state.search_buffer) - 1);
+        g_state.search_buffer[0] = '\0';
         g_state.current_title = r.track_title;
         g_state.current_artist = r.track_artist;
         g_state.current_thumbnail_url = r.track_thumbnail;
@@ -1390,17 +1652,18 @@ int app_run(int argc, char **argv)
                 // has keyboard focus (e.g. Play), which was an unwanted side
                 // effect when leaving the takeover. Text fields and shortcut
                 // rebinding keep priority over the shortcut.
-                if (event.type == SDL_KEYDOWN && !event.key.repeat &&
+                if (event.type == SDL_KEYDOWN &&
                     g_state.rebind_shortcut_id.empty() &&
-                    !ImGui::GetIO().WantTextInput)
+                    !ImGui::GetIO().WantTextInput && !g_state.search_editing)
                 {
                     const SDL_Keymod mod = (SDL_Keymod)event.key.keysym.mod;
-                    const uint32_t mods =
-                        (uint32_t)(mod & (KMOD_CTRL | KMOD_SHIFT | KMOD_ALT));
+                    const uint32_t mods = shortcut_mods_from_sdl(mod);
                     const int key = (int)event.key.keysym.sym;
-                    if (shortcut_matches("immersive_lyrics", key, mods) ||
-                        (key == SDLK_KP_ENTER &&
-                         shortcut_matches("immersive_lyrics", SDLK_RETURN, mods)))
+                    if (!event.key.repeat &&
+                        (shortcut_matches("immersive_lyrics", key, mods) ||
+                         (key == SDLK_KP_ENTER &&
+                          shortcut_matches("immersive_lyrics", SDLK_RETURN, mods))) &&
+                        !ui_kbd::has_focus())
                     {
                         static Uint32 s_last_toggle = 0;
                         const Uint32 now = SDL_GetTicks();
@@ -1409,6 +1672,15 @@ int app_run(int argc, char **argv)
                             s_last_toggle = now;
                             ui_toggle_immersive_lyrics(g_state);
                         }
+                        continue;
+                    }
+                    // Navigation keys are swallowed here so ImGui's own nav
+                    // never sees a Tab/Enter that we already acted on.
+                    const bool kbd_consumed =
+                        ui_kbd::handle_key(g_state, key, mods, event.key.repeat);
+                    if (kbd_consumed)
+                    {
+                        g_state.repaint_requested = true;
                         continue;
                     }
                 }
@@ -1484,6 +1756,7 @@ int app_run(int argc, char **argv)
                     // A click means the user is taking control; stop any
                     // momentum so the clicked target doesn't drift away.
                     reset_pointer_gestures();
+                    ui_kbd::cancel_hints();
                 }
                 if (event.type == SDL_FINGERDOWN ||
                     event.type == SDL_FINGERMOTION ||
@@ -1495,8 +1768,7 @@ int app_run(int argc, char **argv)
                 {
                     const SDL_Keymod mod = (SDL_Keymod)event.key.keysym.mod;
                     const SDL_Keycode key = event.key.keysym.sym;
-                    const uint32_t mods =
-                        (uint32_t)(mod & (KMOD_CTRL | KMOD_SHIFT | KMOD_ALT));
+                    const uint32_t mods = shortcut_mods_from_sdl(mod);
                     auto hit = [&](const char *id) { return shortcut_matches(id, (int)key, mods); };
 
                     // Settings -> Shortcuts capture: the next key becomes the
@@ -1518,7 +1790,7 @@ int app_run(int argc, char **argv)
                         }
                         g_state.repaint_requested = true;
                     }
-                    else if (hit("back"))
+                    else if (hit("back") && !ui_kbd::popup_open())
                     {
                         if (g_state.video_theater)
                             g_state.video_theater = false;
@@ -1534,7 +1806,8 @@ int app_run(int argc, char **argv)
                                  g_state.current_tab != Tab::Artist &&
                                  g_state.current_tab != Tab::Queue &&
                                  g_state.current_tab != Tab::Settings &&
-                                 (g_state.search_buffer[0] || g_state.local_search_active ||
+                                 (g_state.search_buffer[0] || g_state.search_draft[0] ||
+                                  g_state.local_search_active ||
                                   g_state.artist_search_active))
                             ui_reset_search(g_state);
                         else
@@ -1560,6 +1833,11 @@ int app_run(int argc, char **argv)
                         }
                         g_state.repaint_requested = true;
                     }
+                    else if (hit("immersive_lyrics_alt") && !event.key.repeat)
+                    {
+                        ui_toggle_immersive_lyrics(g_state);
+                        g_state.repaint_requested = true;
+                    }
                     else if (hit("toggle_video") && !event.key.repeat)
                     {
                         g_state.video_toggle_requested = true;
@@ -1573,6 +1851,7 @@ int app_run(int argc, char **argv)
                     else if (hit("toggle_sidebar"))
                     {
                         g_state.sidebar_collapsed = !g_state.sidebar_collapsed;
+                        g_state.sidebar_force_expanded = !g_state.sidebar_collapsed;
                         g_state.repaint_requested = true;
                     }
                     else if (hit("queue"))
@@ -1896,9 +2175,9 @@ int app_run(int argc, char **argv)
                 }
             }
 
-            // Derived stats are refreshed for other pages (radio seeds, Smart
-            // lists), but never while the Stats page is open: a new play must
-            // not replay its entrance animation under the user.
+            // Derived stats are refreshed for other pages (radio seeds), but
+            // never while the Stats page is open: a new play must not replay
+            // its entrance animation under the user.
             if (g_state.stats_dirty && g_state.current_tab != Tab::Stats)
                 rebuild_stats(g_state);
 
@@ -2300,8 +2579,10 @@ int app_run(int argc, char **argv)
                 g_state.search_dirty = false;
                 std::string query = g_state.queued_search;
                 int expect_id = g_state.search_id;
+                const bool prefetch = g_state.queued_search_prefetch;
+                g_state.search_worker_id.store(expect_id);
                 g_state.search_worker_active.store(true);
-                tasks::spawn("search", [query, expect_id]() {
+                tasks::spawn("search", [query, expect_id, prefetch]() {
                     // Reset on scope exit so a thrown/early-returning worker
                     // can never wedge the coalescing gate shut.
                     struct Release
@@ -2312,7 +2593,7 @@ int app_run(int argc, char **argv)
                             g_state.repaint_requested = true;
                         }
                     } release;
-                    search_all_and_update(query, expect_id);
+                    search_all_and_update(query, expect_id, prefetch);
                 });
             }
 
@@ -2384,6 +2665,25 @@ int app_run(int argc, char **argv)
             // "Prefetch the world": warm the whole visible list, not just the
             // hovered row, on the background meta channel.
             prefetch_visible_list_if_aggressive();
+            if (g_state.backend_restart_requested)
+            {
+                // Settings toggled the Python backend. Tear the helper
+                // processes down (or bring them back) without touching the UI
+                // thread; start_backend() spawns nothing when it is off.
+                g_state.backend_restart_requested = false;
+                cancel_backend_startup();
+                if (backend_boot_thread.joinable())
+                    backend_boot_thread.join();
+                stop_backend();
+                set_python_backend_enabled(g_state.settings.python_backend_enabled);
+                set_optional_backends_enabled(!g_state.settings.low_memory_mode);
+                const bool started = start_backend();
+                backend_boot_state.store(started ? 1 : -1, std::memory_order_release);
+                backend_boot_reported = false;
+                take_backend_error();
+                g_state.set_backend_status(BackendError{});
+                g_state.repaint_requested = true;
+            }
             if (g_state.auth_refresh_requested)
             {
                 g_state.auth_refresh_requested = false;
@@ -2849,6 +3149,7 @@ int app_run(int argc, char **argv)
             smooth_scroll_begin_frame(); // capture & zero io.MouseWheel BEFORE NewFrame consumes it
             ui_popup_blur_reset();       // popups re-register while this frame is built
             ImGui::NewFrame();           // now sees io.MouseWheel == 0 → no default scroll
+            ui_kbd::frame_begin(g_state);
 
             process_texture_queue();
             playlist_export_poll(g_state);
@@ -2890,12 +3191,21 @@ int app_run(int argc, char **argv)
             }
 
             ui_backdrop_update(g_state);
+            apply_cover_accent(g_state);
             ui_backdrop_draw();
 
+            ui_kbd::scope_begin("sidebar");
             draw_sidebar(g_state);
+            ui_kbd::scope_end();
+            ui_kbd::scope_begin("header");
             draw_content_header(g_state);
+            ui_kbd::scope_end();
+            ui_kbd::scope_begin("content");
             draw_main_ui(g_state, *g_player);
+            ui_kbd::scope_end();
+            ui_kbd::scope_begin("bottom");
             draw_bottom_bar(g_state, *g_player);
+            ui_kbd::scope_end();
             draw_party_chip(g_state);
             // Top-most interactive surface of the frame (must be submitted
             // after the other windows): the search typeahead dropdown.
@@ -2914,6 +3224,9 @@ int app_run(int argc, char **argv)
             // surface. The modal already blocks clicks to everything behind it.
             draw_party_fullscreen(g_state);
             draw_lyrics_immersive(g_state, *g_player);
+            draw_song_about(g_state);
+            ui_kbd::draw_palette(g_state);
+            ui_kbd::draw_overlay();
 
             if (show_demo)
             {
@@ -2944,6 +3257,20 @@ int app_run(int argc, char **argv)
                     }
                     ImGui::Text("%-16s %s", shortcut_label(d.id).c_str(), d.label);
                 }
+                ImGui::Spacing();
+                ImGui::TextColored(ui_c().text_muted, "Vim navigation (enable in Settings -> Shortcuts)");
+                ImGui::Text("j / k            Next / previous item");
+                ImGui::Text("h / l            Left / right (l opens lyrics on a list)");
+                ImGui::Text("Enter            Play / open the focused item");
+                ImGui::Text("gg / G           First / last");
+                ImGui::Text("Ctrl+d / Ctrl+u  Half page down / up");
+                ImGui::Text("Tab / Shift+Tab  Sidebar / content / bottom bar");
+                ImGui::Text("Ctrl+1..9        Jump to a sidebar tab");
+                ImGui::Text("f                Hints (type the label over a control)");
+                ImGui::Text(":                Command palette");
+                ImGui::Text("Shift+V          Visual selection (j/k, Esc)");
+                ImGui::Text("Shift+J / K      Move a queue/playlist row");
+                ImGui::Text("h / l            Adjust a focused slider");
                 ImGui::Spacing();
                 ImGui::TextColored(ui_c().text_muted, "Studio (in the Studio tab)");
                 ImGui::Text("C                Add cue at playhead");
@@ -2983,6 +3310,7 @@ int app_run(int argc, char **argv)
                 }
             }
 
+            ui_kbd::frame_end(g_state);
             ImGui::Render();
             glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);
             glClearColor(ui_c().bg.x, ui_c().bg.y, ui_c().bg.z, 1.0f);
@@ -3127,6 +3455,7 @@ int app_run(int argc, char **argv)
 #ifdef P100_WINDOWS
     win_notify::shutdown();
 #else
+    stop_notifications();
     if (notify_init_done)
         notify_uninit();
 #endif

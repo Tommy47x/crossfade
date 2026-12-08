@@ -3,6 +3,7 @@
 #include "tasks.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ytdlp.h"
 #include "paths.h"
@@ -406,6 +407,7 @@ bool podcast_grid(AppState &state, const std::vector<PodcastShow> &shows,
     const float card_h = card_w + m.space_3 + title_h + m.space_1 + meta_h + m.space_2;
     const float row_pitch = card_h + m.card_gap;
     const ImVec2 origin = ImGui::GetCursorScreenPos();
+    auto kbd_grid = ui_kbd::list_begin(scope, (int)shows.size(), row_pitch, cols);
     PodcastAnim anim{now, start};
     bool any = false;
     for (int i = 0; i < (int)shows.size(); ++i)
@@ -421,7 +423,7 @@ bool podcast_grid(AppState &state, const std::vector<PodcastShow> &shows,
         MediaCardResult r = ui_media_card("##podcast_show", show.title,
                                           show.author.empty() ? "Podcast" : show.author,
                                           show.thumbnail_url, card_w, card_w, false,
-                                          false, t);
+                                          false, t, i);
         ImGui::PopID();
         if (r.clicked || r.double_clicked)
         {
@@ -674,6 +676,9 @@ void draw_podcasts_panel(AppState &state)
             if (gate > reveal)
                 reveal = gate;
         }
+        auto kbd_episodes = ui_kbd::list_begin(
+            "podcast_episodes", (int)state.podcast_tracks.size(),
+            ui_track_row_pitch(ui_elem("list_thumb", 52.0f)), 1);
         for (int i = 0; i < (int)state.podcast_tracks.size(); ++i)
         {
             TrackRowOptions opt;
@@ -773,6 +778,9 @@ void draw_podcasts_panel(AppState &state)
             if (gate > reveal)
                 reveal = gate;
         }
+        auto kbd_later = ui_kbd::list_begin("podcast_later_tracks",
+                                            (int)tracks.size(),
+                                            ui_track_row_pitch(ui_elem("list_thumb", 52.0f)), 1);
         for (int i = 0; i < (int)tracks.size(); ++i)
         {
             TrackRowOptions opt;

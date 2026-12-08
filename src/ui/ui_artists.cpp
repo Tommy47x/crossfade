@@ -4,11 +4,16 @@
 #include "texture.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ui_notify.h"
 #include <thread>
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <mutex>
 
 // The Saved Artists tab mirrors the Radio/Stats motion design: one start
 // stamp drives a header fade, a staggered spring-settle on each card and
@@ -117,6 +122,16 @@ static void apply_artist(AppState &state, const ArtistInfo &artist)
         album.year = a.year;
         album.thumbnail_url = a.thumbnail_url;
         state.artist_albums.push_back(std::move(album));
+    }
+    state.artist_related.clear();
+    for (const auto &r : artist.related)
+    {
+        SavedArtist a;
+        a.browse_id = r.browse_id;
+        a.name = r.name;
+        a.thumbnail_url = r.thumbnail_url;
+        a.subscribers = r.subscribers;
+        state.artist_related.push_back(std::move(a));
     }
 }
 
@@ -290,8 +305,8 @@ static void load_more_artist_songs(AppState &state, const std::string &artist_id
     }
 }
 
-void open_artist_view(AppState &state, const std::string &browse_id,
-                      const std::string &display_name)
+void open_artist_view(AppState &state, std::string browse_id,
+                      std::string display_name, bool record_back)
 {
     if (browse_id.empty())
         return;
@@ -302,13 +317,34 @@ void open_artist_view(AppState &state, const std::string &browse_id,
         if (state.current_tab == Tab::Artist && state.artist_browse_id == browse_id)
             return;
 
-        ui_invalidate_forward(state);
-        state.artist_return_tab = state.current_tab;
-        state.artist_return_source = state.current_playlist_source;
-        if (state.artist_return_source == PlaylistSource::PLAYLIST)
-            state.artist_return_playlist_index = state.selected_playlist_index;
-        else
-            state.artist_return_playlist_index = -1;
+        // Back-navigation reopens the artist ui_go_back() just snapshotted
+        // into nav_forward, so that forward target must survive this call.
+        if (record_back)
+            ui_invalidate_forward(state);
+        const bool from_artist = state.current_tab == Tab::Artist;
+        if (record_back && from_artist && !state.artist_browse_id.empty() &&
+            state.artist_browse_id != browse_id &&
+            (state.artist_back.empty() ||
+             state.artist_back.back().first != state.artist_browse_id))
+        {
+            // "Fans also like" drill-down: remember the page we are leaving so
+            // Back can return to it. The actors passed by the caller may alias
+            // artist_related, which is cleared below, hence the copies.
+            state.artist_back.emplace_back(state.artist_browse_id,
+                                           state.artist_name);
+        }
+        if (!from_artist)
+        {
+            // A fresh artist chain starts outside the artist view; the old
+            // return tab (and any drill-down entries) no longer apply.
+            state.artist_back.clear();
+            state.artist_return_tab = state.current_tab;
+            state.artist_return_source = state.current_playlist_source;
+            if (state.artist_return_source == PlaylistSource::PLAYLIST)
+                state.artist_return_playlist_index = state.selected_playlist_index;
+            else
+                state.artist_return_playlist_index = -1;
+        }
 
         state.artist_browse_id = browse_id;
         state.artist_name = display_name;
@@ -318,6 +354,7 @@ void open_artist_view(AppState &state, const std::string &browse_id,
         state.artist_thumbnail_url.clear();
         state.artist_songs.clear();
         state.artist_albums.clear();
+        state.artist_related.clear();
         state.artist_songs_browse_id.clear();
         state.artist_songs_offset = 0;
         state.artist_songs_has_more = false;
@@ -376,6 +413,7 @@ void open_artist_from_track(AppState &state, const Track &track)
         state.artist_thumbnail_url = track.thumbnail_url;
         state.artist_songs.clear();
         state.artist_albums.clear();
+        state.artist_related.clear();
         state.artist_songs_browse_id.clear();
         state.artist_songs_offset = 0;
         state.artist_songs_has_more = false;
@@ -458,6 +496,73 @@ void open_artist_from_track(AppState &state, const Track &track)
     });
 }
 
+namespace
+{
+std::mutex g_artist_open_mutex;
+std::string g_artist_open_id;
+std::string g_artist_open_name;
+} // namespace
+
+void open_artist_by_name(AppState &state, const std::string &name,
+                         const std::string &fallback_id)
+{
+    if (name.empty())
+        return;
+    if (!fallback_id.empty())
+    {
+        open_artist_view(state, fallback_id, name);
+        return;
+    }
+    tasks::spawn("artist-lookup", [&state, name]() {
+        const std::vector<ArtistSummary> results = fetch_artist_search(name);
+        auto lower = [](std::string s) {
+            for (char &c : s)
+                c = (char)std::tolower((unsigned char)c);
+            return s;
+        };
+        const std::string want = lower(name);
+        std::string id, display;
+        for (const ArtistSummary &a : results)
+        {
+            if (lower(a.name) == want)
+            {
+                id = a.browse_id;
+                display = a.name;
+                break;
+            }
+        }
+        if (id.empty() && !results.empty())
+        {
+            id = results.front().browse_id;
+            display = results.front().name;
+        }
+        if (id.empty())
+        {
+            ui_notify(UiNotifyType::Warning, "Artist not found", name, 5.0f);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_artist_open_mutex);
+            g_artist_open_id = id;
+            g_artist_open_name = display;
+        }
+        state.repaint_requested = true;
+    });
+}
+
+void ui_artist_open_tick(AppState &state)
+{
+    std::string id, name;
+    {
+        std::lock_guard<std::mutex> lock(g_artist_open_mutex);
+        if (g_artist_open_id.empty())
+            return;
+        id.swap(g_artist_open_id);
+        name.swap(g_artist_open_name);
+    }
+    open_artist_view(state, id, name);
+}
+
 void close_artist_view(AppState &state)
 {
     Tab ret = state.artist_return_tab;
@@ -519,9 +624,78 @@ static void refresh_saved_artist_metadata(AppState &state)
     }
 }
 
-void draw_artists_panel(AppState &state)
+// Listening snapshot for the Artists tab: total scrobbles, library size and a
+// 14-day play graph, reusing the play log the Stats page already aggregates.
+static void draw_listening_card(AppState &state)
 {
     const UiMetrics &m = ui_m();
+    const float ls = m.layout_scale;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float w = ImGui::GetContentRegionAvail().x;
+    const float h = 118.0f * ls;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const ImVec2 p1(p.x + w, p.y + h);
+    dl->AddRectFilled(p, p1,
+                      ui_overlay_u32(state.settings.day_mode ? 0.03f : 0.045f),
+                      m.radius_md);
+    dl->AddRect(p, p1, ui_border_u32(), m.radius_md, 0, 1.0f);
+
+    ui_push_micro();
+    dl->AddText(g_ui_fonts.body, 16.0f * m.text_scale, ImVec2(p.x + m.space_4, p.y + m.space_3),
+                ui_text_muted_u32(), "SCROBBLES");
+    ImGui::PopFont();
+
+    char total[32];
+    std::snprintf(total, sizeof(total), "%d", state.stats.total_plays);
+    dl->AddText(g_ui_fonts.semibold, 32.0f * m.text_scale,
+                ImVec2(p.x + m.space_4, p.y + m.space_3 + 18.0f * m.text_scale),
+                ui_text_u32(), total);
+
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "%d songs  ·  %d artists  ·  %d day streak",
+                  state.stats.unique_songs, state.stats.unique_artists,
+                  state.stats.streak_days);
+    ui_push_small();
+    dl->AddText(g_ui_fonts.body, 15.0f * m.text_scale,
+                ImVec2(p.x + m.space_4, p1.y - m.space_4 - 16.0f * m.text_scale),
+                ui_text_dim_u32(), detail);
+    ImGui::PopFont();
+
+    // 14-day bars.
+    int daily[14] = {0};
+    const int64_t today = (int64_t)time(nullptr) / 86400;
+    for (const PlayEvent &ev : state.play_log)
+    {
+        const int back = (int)(today - ev.ts / 86400);
+        if (back >= 0 && back < 14)
+            daily[13 - back]++;
+    }
+    int peak = 1;
+    for (int v : daily)
+        peak = std::max(peak, v);
+    const float chart_x = p.x + std::max(210.0f * ls, w * 0.38f);
+    const float chart_r = p1.x - m.space_4;
+    const float chart_w = std::max(60.0f, chart_r - chart_x);
+    const float bar_gap = 3.0f * ls;
+    const float bar_w = std::max(2.0f, (chart_w - bar_gap * 13.0f) / 14.0f);
+    const float base_y = p1.y - m.space_4 - 4.0f * ls;
+    const float max_h = h - m.space_3 * 2.0f - 8.0f * ls;
+    for (int i = 0; i < 14; ++i)
+    {
+        const float bh = std::max(2.0f, (float)daily[i] / (float)peak * max_h);
+        const ImVec2 b0(chart_x + i * (bar_w + bar_gap), base_y - bh);
+        const ImVec2 b1(b0.x + bar_w, base_y);
+        const bool today_bar = (i == 13);
+        dl->AddRectFilled(b0, b1,
+                          today_bar ? ui_accent_u32(0.95f) : ui_accent_u32(0.42f),
+                          std::min(3.0f * ls, bar_w * 0.5f));
+    }
+    ImGui::Dummy(ImVec2(w, h));
+    ImGui::Dummy(ImVec2(0.0f, m.space_4));
+}
+
+void draw_artists_panel(AppState &state)
+{    const UiMetrics &m = ui_m();
     const bool searching = state.artist_search_active;
     // The display list is a full copy (or per-item string conversion while
     // searching); rebuilt every frame it's pure waste. Memoize on the cheap
@@ -584,6 +758,9 @@ void draw_artists_panel(AppState &state)
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - off);
     }
 
+    if (!searching)
+        draw_listening_card(state);
+
     if (display.empty())
     {
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, anim.stagger(0.08f, 0.5f));
@@ -608,6 +785,8 @@ void draw_artists_panel(AppState &state)
     cols = std::min(cols, 6);
     const float col_w = (available - gap * (cols - 1)) / cols;
     const float art = std::min(col_w, 190.0f * m.layout_scale);
+    auto kbd_grid = ui_kbd::list_begin("saved_artists", (int)display.size(),
+                                       art + 96.0f * m.layout_scale, cols);
 
     for (int i = 0; i < (int)display.size(); ++i)
     {
@@ -622,6 +801,16 @@ void draw_artists_panel(AppState &state)
         std::string sub = artist.subscribers.empty() ? artist.monthly_listeners : artist.subscribers;
         if (sub.empty())
             sub = "Artist";
+        // The gallery doubles as a listening summary: local play counts win
+        // over the public subscriber number when we have them.
+        for (const auto &kv : state.stats.top_artists)
+        {
+            if (kv.first == artist.name && kv.second > 0)
+            {
+                sub = std::to_string(kv.second) + (kv.second == 1 ? " play" : " plays");
+                break;
+            }
+        }
         // Spring-settle: ease-out-back lifts the card slightly past its rest
         // position before it lands, and in_view keeps off-screen rows still.
         const float t = anim.pop(0.05f + (float)i * 0.035f, 0.5f) * anim.in_view(ImGui::GetCursorScreenPos().y, 110.0f);
@@ -629,7 +818,8 @@ void draw_artists_panel(AppState &state)
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + off);
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, clamp01f(t));
         MediaCardResult r = ui_media_card("##artist_card", artist.name.empty() ? "Unknown Artist" : artist.name,
-                                          sub, artist.thumbnail_url, col_w, art, true, false);
+                                          sub, artist.thumbnail_url, col_w, art, true, false,
+                                          1.0f, i);
         ImGui::PopStyleVar();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - off);
         if (r.clicked && !r.double_clicked)
@@ -744,14 +934,42 @@ void draw_artist_panel(AppState &state)
     if (!state.artist_description.empty())
     {
         ui_section_header("About");
-        std::string desc = state.artist_description;
-        if (desc.size() > 500)
-            desc = desc.substr(0, 497) + "...";
+        // Collapse long bios to a readable teaser and offer the full text on
+        // demand. Keyed by artist so switching profile resets the expansion.
+        static std::string s_about_key;
+        static bool s_about_open = false;
+        if (s_about_key != state.artist_browse_id)
+        {
+            s_about_key = state.artist_browse_id;
+            s_about_open = false;
+        }
+        const std::string &full = state.artist_description;
+        const size_t kTeaser = 500;
+        const bool has_more = full.size() > kTeaser;
+        std::string desc = full;
+        if (has_more && !s_about_open)
+        {
+            size_t cut = kTeaser;
+            // Do not split a UTF-8 sequence in the middle.
+            while (cut > 0 && (static_cast<unsigned char>(full[cut]) & 0xC0) == 0x80)
+                --cut;
+            desc = full.substr(0, cut) + "...";
+        }
         ui_push_small();
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
         ImGui::TextColored(ui_c().text_muted, "%s", desc.c_str());
         ImGui::PopTextWrapPos();
         ImGui::PopFont();
+        if (has_more)
+        {
+            ImGui::Dummy(ImVec2(0.0f, m.space_1));
+            if (ui_pill_button("artist_about_more", s_about_open ? "Show less" : "Read more",
+                               s_about_open ? UiIcon::ChevronUp : UiIcon::ChevronDown,
+                               ImGui::GetCursorScreenPos(),
+                               ImVec2(0.0f, m.control_h), false, 1.0f, true))
+                s_about_open = !s_about_open;
+        }
+        ui_draw_text_links(full);
         ImGui::Dummy(ImVec2(0.0f, m.space_4));
     }
 
@@ -784,8 +1002,11 @@ void draw_artist_panel(AppState &state)
         const ArtistSongReveal reveal = artist_song_reveal(reveal_key, state.artist_songs);
         const float row_pitch = ui_track_row_pitch(ui_elem("list_thumb", 44.0f));
         const float list_start_y = ImGui::GetCursorPosY();
+        auto kbd_list = ui_kbd::list_begin("artist_songs", (int)state.artist_songs.size(),
+                                           row_pitch, 1);
         ImGuiListClipper clipper;
         clipper.Begin((int)state.artist_songs.size(), row_pitch);
+        ui_kbd::list_include(clipper);
         while (clipper.Step())
         for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
         {
@@ -856,6 +1077,9 @@ void draw_artist_panel(AppState &state)
         cols = std::min(cols, 6);
         const float col_w = (available - gap * (cols - 1)) / cols;
         const float card_art = std::min(col_w, 180.0f * m.layout_scale);
+        auto kbd_grid = ui_kbd::list_begin("artist_albums",
+                                           (int)state.artist_albums.size(),
+                                           card_art + 96.0f * m.layout_scale, cols);
 
         for (int i = 0; i < (int)state.artist_albums.size(); ++i)
         {
@@ -871,7 +1095,8 @@ void draw_artist_panel(AppState &state)
             if (am.empty())
                 am = state.artist_name;
             MediaCardResult r = ui_media_card("##artist_album", album.title.empty() ? "Unknown Album" : album.title,
-                                              am, album.thumbnail_url, col_w, card_art, false, false);
+                                              am, album.thumbnail_url, col_w, card_art, false, false,
+                                              1.0f, i);
             if (r.clicked && !r.double_clicked)
                 open_album_view(state, album.browse_id);
             if (r.right_clicked)
@@ -895,6 +1120,38 @@ void draw_artist_panel(AppState &state)
                 }
                 ImGui::EndPopup();
             }
+            ImGui::PopID();
+        }
+    }
+
+    if (!state.artist_related.empty())
+    {
+        ImGui::Dummy(ImVec2(0.0f, m.space_4));
+        ui_section_header("Fans also like", nullptr);
+        const float gap = m.card_gap;
+        const float available = ImGui::GetContentRegionAvail().x;
+        int cols = std::max(1, (int)((available + gap) / (145.0f * m.layout_scale + gap)));
+        cols = std::min(cols, 6);
+        const float col_w = (available - gap * (cols - 1)) / cols;
+        const float card_art = std::min(col_w, 180.0f * m.layout_scale);
+        auto kbd_rel = ui_kbd::list_begin("artist_related",
+                                          (int)state.artist_related.size(),
+                                          card_art + 96.0f * m.layout_scale, cols);
+        for (int i = 0; i < (int)state.artist_related.size(); ++i)
+        {
+            const SavedArtist &a = state.artist_related[i];
+            const int col = i % cols;
+            if (col == 0 && i > 0)
+                ImGui::Dummy(ImVec2(0.0f, m.space_1));
+            if (col > 0)
+                ImGui::SameLine(0.0f, gap);
+            ImGui::PushID(i + 20000);
+            std::string sub = a.subscribers.empty() ? "Artist" : a.subscribers;
+            MediaCardResult r = ui_media_card("##related_artist", a.name, sub,
+                                              a.thumbnail_url, col_w, card_art, false,
+                                              false, 1.0f, i);
+            if (r.clicked && !r.double_clicked)
+                open_artist_view(state, a.browse_id, a.name);
             ImGui::PopID();
         }
     }

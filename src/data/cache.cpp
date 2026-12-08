@@ -305,6 +305,17 @@ void save_artist_cache(const ArtistInfo &artist)
             << "\",\"thumbnail_url\":\"" << json_escape(a.thumbnail_url)
             << "\",\"type\":\"" << json_escape(a.type) << "\"}";
     }
+    out << "],\"related\":[";
+    for (size_t i = 0; i < artist.related.size(); ++i)
+    {
+        const auto &a = artist.related[i];
+        if (i != 0)
+            out << ",";
+        out << "{\"browse_id\":\"" << json_escape(a.browse_id)
+            << "\",\"name\":\"" << json_escape(a.name)
+            << "\",\"subscribers\":\"" << json_escape(a.subscribers)
+            << "\",\"thumbnail_url\":\"" << json_escape(a.thumbnail_url) << "\"}";
+    }
     out << "]}";
     out.close();
 
@@ -340,11 +351,14 @@ bool load_artist_cache(const std::string &browse_id, ArtistInfo &out)
     out.songs = parse_track_array(json);
 
     size_t albums_key = json.find("\"albums\":");
+    size_t related_key = json.find("\"related\":");
     if (albums_key != std::string::npos)
     {
         size_t pos = albums_key;
         while ((pos = json.find("\"browse_id\":\"", pos)) != std::string::npos)
         {
+            if (related_key != std::string::npos && pos > related_key)
+                break;
             size_t next = json.find("\"browse_id\":\"", pos + 1);
             std::string obj = next == std::string::npos ? json.substr(pos)
                                                         : json.substr(pos, next - pos);
@@ -356,6 +370,27 @@ bool load_artist_cache(const std::string &browse_id, ArtistInfo &out)
             a.type = extract_str_field(obj, "type");
             if (!a.browse_id.empty())
                 out.albums.push_back(std::move(a));
+            if (next == std::string::npos)
+                break;
+            pos = next;
+        }
+    }
+
+    if (related_key != std::string::npos)
+    {
+        size_t pos = related_key;
+        while ((pos = json.find("\"browse_id\":\"", pos)) != std::string::npos)
+        {
+            size_t next = json.find("\"browse_id\":\"", pos + 1);
+            std::string obj = next == std::string::npos ? json.substr(pos)
+                                                        : json.substr(pos, next - pos);
+            ArtistSummary a;
+            a.browse_id = extract_str_field(obj, "browse_id");
+            a.name = extract_str_field(obj, "name");
+            a.subscribers = extract_str_field(obj, "subscribers");
+            a.thumbnail_url = extract_str_field(obj, "thumbnail_url");
+            if (!a.browse_id.empty() && !a.name.empty())
+                out.related.push_back(std::move(a));
             if (next == std::string::npos)
                 break;
             pos = next;

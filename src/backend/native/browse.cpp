@@ -792,10 +792,43 @@ bool artist(const std::string &browse_id, std::string &json, std::string &error)
     std::vector<Row> songs;
     std::string songs_browse_id;
     std::vector<TwoRow> albums;
+    std::vector<TwoRow> related;
     for (std::size_t i = 0; i < sections.size(); ++i)
     {
         const jsonv::Value &section = sections.at(i);
         const std::string title = section_title(section);
+        std::string title_lower = title;
+        std::transform(title_lower.begin(), title_lower.end(), title_lower.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        if (title_lower.find("fans might") != std::string::npos ||
+            title_lower.find("similar") != std::string::npos ||
+            title_lower.find("related") != std::string::npos)
+        {
+            if (!section["musicCarouselShelfRenderer"].is_null())
+            {
+                const jsonv::Value &items = section["musicCarouselShelfRenderer"]["contents"];
+                for (std::size_t j = 0; j < items.size(); ++j)
+                {
+                    const jsonv::Value &item = items.at(j)["musicTwoRowItemRenderer"];
+                    if (item.is_null())
+                        continue;
+                    TwoRow row = parse_two_row(item);
+                    if (row.browse_id.empty() || row.title.empty() ||
+                        row.browse_id == browse_id)
+                        continue;
+                    bool dup = false;
+                    for (const TwoRow &seen : related)
+                        if (seen.browse_id == row.browse_id)
+                        {
+                            dup = true;
+                            break;
+                        }
+                    if (!dup)
+                        related.push_back(std::move(row));
+                }
+            }
+            continue;
+        }
         if (!section["musicShelfRenderer"].is_null() &&
             title.find("Top songs") != std::string::npos)
         {
@@ -867,12 +900,24 @@ bool artist(const std::string &browse_id, std::string &json, std::string &error)
     }
     albums_json += "]";
 
+    std::string related_json = "[";
+    for (std::size_t i = 0; i < related.size(); ++i)
+    {
+        if (i)
+            related_json += ",";
+        related_json += "{\"browse_id\":\"" + escape(related[i].browse_id) +
+                        "\",\"name\":\"" + escape(related[i].title) +
+                        "\",\"subscribers\":\"" + escape(related[i].subtitle) +
+                        "\",\"thumbnail_url\":\"" + escape(related[i].thumb) + "\"}";
+    }
+    related_json += "]";
+
     json = "{\"browse_id\":\"" + escape(browse_id) + "\",\"name\":\"" + escape(name) +
            "\",\"description\":\"" + escape(description) + "\",\"subscribers\":\"" +
            escape(subscribers) + "\",\"monthly_listeners\":\"" + escape(monthly) +
            "\",\"thumbnail_url\":\"" + escape(thumb) + "\",\"songs\":" + songs_json +
            ",\"songs_browse_id\":\"" + escape(songs_browse_id) + "\",\"albums\":" +
-           albums_json + "}";
+           albums_json + ",\"related\":" + related_json + "}";
     finish_trace(reply, "ARTIST", (int)songs.size());
     return true;
 }
@@ -2844,6 +2889,22 @@ bool word_lyrics(const std::string &video_id, std::string &json, std::string &er
 
 
 // -------------------------------------------------------------------- prefetch
+
+// Song "About" panel data: the player response already carries the video
+// details plus the watch microformat (views, publish date, category), so this
+// is the existing meta lookup with the extra fields kept.
+bool song_about(const std::string &video_id, std::string &json, std::string &error)
+{
+    if (video_id.size() != 11)
+    {
+        error = "Missing video_id";
+        return false;
+    }
+    // Fast path only: title/description/views from the player response. Likes
+    // and comments come from the separate yt-dlp extras pass so the card can
+    // open immediately.
+    return fetch_meta(video_id, json, error);
+}
 
 bool prefetch_urls(const std::vector<std::string> &video_ids, std::string &json,
                    std::string &error)

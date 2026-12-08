@@ -8,6 +8,7 @@
 #include "texture.h"
 #include "ui_components.h"
 #include "ui_icons.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ui_notify.h"
 #include "accent.h"
@@ -178,7 +179,10 @@ void save_settings(const Settings &settings)
         << "\"skip_crossfade_scope\":" << std::max(0, std::min(2, settings.skip_crossfade_scope)) << ","
         << "\"video_quality\":" << std::max(0, std::min(2, settings.video_quality)) << ","
         << "\"volume_normalization\":" << (settings.volume_normalization ? "true" : "false") << ","
+        << "\"skip_silence\":" << (settings.skip_silence ? "true" : "false") << ","
         << "\"show_notifications\":" << (settings.show_notifications ? "true" : "false") << ","
+        << "\"single_click_play\":" << (settings.single_click_play ? "true" : "false") << ","
+        << "\"search_on_enter\":" << (settings.search_on_enter ? "true" : "false") << ","
         << "\"endless_radio\":" << (settings.endless_radio ? "true" : "false") << ","
         << "\"ytdl_browser\":\"" << settings.ytdl_browser << "\","
         << "\"auth_mode\":\"" << (settings.auth_mode == "oauth" ? "oauth" : "browser") << "\","
@@ -195,7 +199,7 @@ void save_settings(const Settings &settings)
         << "\"repeat_mode\":" << std::max(0, std::min(2, settings.repeat_mode)) << ","
         << "\"day_mode\":" << (settings.day_mode ? "true" : "false") << ","
         << "\"accent_color\":\"" << json_escape(settings.accent_color) << "\","
-        << "\"album_backdrop\":" << (settings.album_backdrop ? "true" : "false") << ","
+        << "\"accent_from_cover\":" << (settings.accent_from_cover ? "true" : "false") << ","        << "\"album_backdrop\":" << (settings.album_backdrop ? "true" : "false") << ","
         << "\"album_backdrop_strength\":" << settings.album_backdrop_strength << ","
         << "\"edge_fade_height\":" << settings.edge_fade_height << ","
         << "\"hero_backdrop\":" << settings.hero_backdrop << ","
@@ -210,9 +214,11 @@ void save_settings(const Settings &settings)
         << "\"low_power\":" << (settings.low_power ? "true" : "false") << ","
         << "\"low_power_on_battery\":" << (settings.low_power_on_battery ? "true" : "false") << ","
         << "\"low_memory_mode\":" << (settings.low_memory_mode ? "true" : "false") << ","
+        << "\"python_backend\":" << (settings.python_backend_enabled ? "true" : "false") << ","
         << "\"glow_separators\":" << (settings.glow_separators ? "true" : "false") << ","
         << "\"glow_separator_strength\":" << settings.glow_separator_strength << ","
         << "\"backdrop_drift\":" << (settings.backdrop_drift ? "true" : "false") << ","
+        << "\"vim_navigation\":" << (settings.vim_navigation ? "true" : "false") << ","
         << "\"download_cap_gb\":" << settings.download_cap_gb
         << ",\"warm_stream_resolver\":" << (settings.warm_stream_resolver ? "true" : "false")
         << ",\"aggressive_prefetch\":" << (settings.aggressive_prefetch ? "true" : "false")
@@ -348,7 +354,13 @@ Settings load_settings()
             s.video_quality = std::max(0, std::min(2, q));
         }
         s.volume_normalization = get_bool("volume_normalization");
+        if (json.find("\"skip_silence\"") != std::string::npos)
+            s.skip_silence = get_bool("skip_silence");
         s.show_notifications = get_bool("show_notifications");
+        if (json.find("\"single_click_play\"") != std::string::npos)
+            s.single_click_play = get_bool("single_click_play");
+        if (json.find("\"search_on_enter\"") != std::string::npos)
+            s.search_on_enter = get_bool("search_on_enter");
         if (json.find("\"endless_radio\"") != std::string::npos)
             s.endless_radio = get_bool("endless_radio");
         if (json.find("\"download_cap_gb\"") != std::string::npos)
@@ -591,6 +603,8 @@ Settings load_settings()
             if (!accent_parse_hex(s.accent_color.c_str(), parsed))
                 s.accent_color.clear();
         }
+        if (json.find("\"accent_from_cover\"") != std::string::npos)
+            s.accent_from_cover = get_bool("accent_from_cover");
         if (json.find("\"album_backdrop\"") != std::string::npos)
             s.album_backdrop = get_bool("album_backdrop");
         if (json.find("\"hero_backdrop\"") != std::string::npos)
@@ -628,6 +642,8 @@ Settings load_settings()
             s.low_power_on_battery = get_bool("low_power_on_battery");
         if (json.find("\"low_memory_mode\"") != std::string::npos)
             s.low_memory_mode = get_bool("low_memory_mode");
+        if (json.find("\"python_backend\"") != std::string::npos)
+            s.python_backend_enabled = get_bool("python_backend");
         if (json.find("\"glow_separators\"") != std::string::npos)
             s.glow_separators = get_bool("glow_separators");
         if (json.find("\"glow_separator_strength\"") != std::string::npos)
@@ -638,6 +654,8 @@ Settings load_settings()
         }
         if (json.find("\"backdrop_drift\"") != std::string::npos)
             s.backdrop_drift = get_bool("backdrop_drift");
+        if (json.find("\"vim_navigation\"") != std::string::npos)
+            s.vim_navigation = get_bool("vim_navigation");
         // Per-element multipliers (default 1.0 when absent).
         for (const auto &def : ui_element_defs())
         {
@@ -1328,9 +1346,10 @@ static int settings_category_rail()
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         const float avail = ImGui::GetContentRegionAvail().x;
         ImGui::InvisibleButton("##cat", ImVec2(avail, h));
-        const bool hovered = ImGui::IsItemHovered();
+        const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_md);
+        const bool hovered = ImGui::IsItemHovered() || kb.focused;
         const bool active = s_settings_category == entry.category;
-        if (ImGui::IsItemClicked())
+        if (ImGui::IsItemClicked() || kb.activated)
         {
             s_settings_category = entry.category;
             ImGui::SetScrollY(0.0f);
@@ -1477,6 +1496,119 @@ static void settings_row_label(const char *label, const char *value, const char 
         settings_help(help);
 }
 
+// ---- Keyboard-aware wrappers around native ImGui widgets -------------
+// Text fields hand focus to ImGui on Enter; combos open their popup; native
+// checkboxes/sliders are driven directly so they stay inside the app's own
+// focus model (and h/l nudges a focused slider).
+static bool settings_combo(const char *label, int *current, const char *const items[],
+                           int count)
+{
+    const ImGuiID id = ImGui::GetID(label);
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const ImVec2 size(ImGui::CalcItemWidth(), ImGui::GetFrameHeight());
+    const bool changed = ImGui::Combo(label, current, items, count);
+    const ui_kbd::ItemResult kb =
+        ui_kbd::item_rect(id, pos, ImVec2(pos.x + size.x, pos.y + size.y),
+                          ui_m().radius_sm);
+    if (kb.activated)
+        ui_kbd::open_combo(label);
+    return changed;
+}
+
+static bool settings_input_text(const char *label, std::string *value,
+                                ImGuiInputTextFlags flags = 0)
+{
+    const ImGuiID id = ImGui::GetID(label);
+    if (ui_kbd::native_focus_wanted(id))
+        ImGui::SetKeyboardFocusHere();
+    const bool changed = ImGui::InputText(label, value, flags);
+    ui_kbd::item_text(ui_m().radius_sm);
+    return changed;
+}
+
+static bool settings_input_text(const char *label, char *buf, size_t size,
+                                ImGuiInputTextFlags flags = 0)
+{
+    const ImGuiID id = ImGui::GetID(label);
+    if (ui_kbd::native_focus_wanted(id))
+        ImGui::SetKeyboardFocusHere();
+    const bool changed = ImGui::InputText(label, buf, size, flags);
+    ui_kbd::item_text(ui_m().radius_sm);
+    return changed;
+}
+
+static bool settings_input_hint(const char *label, const char *hint, char *buf,
+                                size_t size, ImGuiInputTextFlags flags = 0)
+{
+    const ImGuiID id = ImGui::GetID(label);
+    if (ui_kbd::native_focus_wanted(id))
+        ImGui::SetKeyboardFocusHere();
+    const bool changed = ImGui::InputTextWithHint(label, hint, buf, size, flags);
+    ui_kbd::item_text(ui_m().radius_sm);
+    return changed;
+}
+
+static bool settings_input_hint(const char *label, const char *hint,
+                                std::string *value,
+                                ImGuiInputTextFlags flags = 0)
+{
+    const ImGuiID id = ImGui::GetID(label);
+    if (ui_kbd::native_focus_wanted(id))
+        ImGui::SetKeyboardFocusHere();
+    const bool changed = ImGui::InputTextWithHint(label, hint, value, flags);
+    ui_kbd::item_text(ui_m().radius_sm);
+    return changed;
+}
+
+static bool settings_input_multiline(const char *label, std::string *value,
+                                     const ImVec2 &size = ImVec2(0.0f, 0.0f),
+                                     ImGuiInputTextFlags flags = 0)
+{
+    const ImGuiID id = ImGui::GetID(label);
+    if (ui_kbd::native_focus_wanted(id))
+        ImGui::SetKeyboardFocusHere();
+    const bool changed = ImGui::InputTextMultiline(label, value, size, flags);
+    ui_kbd::item_text(ui_m().radius_sm);
+    return changed;
+}
+
+static bool settings_checkbox(const char *label, bool *value)
+{
+    bool changed = ImGui::Checkbox(label, value);
+    const ui_kbd::ItemResult kb = ui_kbd::item(ui_m().radius_sm);
+    if (kb.activated)
+    {
+        *value = !*value;
+        changed = true;
+    }
+    return changed;
+}
+
+static bool settings_native_slider(const char *label, float *value, float lo, float hi,
+                                   const char *fmt)
+{
+    bool changed = ImGui::SliderFloat(label, value, lo, hi, fmt);
+    const ui_kbd::ItemResult kb = ui_kbd::item(ui_m().radius_sm, true);
+    if (kb.adjust != 0)
+    {
+        *value = std::max(lo, std::min(hi, *value + kb.adjust * (hi - lo) / 100.0f));
+        changed = true;
+    }
+    return changed;
+}
+
+static bool settings_native_slider_int(const char *label, int *value, int lo, int hi)
+{
+    bool changed = ImGui::SliderInt(label, value, lo, hi);
+    const ui_kbd::ItemResult kb = ui_kbd::item(ui_m().radius_sm, true);
+    if (kb.adjust != 0)
+    {
+        *value = std::max(lo, std::min(hi, *value + kb.adjust));
+        changed = true;
+    }
+    return changed;
+}
+
 static bool settings_slider_row(const char *id, const char *label, float *value,
                                 float lo, float hi, const char *value_fmt,
                                 const char *help,
@@ -1495,7 +1627,8 @@ static bool settings_slider_row(const char *id, const char *label, float *value,
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = std::max(60.0f, ImGui::GetContentRegionAvail().x);
     ImGui::InvisibleButton("##slider", ImVec2(w, track_h));
-    const bool hovered = ImGui::IsItemHovered();
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm, true);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
     const bool active = ImGui::IsItemActive();
     if (active)
     {
@@ -1505,6 +1638,8 @@ static bool settings_slider_row(const char *id, const char *label, float *value,
         if (std::fabs(nv - *value) > 1e-6f)
             *value = nv;
     }
+    if (kb.adjust != 0)
+        *value = std::max(lo, std::min(hi, *value + kb.adjust * (hi - lo) / 100.0f));
 
     static std::unordered_map<ImGuiID, float> hover_map;
     float &hover_t = hover_map[ImGui::GetItemID()];
@@ -1535,7 +1670,7 @@ static bool settings_slider_row(const char *id, const char *label, float *value,
     was_active = active;
     ImGui::PopID();
     ImGui::Dummy(ImVec2(0.0f, m.space_2));
-    return released;
+    return released || kb.adjust != 0;
 }
 
 static bool settings_slider_int_row(const char *id, const char *label, int *value,
@@ -1556,7 +1691,8 @@ static bool settings_slider_int_row(const char *id, const char *label, int *valu
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = std::max(60.0f, ImGui::GetContentRegionAvail().x);
     ImGui::InvisibleButton("##slider", ImVec2(w, track_h));
-    const bool hovered = ImGui::IsItemHovered();
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm, true);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
     const bool active = ImGui::IsItemActive();
     if (active)
     {
@@ -1566,6 +1702,8 @@ static bool settings_slider_int_row(const char *id, const char *label, int *valu
         if (nv != *value)
             *value = nv;
     }
+    if (kb.adjust != 0)
+        *value = std::max(lo, std::min(hi, *value + kb.adjust));
     static std::unordered_map<ImGuiID, float> hover_map;
     float &hover_t = hover_map[ImGui::GetItemID()];
     hover_t = ui_anim_approach(hover_t, (hovered || active) ? 1.0f : 0.0f, 20.0f);
@@ -1595,7 +1733,7 @@ static bool settings_slider_int_row(const char *id, const char *label, int *valu
     was_active = active;
     ImGui::PopID();
     ImGui::Dummy(ImVec2(0.0f, m.space_2));
-    return released;
+    return released || kb.adjust != 0;
 }
 
 static bool settings_toggle_row(const char *id, const char *label, bool *value, const char *help)
@@ -1613,9 +1751,10 @@ static bool settings_toggle_row(const char *id, const char *label, bool *value, 
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::PushID(id);
     ImGui::InvisibleButton("##toggle", ImVec2(avail, row_h));
-    const bool hovered = ImGui::IsItemHovered();
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_md);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
     bool changed = false;
-    if (ImGui::IsItemClicked())
+    if (ImGui::IsItemClicked() || kb.activated)
     {
         *value = !*value;
         changed = true;
@@ -1954,7 +2093,7 @@ static void draw_tunables_panel()
 
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(m.space_3, m.space_2));
     ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::InputTextWithHint("##tune_search",
+    if (settings_input_hint("##tune_search",
                                  "Search tunables by name, key, group or description...",
                                  s_search, sizeof(s_search)))
         changed = true;
@@ -2003,7 +2142,7 @@ static void draw_tunables_panel()
         if (d.kind == TunableKind::Bool)
         {
             bool v = tunable_bool(d.key);
-            if (ImGui::Checkbox("##tune_value", &v))
+            if (settings_checkbox("##tune_value", &v))
             {
                 tunables_set(d.key, v ? 1.0f : 0.0f);
                 changed = true;
@@ -2012,7 +2151,7 @@ static void draw_tunables_panel()
         else if (d.kind == TunableKind::Int)
         {
             int v = tunable_int(d.key);
-            if (ImGui::SliderInt("##tune_value", &v, (int)d.min, (int)d.max))
+            if (settings_native_slider_int("##tune_value", &v, (int)d.min, (int)d.max))
             {
                 tunables_set(d.key, (float)v);
                 changed = true;
@@ -2021,7 +2160,7 @@ static void draw_tunables_panel()
         else
         {
             float v = tunable(d.key);
-            if (ImGui::SliderFloat("##tune_value", &v, d.min, d.max, "%.3g"))
+            if (settings_native_slider("##tune_value", &v, d.min, d.max, "%.3g"))
             {
                 tunables_set(d.key, v);
                 changed = true;
@@ -2238,6 +2377,11 @@ void draw_settings_panel(AppState &state)
                 ImGui::Dummy(ImVec2(0.0f, m.space_2));
             }
 
+            if (settings_toggle_row("##accent_from_cover", "Accent follows the cover",
+                                    &state.settings.accent_from_cover,
+                                    "Tint highlights and controls with the playing cover's dominant colour, like the ambient backdrop. Paused or silent tracks use the accent above."))
+                save = true;
+
             // Animations as a segmented control.
             static const char *animations[] = {"Off", "Subtle", "Standard", "Playful"};
             settings_row_label("Motion", animations[std::max(0, std::min(3, state.settings.animations))],
@@ -2359,7 +2503,7 @@ void draw_settings_panel(AppState &state)
                 settings_row_label("Hero background", hero_modes[hero_mode],
                                    "Transparent blur frosts the page backdrop; Cover blur uses the cover art, cover-fitted (never stretched). The blur is generated once per cover by a shader and cached, so it costs nothing per frame.");
                 ImGui::SetNextItemWidth(field_w);
-                if (ImGui::Combo("##hero_backdrop", &hero_mode, hero_modes, 3))
+                if (settings_combo("##hero_backdrop", &hero_mode, hero_modes, 3))
                 {
                     state.settings.hero_backdrop = hero_mode;
                     save = true;
@@ -2390,7 +2534,23 @@ void draw_settings_panel(AppState &state)
 
     if (s_settings_category == SC_PLAYBACK)
     {
-        SettingsCard card("Playback", "Crossfade, speed and audio.", UiIcon::Play);
+        SettingsCard card("Playback", "Crossfade, controls and audio.", UiIcon::Play);
+
+        settings_group_label("Controls");
+        if (settings_toggle_row("##single_click_play", "Single-click plays tracks",
+                                &state.settings.single_click_play,
+                                "Start a song with one click instead of a double click. Touch taps already play on a single tap; Ctrl/Shift clicks and the Liked/Downloads selection lists keep their click-to-select behaviour."))
+            save = true;
+        if (settings_toggle_row("##search_on_enter", "Search only on Enter",
+                                &state.settings.search_on_enter,
+                                "Typing prefetches results and suggestions in the background, but the page only updates when you press Enter, so the committed search appears instantly. Applies to the header and Home search fields."))
+        {
+            // Carry the current query into the draft (or back out of it) so
+            // toggling the option never hides what is already on screen.
+            std::snprintf(state.search_draft, sizeof(state.search_draft), "%s",
+                          state.search_buffer);
+            save = true;
+        }
 
         settings_group_label("Crossfade");
         if (settings_slider_row("##crossfade", "End-of-track crossfade",
@@ -2417,7 +2577,7 @@ void draw_settings_panel(AppState &state)
                                skip_scopes[std::max(0, std::min(2, state.settings.skip_crossfade_scope))],
                                nullptr);
             ImGui::SetNextItemWidth(field_w);
-            if (ImGui::Combo("##skip_crossfade_scope", &state.settings.skip_crossfade_scope,
+            if (settings_combo("##skip_crossfade_scope", &state.settings.skip_crossfade_scope,
                              skip_scopes, 3))
                 save = true;
             ImGui::Dummy(ImVec2(0.0f, m.space_2));
@@ -2430,7 +2590,7 @@ void draw_settings_panel(AppState &state)
             settings_row_label("Music video quality", quality_items[q],
                                "Resolution cap for the video page.");
             ImGui::SetNextItemWidth(field_w);
-            if (ImGui::Combo("##video_quality", &state.settings.video_quality, quality_items, 3))
+            if (settings_combo("##video_quality", &state.settings.video_quality, quality_items, 3))
                 save = true;
         }
 
@@ -2442,6 +2602,10 @@ void draw_settings_panel(AppState &state)
         if (settings_toggle_row("##vol_norm", "Volume normalization",
                                 &state.settings.volume_normalization,
                                 "Even out loudness between tracks with EBU R128 loudnorm. Takes effect immediately."))
+            save = true;
+        if (settings_toggle_row("##skip_silence", "Skip silence",
+                                &state.settings.skip_silence,
+                                "Trim a silent intro so the first note starts immediately. Leaves a short breath of silence so the attack is never clipped."))
             save = true;
         if (settings_toggle_row("##eq_enabled", "Equalizer",
                                 &state.settings.eq_enabled,
@@ -2460,7 +2624,7 @@ void draw_settings_panel(AppState &state)
             settings_row_label("Bands", layouts[layout],
                                "Preset layouts set the centre frequencies; Custom lets you edit every band.");
             ImGui::SetNextItemWidth(field_w);
-            if (ImGui::Combo("##eq_layout", &layout, layouts, 5))
+            if (settings_combo("##eq_layout", &layout, layouts, 5))
             {
                 eq_rebuild_layout(state.settings, layout);
                 if (state.settings.eq_preset != 5)
@@ -2474,7 +2638,7 @@ void draw_settings_panel(AppState &state)
             settings_row_label("Preset", presets[preset],
                                "Quick gain curves. Moving a fader switches this to Custom.");
             ImGui::SetNextItemWidth(field_w);
-            if (ImGui::Combo("##eq_preset", &preset, presets, 6))
+            if (settings_combo("##eq_preset", &preset, presets, 6))
             {
                 eq_apply_preset(state.settings, preset);
                 save = true;
@@ -2619,7 +2783,7 @@ void draw_settings_panel(AppState &state)
                            state.settings.discord_client_id.empty() ? "Off" : "Configured",
                            "Paste an application client id from discord.com/developers. Restart crossfade after changing it.");
         ImGui::SetNextItemWidth(field_w);
-        ImGui::InputTextWithHint("##discord_id", "Application client id",
+        settings_input_hint("##discord_id", "Application client id",
                                  &state.settings.discord_client_id);
         if (ImGui::IsItemDeactivatedAfterEdit())
             save = true;
@@ -2650,7 +2814,7 @@ void draw_settings_panel(AppState &state)
         settings_row_label("Reach", reach_modes[reach],
                            "Public links work from any network through a temporary Cloudflare tunnel. Same Wi-Fi is the fastest and keeps every request local.");
         ImGui::SetNextItemWidth(field_w);
-        if (ImGui::Combo("##party_reach", &reach, reach_modes, 2))
+        if (settings_combo("##party_reach", &reach, reach_modes, 2))
         {
             ps.reach = reach == 0 ? "public" : "lan";
             save = true;
@@ -2683,7 +2847,7 @@ void draw_settings_panel(AppState &state)
             settings_row_label("cloudflared path", nullptr,
                                "Leave empty to search PATH. Set this if the binary is installed somewhere custom.");
             ImGui::SetNextItemWidth(field_w);
-            ImGui::InputText("##party_tunnel_path", &ps.tunnel_path);
+            settings_input_text("##party_tunnel_path", &ps.tunnel_path);
             if (ImGui::IsItemDeactivatedAfterEdit())
             {
                 while (!ps.tunnel_path.empty() &&
@@ -2705,7 +2869,7 @@ void draw_settings_panel(AppState &state)
         settings_row_label("Party name", nullptr,
                            "Shown on the host screen and at the top of the guest page.");
         ImGui::SetNextItemWidth(field_w);
-        ImGui::InputText("##party_name", &ps.name);
+        settings_input_text("##party_name", &ps.name);
         if (ImGui::IsItemDeactivatedAfterEdit())
         {
             ps.name = party_util::clean_utf8(ps.name, 60);
@@ -2743,7 +2907,7 @@ void draw_settings_panel(AppState &state)
         settings_row_label("Network", nullptr,
                            "The local address the party server (and the Cloudflare tunnel) use. Automatic skips Docker and VPN adapters and prefers the address your network routes.");
         ImGui::SetNextItemWidth(field_w);
-        if (ImGui::Combo("##party_iface", &current, ptrs.data(), (int)ptrs.size()))
+        if (settings_combo("##party_iface", &current, ptrs.data(), (int)ptrs.size()))
         {
             if (current == 0)
                 ps.interface_ip.clear();
@@ -2832,6 +2996,22 @@ void draw_settings_panel(AppState &state)
         SettingsCard card("YouTube Music", "Account, cookies and stream resolving.", UiIcon::Playlist);
         const float auth_section_y = ImGui::GetCursorPosY();
 
+    if (settings_toggle_row("##python_backend", "Python backend",
+                            &state.settings.python_backend_enabled,
+                            "Run the Python helper processes (and their reader threads). "
+                            "Off by default: search, albums, artists, radio, lyrics, streams "
+                            "and library writes are answered natively in C++, with no Python "
+                            "process at all. Spotify import, video sync and Studio analysis "
+                            "still need it. Toggling restarts the backend."))
+    {
+        save = true;
+        state.backend_restart_requested = true;
+    }
+    if (!state.settings.python_backend_enabled)
+        settings_help("Native backend only. Features that need Python are unavailable "
+                      "until this is turned back on.");
+    settings_gap();
+
     const char *browsers[] = {"firefox", "chromium", "chrome", "brave", "edge", "librewolf"};
     int current_browser = 0;
     for (int i = 0; i < 6; ++i)
@@ -2846,7 +3026,7 @@ void draw_settings_panel(AppState &state)
                        browsers[current_browser],
                        "Browser yt-dlp reads cookies from for private or age-restricted tracks.");
     ImGui::SetNextItemWidth(field_w);
-    if (ImGui::Combo("##browser", &current_browser, browsers, 6))
+    if (settings_combo("##browser", &current_browser, browsers, 6))
     {
         state.settings.ytdl_browser = browsers[current_browser];
         save = true;
@@ -2971,7 +3151,7 @@ void draw_settings_panel(AppState &state)
         ImGui::SameLine(0.0f, m.space_2);
         if (ui_ghost_button("Copy link##paste_copy", ImVec2(120.0f * m.layout_scale, m.control_h)))
             ImGui::SetClipboardText("https://music.youtube.com/");
-        ImGui::InputTextMultiline(
+        settings_input_multiline(
             "##auth_headers", &s_auth_headers,
             ImVec2(ImGui::GetContentRegionAvail().x, 120.0f * m.layout_scale));
         if (ui_ghost_button("Paste from clipboard",
@@ -3111,7 +3291,7 @@ void draw_settings_panel(AppState &state)
         char reauth_buf[1024];
         std::snprintf(reauth_buf, sizeof(reauth_buf), "%s", reauth.c_str());
         ImGui::SetNextItemWidth(content_w);
-        ImGui::InputText("##reauth_cmd", reauth_buf, sizeof(reauth_buf),
+        settings_input_text("##reauth_cmd", reauth_buf, sizeof(reauth_buf),
                          ImGuiInputTextFlags_ReadOnly);
         if (ui_ghost_button("Copy re-auth command",
                             ImVec2(200.0f * m.layout_scale, m.control_h)))
@@ -3136,6 +3316,27 @@ void draw_settings_panel(AppState &state)
     {
         SettingsCard card("Shortcuts", "Click a binding, then press the new keys. Esc cancels.",
                           UiIcon::More);
+
+        const bool was_vim = state.settings.vim_navigation;
+        if (settings_toggle_row("##vim_navigation", "Vim-style navigation",
+                                &state.settings.vim_navigation,
+                                "Move a visible cursor with j/k, switch panes and columns with "
+                                "h/l, jump with gg/G, and press Enter to play or open. "
+                                "Action keys (f like, e queue, r radio, m menu, ...) act on the "
+                                "focused row. Menus keep using the arrow keys. Studio always "
+                                "keeps its own editing keys."))
+            save = true;
+        if (state.settings.vim_navigation != was_vim)
+        {
+            save = true;
+            if (state.settings.vim_navigation)
+                ui_notify(UiNotifyType::Info, "Vim navigation on",
+                          "j/k move  ·  Enter plays  ·  m opens the menu  ·  ? shows all keys",
+                          5.0f);
+        }
+        settings_help("Text fields keep normal typing. Press Esc to leave a field. "
+                      "Turn this off to get the plain single-letter shortcuts back.");
+        settings_gap();
 
         const int custom = shortcuts_custom_count();
         if (custom > 0)
@@ -3416,7 +3617,7 @@ void draw_settings_panel(AppState &state)
             settings_row_label("Keep warm", modes[mode],
                                "What stays resident while the window is hidden. Everything uses the most memory; UI only parks the Python backends.");
             ImGui::SetNextItemWidth(field_w);
-            if (ImGui::Combo("##warm_mode", &mode, modes, 3))
+            if (settings_combo("##warm_mode", &mode, modes, 3))
             {
                 state.settings.warm_start_mode = mode;
                 save = true;
@@ -3469,7 +3670,7 @@ void draw_settings_panel(AppState &state)
         settings_group_label("Export");
         settings_row_label("Destination ZIP", "", "The archive is created on a background worker; the UI stays responsive.");
         ImGui::SetNextItemWidth(field_w);
-        ImGui::InputText("##xf_export_path", &s_xfer_export_path);
+        settings_input_text("##xf_export_path", &s_xfer_export_path);
         if (ui_ghost_button("Export ZIP", ImVec2(160.0f * m.layout_scale, m.control_h)))
         {
             std::string err;
@@ -3486,7 +3687,7 @@ void draw_settings_panel(AppState &state)
         settings_group_label("Import");
         settings_row_label("Backup ZIP", "", "The selected sections in the archive replace the current ones. A safety copy of replaced data is kept next to the config folder.");
         ImGui::SetNextItemWidth(field_w);
-        ImGui::InputText("##xf_import_path", &s_xfer_import_path);
+        settings_input_text("##xf_import_path", &s_xfer_import_path);
         if (ui_ghost_button("Browse...", ImVec2(120.0f * m.layout_scale, m.control_h)))
         {
             s_xfer_pick_dir = p100_config_dir();
@@ -3507,7 +3708,7 @@ void draw_settings_panel(AppState &state)
                                ImGuiWindowFlags_AlwaysAutoResize))
     {
         ImGui::SetNextItemWidth(700.0f * m.layout_scale);
-        ImGui::InputText("##xf_pick_dir", &s_xfer_pick_dir);
+        settings_input_text("##xf_pick_dir", &s_xfer_pick_dir);
         std::vector<std::filesystem::directory_entry> dirs, zips;
         std::error_code ec;
         for (std::filesystem::directory_iterator it(s_xfer_pick_dir, ec), end;
@@ -3787,7 +3988,7 @@ void draw_settings_panel(AppState &state)
     {
         const float w = std::min(1000.0f * m.layout_scale,
                                  ImGui::GetIO().DisplaySize.x - 80.0f * m.layout_scale);
-        ImGui::InputTextMultiline("##diag_text", &s_diag_report,
+        settings_input_multiline("##diag_text", &s_diag_report,
                                   ImVec2(w, 520.0f * m.layout_scale),
                                   ImGuiInputTextFlags_ReadOnly);
         const float bw2 = 150.0f * m.layout_scale;
@@ -3814,7 +4015,7 @@ void draw_settings_panel(AppState &state)
     if (s_settings_category == SC_NOTES)
     {
         SettingsCard card("Notes", "Anything you want to remember.", UiIcon::Settings);
-    ImGui::InputTextMultiline("##notes", &state.settings.notes,
+    settings_input_multiline("##notes", &state.settings.notes,
                               ImVec2(content_w, ImGui::GetTextLineHeight() * 6),
                               ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_WordWrap);
     if (ImGui::IsItemDeactivatedAfterEdit())

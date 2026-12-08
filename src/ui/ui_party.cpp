@@ -1048,6 +1048,10 @@ void draw_party_fullscreen(AppState &state)
 
 void draw_party_chip(AppState &state)
 {
+    // Keep the floating chip below menus and popups; it is drawn late, so it
+    // would otherwise cover a right-click menu opened over it.
+    if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        return;
     if (!party_running() || state.party_fullscreen || state.show_shortcuts)
         return;
     const UiMetrics &m = ui_m();

@@ -785,6 +785,17 @@ int next_nonempty_index(const Lyrics &lx, int from)
 void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
 {
     static bool s_open = false;
+
+    // Esc leaves the takeover. The app-level "back" shortcut cannot do it
+    // because this view is a modal popup, which makes ui_kbd::popup_open()
+    // true. Let the track context menu above it close first.
+    if (s_open && !ImGui::IsPopupOpen("TrackContextMenu") &&
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    {
+        state.lyrics_immersive = false;
+        state.repaint_requested = true;
+    }
+
     const bool want = state.lyrics_immersive;
 
     if (want && !s_open)

@@ -1,6 +1,7 @@
 #include "ui_components.h"
 #include "local_audio.h"
 #include "ui.h"
+#include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ui_backdrop.h"
 #include "ytdlp.h"
@@ -308,6 +309,9 @@ void ui_selection_bar(AppState &state, const std::vector<Track> &visible, const 
 // MenuItem can only show text, which is what made the track menu feel flat.
 // ---------------------------------------------------------------------------
 static float g_menu_alpha = 1.0f;
+// Vim `a` on a focused row opens the context menu with the add-to-playlist
+// picker already expanded.
+static bool g_menu_add_to_playlist = false;
 static bool menu_row(const char *label, UiIcon icon, bool danger = false,
                      bool chevron = false, bool active = false)
 {
@@ -317,7 +321,10 @@ static bool menu_row(const char *label, UiIcon icon, bool danger = false,
     const float w = ImGui::GetContentRegionAvail().x;
 
     ImGui::PushID(label);
-    const bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h));
+    // EnableNav: these rows are drawn as InvisibleButtons, which ImGui
+    // otherwise marks NoNav. Keyboard menus need them focusable.
+    const bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h),
+                                                ImGuiButtonFlags_EnableNav);
     const bool hovered = ImGui::IsItemHovered();
     ImGui::PopID();
 
@@ -546,8 +553,15 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
 
     const bool local = track.id.rfind("local:", 0) == 0;
     const bool liked = is_track_liked(state, track.id);
+    if (menu_row("About this song", UiIcon::Info))
+        ui_song_about_request(track);
     if (menu_row(liked ? "Unlike" : "Like", UiIcon::Heart, false, false, liked))
         toggle_like(state, track);
+    // Keyboard-opened menus are not initialised by ImGui's nav the way a
+    // keyboard-navigated menu is; give the first row the default focus so
+    // j/k (translated to arrow keys) have something to move from.
+    if (ImGui::IsWindowAppearing() && ui_kbd::enabled())
+        ImGui::SetItemDefaultFocus();
 
     if (menu_row("Play next", UiIcon::Next))
     {
@@ -740,8 +754,12 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     menu_divider();
     static char new_name[128] = "";
     static bool s_add_menu_open = false;
-    if (menu_row("Add to playlist", UiIcon::Playlist, false, true))
+    if (menu_row("Add to playlist", UiIcon::Playlist, false, true) ||
+        g_menu_add_to_playlist)
+    {
         ImGui::OpenPopup("##add_to_playlist");
+        g_menu_add_to_playlist = false;
+    }
     ImGui::SetNextWindowSizeConstraints(ImVec2(252.0f * m.layout_scale, 0.0f),
                                         ImVec2(330.0f * m.layout_scale, FLT_MAX));
     if (ImGui::BeginPopup("##add_to_playlist"))
@@ -1136,8 +1154,10 @@ bool ui_pill_button(const char *id, const char *label, UiIcon icon, ImVec2 pos, 
     if (!enabled)
         ImGui::BeginDisabled();
     ImGui::InvisibleButton("##radio_pill", size);
-    const bool hovered = enabled && ImGui::IsItemHovered();
-    const bool clicked = enabled && ImGui::IsItemClicked();
+    const ui_kbd::ItemResult kb = enabled ? ui_kbd::item(size.y * 0.5f)
+                                          : ui_kbd::ItemResult{};
+    const bool hovered = enabled && (ImGui::IsItemHovered() || kb.focused);
+    bool clicked = enabled && (ImGui::IsItemClicked() || kb.activated);
     if (!enabled)
         ImGui::EndDisabled();
     ImGui::PopID();
@@ -1217,6 +1237,9 @@ bool ui_touch_tap_recent()
 TrackRowResult ui_track_row(AppState &state, const Track &track, int index, const TrackRowOptions &opt)
 {
     TrackRowResult result;
+    // The row is the navigation target; its inline buttons must not become
+    // separate focus stops.
+    ui_kbd::SuspendItems suspend_items;
     const UiMetrics &m = ui_m();
     ImGui::PushID(index);
     const float row_x = ImGui::GetCursorScreenPos().x;
@@ -1311,12 +1334,18 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     ImGui::InvisibleButton("##track_row", ImVec2(hit_w, row_h),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
     const bool hovered = ImGui::IsItemHovered();
+    const bool keyboard_focused = ui_kbd::row_focused(index);
+    const bool visual_range = ui_kbd::row_in_visual_range(index);
+    if (visual_range && !state.selection_context.empty() && !track.id.empty())
+        state.selected_track_ids.insert(track.id);
     const bool double_clicked = hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
     const bool right_clicked = hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
     result.hovered = hovered;
-    // Pipe the hovered row to the main loop: after a short dwell it warms the
-    // stream URL so a click starts instantly (see prefetch_hovered_track).
-    if (hovered && !track.id.empty())
+    result.keyboard_focused = keyboard_focused;
+    // Pipe the hovered/focused row to the main loop: after a short dwell it
+    // warms the stream URL so a click starts instantly (see
+    // prefetch_hovered_track).
+    if ((hovered || keyboard_focused) && !track.id.empty())
     {
         if (state.hovered_track_id != track.id)
         {
@@ -1325,7 +1354,7 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
         }
         state.hovered_track_frame = ImGui::GetFrameCount();
     }
-    else if (!hovered && state.hovered_track_id == track.id)
+    else if (!hovered && !keyboard_focused && state.hovered_track_id == track.id)
     {
         state.hovered_track_id.clear();
     }
@@ -1333,6 +1362,8 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     result.clicked = hovered && ImGui::IsItemClicked(ImGuiMouseButton_Left);
     result.ctrl_clicked = result.clicked && ImGui::GetIO().KeyCtrl;
     result.shift_clicked = result.clicked && ImGui::GetIO().KeyShift;
+    if (result.clicked)
+        ui_kbd::row_clicked(index);
     if (opt.draggable && opt.drag_type)
     {
         if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID))
@@ -1355,26 +1386,28 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
 
     ui_prune_hover_map(g_row_hover);
     float &hover_t = g_row_hover[ImGui::GetItemID()];
+    const bool lit = hovered || keyboard_focused;
     if (ui_animations_enabled())
     {
-        const float target = hovered ? 1.0f : 0.0f;
+        const float target = lit ? 1.0f : 0.0f;
         hover_t = ui_anim_approach(hover_t, target, 14.0f);
         if (std::fabs(hover_t - target) > 0.002f)
             ui_anim_request();
     }
     else
     {
-        hover_t = hovered ? 1.0f : 0.0f;
+        hover_t = lit ? 1.0f : 0.0f;
     }
     const float vis_hover = hover_t * appear;
 
-    if (right_clicked && opt.show_context_menu)
+    if ((right_clicked || ui_kbd::row_menu_requested(index)) && opt.show_context_menu)
         ImGui::OpenPopup("TrackContextMenu");
 
     const bool current = (!state.current_track_id.empty() && track.id == state.current_track_id);
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 row_min(row_x, draw_y);
     const ImVec2 row_max(row_x + full_w, draw_y + row_h);
+    ui_kbd::hint_row(index, row_min, row_max);
     if (current)
         dl->AddRectFilled(row_min, row_max,
                           ui_accent_u32((0.125f + 0.035f * vis_hover) * appear), m.radius_md);
@@ -1383,12 +1416,18 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     else if (vis_hover > 0.001f)
         dl->AddRectFilled(row_min, row_max,
                           ui_overlay_u32(0.045f * vis_hover), m.radius_md);
+    if (visual_range)
+        dl->AddRectFilled(row_min, row_max, ui_accent_u32(0.075f * appear), m.radius_md);
+    if (keyboard_focused)
+        dl->AddRectFilled(row_min, row_max, ui_accent_u32(0.10f * appear), m.radius_md);
     if (current || opt.selected)
         dl->AddRectFilled(ImVec2(row_x, draw_y + m.space_2),
                           ImVec2(row_x + 2.0f * m.layout_scale, draw_y + row_h - m.space_2),
                           ui_accent_u32(appear), 1.0f);
     if (opt.selected && !current)
         dl->AddRect(row_min, row_max, ui_accent_u32(0.22f * appear), m.radius_md, 0, 1.0f);
+    if (keyboard_focused)
+        ui_kbd::draw_ring(row_min, row_max, m.radius_md);
 
     if (opt.show_rank)
     {
@@ -1508,8 +1547,99 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
         result.deleted_id = track.id;
     }
 
-    if ((double_clicked || (result.clicked && ui_touch_tap_recent())) &&
-        !result.deleted && opt.auto_play_double_click)
+    // ---- Vim row actions ------------------------------------------------
+    result.activated = ui_kbd::row_activated(index);
+    const ui_kbd::Action nav_action = ui_kbd::row_action(index);
+    if (nav_action != ui_kbd::Action::None)
+    {
+        const bool local = track.id.rfind("local:", 0) == 0;
+        switch (nav_action)
+        {
+        case ui_kbd::Action::Like:
+            toggle_like(state, track);
+            break;
+        case ui_kbd::Action::Queue:
+            queue_add_end(state, track);
+            break;
+        case ui_kbd::Action::Playlist:
+            if (opt.show_context_menu)
+            {
+                g_menu_add_to_playlist = true;
+                ImGui::OpenPopup("TrackContextMenu");
+            }
+            break;
+        case ui_kbd::Action::Radio:
+            if (!local)
+                start_radio_from_track(state, track);
+            break;
+        case ui_kbd::Action::Album:
+            if (!local)
+                open_album_from_track(state, track);
+            break;
+        case ui_kbd::Action::Artist:
+            if (!local)
+                open_artist_from_track(state, track);
+            break;
+        case ui_kbd::Action::CopyLink:
+            if (!local && !track.id.empty())
+                ui_copy_to_clipboard("https://www.youtube.com/watch?v=" + track.id);
+            break;
+        case ui_kbd::Action::Download:
+            if (opt.show_download)
+                result.download_requested = true;
+            break;
+        case ui_kbd::Action::Delete:
+            if (opt.show_delete)
+            {
+                result.deleted = true;
+                result.deleted_id = track.id;
+            }
+            break;
+        case ui_kbd::Action::Select:
+            if (!state.selection_context.empty() && !track.id.empty())
+            {
+                if (state.selected_track_ids.count(track.id))
+                    state.selected_track_ids.erase(track.id);
+                else
+                    state.selected_track_ids.insert(track.id);
+                state.selection_anchor = track.id;
+            }
+            break;
+        case ui_kbd::Action::MoveUp:
+            if (opt.draggable)
+                result.move_by = -1;
+            break;
+        case ui_kbd::Action::MoveDown:
+            if (opt.draggable)
+                result.move_by = 1;
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (result.activated)
+    {
+        // Pages that play on a single click (queue, radio, YouTube, Stats)
+        // consume this like a click; pages with the shared double-click path
+        // get the play here.
+        result.clicked = true;
+        if (opt.auto_play_double_click && !result.deleted)
+            ui_play_track(state, track, index);
+    }
+
+    // Play gesture. With the "single click plays" option on, a plain click
+    // starts the track and the second half of a double click is ignored (the
+    // first click already played it). Ctrl/Shift clicks stay selection-only.
+    // Touch taps already play through the synthesized-click path.
+    bool play_gesture;
+    if (state.settings.single_click_play)
+        play_gesture = result.clicked && !double_clicked && !result.ctrl_clicked &&
+                       !result.shift_clicked && state.selection_context.empty();
+    else
+        play_gesture = double_clicked || (result.clicked && ui_touch_tap_recent());
+    if (play_gesture && !result.deleted && opt.auto_play_double_click &&
+        !result.activated)
         ui_play_track(state, track, index);
 
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + m.row_gap));
@@ -1675,7 +1805,8 @@ bool ui_primary_button(const char *label, const ImVec2 &size)
     push_button_style(true, false);
     bool clicked = ImGui::Button(label, sz);
     ImGui::PopStyleColor(5);
-    return clicked;
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    return clicked || kb.activated;
 }
 
 bool ui_secondary_button(const char *label, const ImVec2 &size)
@@ -1691,7 +1822,8 @@ bool ui_secondary_button(const char *label, const ImVec2 &size)
     push_button_style(false, false);
     bool clicked = ImGui::Button(label, sz);
     ImGui::PopStyleColor(5);
-    return clicked;
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    return clicked || kb.activated;
 }
 
 bool ui_ghost_button(const char *label, const ImVec2 &size)
@@ -1707,7 +1839,8 @@ bool ui_ghost_button(const char *label, const ImVec2 &size)
     push_button_style(false, true);
     bool clicked = ImGui::Button(label, sz);
     ImGui::PopStyleColor(5);
-    return clicked;
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    return clicked || kb.activated;
 }
 
 void ui_empty_state(UiIcon icon, const char *title, const char *subtitle)
@@ -1850,7 +1983,7 @@ void ui_searching_state(UiIcon icon, const char *title, const char *subtitle)
 
 MediaCardResult ui_media_card(const char *id, const std::string &title, const std::string &meta,
                               const std::string &thumb_url, float width, float art_size,
-                              bool circular, bool current, float alpha)
+                              bool circular, bool current, float alpha, int nav_index)
 {
     MediaCardResult r;
     const UiMetrics &m = ui_m();
@@ -1867,10 +2000,17 @@ MediaCardResult ui_media_card(const char *id, const std::string &title, const st
 
     ImGui::InvisibleButton(id, ImVec2(width, card_h),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    r.hovered = ImGui::IsItemHovered();
-    r.clicked = r.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    if (nav_index >= 0)
+        ui_kbd::hint_row(nav_index, pos, ImVec2(pos.x + width, pos.y + card_h));
+    const bool nav_focused = nav_index >= 0 && ui_kbd::row_focused(nav_index);
+    r.hovered = ImGui::IsItemHovered() || nav_focused;
+    r.clicked = (r.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) ||
+                (nav_index >= 0 && ui_kbd::row_activated(nav_index));
     r.double_clicked = r.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-    r.right_clicked = r.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    r.right_clicked = (r.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ||
+                      (nav_index >= 0 && ui_kbd::row_menu_requested(nav_index));
+    if (nav_index >= 0 && ui_kbd::row_scroll_requested(nav_index))
+        ImGui::SetScrollHereY(0.5f);
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const float art_x = circular ? pos.x + (width - art_size) * 0.5f : pos.x;
@@ -1880,7 +2020,13 @@ MediaCardResult ui_media_card(const char *id, const std::string &title, const st
         dl->AddRectFilled(ImVec2(pos.x - m.space_1, pos.y - m.space_1),
                           ImVec2(pos.x + width + m.space_1, pos.y + card_h + m.space_1),
                           current ? ui_accent_u32(0.13f * card_alpha)
-                                  : ui_overlay_u32(0.045f * card_alpha), m.radius_md);
+                                  : (nav_focused ? ui_accent_u32(0.10f * card_alpha)
+                                                 : ui_overlay_u32(0.045f * card_alpha)),
+                          m.radius_md);
+    if (nav_focused)
+        ui_kbd::draw_ring(ImVec2(pos.x - m.space_1, pos.y - m.space_1),
+                          ImVec2(pos.x + width + m.space_1, pos.y + card_h + m.space_1),
+                          m.radius_md);
     draw_art(dl, thumb_url, amin, amax, m.radius_md, circular, card_alpha);
     if (r.hovered)
     {
@@ -1909,4 +2055,42 @@ MediaCardResult ui_media_card(const char *id, const std::string &title, const st
 
     ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + card_h + m.card_gap));
     return r;
+}
+
+// Choice menu for a track with several credited artists (e.g. a collaboration
+// row). The primary credit reuses the track's artist_id; the rest resolve by
+// name in the background.
+void ui_artist_picker_popup(AppState &state, const char *popup_id,
+                            const std::vector<std::string> &names,
+                            const std::string &first_artist_id)
+{
+    if (names.size() < 2)
+        return;
+    const UiMetrics &m = ui_m();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(m.space_4, m.space_3 + 2.0f * m.layout_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui_popup_bg());
+    ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(320.0f * m.layout_scale, 0.0f),
+                                        ImVec2(460.0f * m.layout_scale, FLT_MAX));
+    if (ImGui::BeginPopup(popup_id))
+    {
+        ui_push_micro();
+        ImGui::TextColored(ui_c().text_muted, "GO TO ARTIST");
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, m.space_1));
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            ImGui::PushID((int)i);
+            if (ui_menu_row(names[i].c_str(), UiIcon::Artist))
+                open_artist_by_name(state, names[i],
+                                    i == 0 ? first_artist_id : std::string());
+            ImGui::PopID();
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
 }
