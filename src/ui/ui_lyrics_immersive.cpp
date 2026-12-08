@@ -628,7 +628,8 @@ void draw_rows(ImDrawList *dl, ImFont *font, const TextLayout &lay, ImVec2 cente
 // subtle glow around the letter currently being sung.
 bool draw_words_app(ImDrawList *dl, ImFont *font, float size, ImVec2 center,
                     float max_w, const RichLyricLine &line, double t,
-                    double line_start_at, double line_end_at, float alpha)
+                    double line_start_at, double line_end_at, float alpha,
+                    float glow_tail = 0.0f, float line_h = 0.0f)
 {
     struct W
     {
@@ -689,7 +690,10 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float size, ImVec2 center,
         return false;
 
     float x = center.x - total_w * 0.5f;
-    const float y = center.y - size * 0.5f;
+    // Match draw_rows(): text is centred on the line box, not on the glyph
+    // size. Using size*0.5 here made the line jump a few pixels when the
+    // renderer hands over from the word sweep to the plain row.
+    const float y = center.y - (line_h > 0.0f ? line_h : size) * 0.5f;
     const ImU32 accent = ui_accent_text_u32();
     const ImU32 dim = ui_text_dim_u32();
     for (std::size_t wi = 0; wi < words.size(); ++wi)
@@ -701,6 +705,54 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float size, ImVec2 center,
         {
             dl->AddText(font, size, ImVec2(x, y), ui_with_alpha(accent, alpha),
                         w.text.c_str());
+            // Let the final word keep the active-syllable glow while the verse
+            // rises: glow_tail comes from the line's on-screen distance, so the
+            // effect fades with the upward motion instead of a timer.
+            if (wi + 1 == words.size() && glow_tail > 0.001f)
+            {
+                std::string trimmed = w.text;
+                while (!trimmed.empty() &&
+                       (trimmed.back() == ' ' || trimmed.back() == '\t'))
+                    trimmed.pop_back();
+                if (!trimmed.empty())
+                {
+                    const char *begin = trimmed.c_str();
+                    const char *endp = begin + trimmed.size();
+                    const char *last = begin;
+                    const char *it = begin;
+                    while (it < endp)
+                    {
+                        last = it;
+                        it = next_cp(it, endp);
+                    }
+                    const std::string glyph(last, (std::size_t)(endp - last));
+                    const float prefix = measure(
+                        font, size, std::string(begin, (std::size_t)(last - begin)));
+                    // Continue the syllable effect: the letter grows and glows
+                    // briefly as the verse starts to rise, then both decay with
+                    // glow_tail while it travels upward.
+                    const float boost =
+                        clampf((float)((t - w.end) / 0.12), 0.0f, 1.0f) * glow_tail;
+                    const float gs = size * (1.0f + 0.16f * boost);
+                    const float gw0 = measure(font, size, glyph);
+                    const float gw = measure(font, gs, glyph);
+                    const float dx = (gw0 - gw) * 0.5f;
+                    const float dy = (size - gs) * 0.5f;
+                    const float o = 1.5f;
+                    const float a = alpha * 0.10f * glow_tail;
+                    dl->AddText(font, gs, ImVec2(x + prefix + dx - o, y + dy),
+                                ui_with_alpha(accent, a), glyph.c_str());
+                    dl->AddText(font, gs, ImVec2(x + prefix + dx + o, y + dy),
+                                ui_with_alpha(accent, a), glyph.c_str());
+                    dl->AddText(font, gs, ImVec2(x + prefix + dx, y + dy - o),
+                                ui_with_alpha(accent, a), glyph.c_str());
+                    dl->AddText(font, gs, ImVec2(x + prefix + dx, y + dy + o),
+                                ui_with_alpha(accent, a), glyph.c_str());
+                    if (boost > 0.001f)
+                        dl->AddText(font, gs, ImVec2(x + prefix + dx, y + dy),
+                                    ui_with_alpha(accent, alpha * boost), glyph.c_str());
+                }
+            }
         }
         else if (!current)
         {
@@ -2610,6 +2662,79 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     const bool is_active = !preview && is_active_line(i);
                     if (is_active)
                         alpha = std::max(alpha, view_a * reveal);
+
+                    const bool word_line =
+                        i < (int)lx->rich.size() &&
+                        !lx->rich[(std::size_t)i].words.empty();
+                    const double line_end_at = effective_end_time(*lx, i);
+                    // Word timings can outlast the line's own end (provider
+                    // gaps, split singers); the syllable currently being sung
+                    // must stay active until the last word really ends.
+                    double sing_end = line_end_at;
+                    if (word_line && !lx->rich[(std::size_t)i].words.empty())
+                    {
+                        const double last_word_end =
+                            lx->rich[(std::size_t)i].words.back().end_ms / 1000.0;
+                        if (last_word_end > sing_end)
+                            sing_end = last_word_end;
+                    }
+                    const double handoff_end =
+                        sing_end > 0.0 ? sing_end : inferred_line_end(*lx, i);
+                    const bool finished =
+                        !preview && handoff_end > 0.0 && tplay >= handoff_end;
+                    // A word-timed line keeps its per-letter sweep and glow
+                    // until its own last word ends, even after the next line
+                    // has taken the active role (provider timings overlap). This
+                    // carries the last letter's glow up the screen instead of
+                    // cutting it at the handoff.
+                    const bool still_singing =
+                        word_line && !preview &&
+                        tplay >= effective_start_time(*lx, i) &&
+                        (sing_end <= 0.0 || tplay <= sing_end + 0.30);
+                    if (still_singing)
+                        alpha = std::max(alpha, view_a * 0.55f);
+
+                    // After the last syllable ends, the glow follows the verse
+                    // up: d runs 0 (focal) to -1 (one line above), so the halo
+                    // fades with the upward motion instead of a timer.
+                    float glow_tail = 0.0f;
+                    if (word_line && !preview && tplay >= sing_end && d > -1.4f)
+                        glow_tail = clampf((1.4f + d) / 1.4f, 0.0f, 1.0f);
+                    if (glow_tail > 0.0f)
+                        alpha = std::max(alpha, view_a * (0.34f + 0.21f * glow_tail));
+
+                    // Already-sung lines keep the accent tint so the view reads
+                    // as a transcript. The tint follows the verse as it slides
+                    // up (and the line's own end time), so the colour keeps
+                    // animating instead of snapping once the line is passed.
+                    float read_t = 0.0f;
+                    if (!is_active && !preview && !lyric_intro)
+                    {
+                        read_t = clampf(-d, 0.0f, 1.0f);
+                        const double line_end = inferred_line_end(*lx, i);
+                        if (line_end > 0.0 && tplay > line_end)
+                            read_t = std::max(
+                                read_t,
+                                clampf((float)((tplay - line_end) / 0.45), 0.0f, 1.0f));
+                    }
+                    if (!is_active && finished)
+                    {
+                        // Cooling handoff: start at the active brightness and
+                        // settle to the read-line floor over 0.45 s.
+                        const float cool =
+                            clampf((float)((tplay - handoff_end) / 0.45), 0.0f, 1.0f);
+                        alpha = std::max(alpha, view_a * (0.55f - 0.21f * cool));
+                        read_t = std::max(read_t, cool);
+                    }
+                    else if (read_t > 0.0f)
+                        alpha = std::max(alpha, view_a * 0.34f * read_t);
+                    // Read lines keep the full accent colour (dimmed only by
+                    // alpha): finishing the sweep and becoming "past" is a
+                    // fade, not a colour snap. Upcoming lines stay neutral.
+                    const ImU32 row_col =
+                        (is_active || finished || read_t > 0.0f)
+                            ? ui_accent_text_u32()
+                            : ui_text_dim_u32();
                     TextLayout lay = layout_text(font, lx->lines[i], max_text_w,
                                                  uniform_size, uniform_size);
                     const float size = lay.size;
@@ -2662,14 +2787,15 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                         if (state.playing && karaoke >= 0.0f && karaoke < 1.0f)
                             animating = true;
                     }
-                    if (is_active && i < (int)lx->rich.size())
+                    if ((is_active || still_singing || glow_tail > 0.0f) &&
+                        i < (int)lx->rich.size())
                         drew_words = draw_words_app(
                             dl, font, size, line_center, max_text_w, lx->rich[(size_t)i],
                             tplay, effective_start_time(*lx, i),
-                            effective_end_time(*lx, i), alpha);
+                            effective_end_time(*lx, i), alpha, glow_tail,
+                            lay.line_h);
                     if (!drew_words)
-                        draw_rows(dl, font, lay, line_center,
-                                  is_active ? ui_accent_text_u32() : ui_text_dim_u32(),
+                        draw_rows(dl, font, lay, line_center, row_col,
                                   alpha, 1.0f,
                                   is_active ? (0.22f + 0.38f * g_imm.pulse) : 0.0f,
                                   karaoke, is_active ? (i == center_idx ? 0.45f : 1.0f) : 0.0f);
