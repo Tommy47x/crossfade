@@ -1965,6 +1965,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
         // Cover art, blurred and held well back so the lyrics stay the focal
         // point. This uses the full-screen (512px) blur rather than the hero
         // card's 128px one, which looks blocky when stretched over a window.
+        bool have_new_bg = false;
         if (!display.thumbnail_url.empty())
         {
             const std::string hi = texture_highres_url(display.thumbnail_url, display.id);
@@ -1984,6 +1985,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 const TextureInfo info{blur, bw, bh};
                 if (cover_uv(info, w, h, u0, v0, u1, v1))
                 {
+                    have_new_bg = true;
                     const float zoom = 1.04f + (reactive ? 0.020f * au.beat +
                                                               0.008f * au.bass
                                                          : 0.0f);
@@ -2028,7 +2030,14 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 const TextureInfo info{oblur, ow, oh};
                 if (cover_uv(info, w, h, u0, v0, u1, v1))
                 {
-                    const float a = (0.34f - 0.14f * day) * (1.0f - switch_p) * view_a;
+                    // If the incoming blur is not ready yet, hold the outgoing
+                    // one at full strength instead of fading it into the bare
+                    // wash. The old alpha previously followed switch_p even
+                    // while the new layer was absent, so the backdrop went
+                    // blank and then popped back once the new blur landed.
+                    const float old_fade = have_new_bg ? (1.0f - switch_p) : 1.0f;
+                    const float a =
+                        (0.34f - 0.14f * day) * old_fade * view_a;
                     dl->AddImage((ImTextureID)(intptr_t)oblur, wp,
                                  ImVec2(wp.x + w, wp.y + h), ImVec2(u0, v0),
                                  ImVec2(u1, v1),

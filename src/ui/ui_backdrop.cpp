@@ -972,7 +972,15 @@ constexpr size_t kHeroBlurCacheMax = 24;
 // The full-screen lyrics view stretches its cover across the whole window;
 // the hero's 128px texture is visibly blocky at that size.
 constexpr int kImmersiveBlurSize = 512;
-constexpr size_t kImmersiveBlurCacheMax = 2;
+// A track change needs the outgoing and incoming blur at the same time, and
+// each cover may briefly contribute both its high-res and fallback thumbnail
+// variant. Two slots made those variants evict each other mid-crossfade,
+// which read as the background flashing between two images.
+constexpr size_t kImmersiveBlurCacheMax = 8;
+// Failed cover URLs stay pending until they succeed, so a long session could
+// otherwise accumulate every dead maxresdefault URL and re-check it forever.
+constexpr size_t kBlurPendingMax = 32;
+constexpr size_t kImmersiveBlurPendingMax = 16;
 
 GLuint g_blur_program = 0;
 GLuint g_blur_vao = 0;
@@ -1261,15 +1269,21 @@ void ensure_popup_textures(PopupBlurSlot &slot, int w, int h)
 
 void ui_hero_blur_request(const std::string &url)
 {
-    if (url.empty() || g_blur_failed || g_blur_ready.count(url))
+    if (url.empty() || g_blur_failed || g_blur_ready.count(url) ||
+        g_blur_pending.count(url))
         return;
+    if (g_blur_pending.size() >= kBlurPendingMax)
+        g_blur_pending.erase(g_blur_pending.begin());
     g_blur_pending.insert(url);
 }
 
 void ui_immersive_blur_request(const std::string &url)
 {
-    if (url.empty() || g_blur_failed || g_immersive_ready.count(url))
+    if (url.empty() || g_blur_failed || g_immersive_ready.count(url) ||
+        g_immersive_pending.count(url))
         return;
+    if (g_immersive_pending.size() >= kImmersiveBlurPendingMax)
+        g_immersive_pending.erase(g_immersive_pending.begin());
     g_immersive_pending.insert(url);
 }
 
