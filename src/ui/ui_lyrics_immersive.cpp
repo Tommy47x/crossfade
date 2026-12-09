@@ -2806,38 +2806,6 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     const ImVec2 line_center(focal.x,
                                              focal.y + d * pitch +
                                                  (1.0f - reveal) * ui_px(16.0f));
-                    if (is_active)
-                    {
-                        // A soft accent halo makes the whole simultaneous row
-                        // read as "being sung", even before its sweep arrives.
-                        // Non-focal singers get a slightly stronger halo so a
-                        // line below the focal one does not disappear into the
-                        // normal distance fade.
-                        const ImU32 glow_col = ui_accent_text_u32();
-                        const float o = ui_px(1.8f) + 1.6f * g_imm.pulse;
-                        const float ga = (i == center_idx ? 0.05f : 0.10f) *
-                                         view_a * reveal;
-                        float gy = line_center.y - lay.height * 0.5f;
-                        for (const TextRow &grow : lay.rows)
-                        {
-                            if (grow.text.empty())
-                            {
-                                gy += lay.line_h;
-                                continue;
-                            }
-                            const float gw = measure(font, size, grow.text);
-                            const float gx = focal.x - gw * 0.5f;
-                            dl->AddText(font, size, ImVec2(gx - o, gy),
-                                        ui_with_alpha(glow_col, ga), grow.text.c_str());
-                            dl->AddText(font, size, ImVec2(gx + o, gy),
-                                        ui_with_alpha(glow_col, ga), grow.text.c_str());
-                            dl->AddText(font, size, ImVec2(gx, gy - o),
-                                        ui_with_alpha(glow_col, ga), grow.text.c_str());
-                            dl->AddText(font, size, ImVec2(gx, gy + o),
-                                        ui_with_alpha(glow_col, ga), grow.text.c_str());
-                            gy += lay.line_h;
-                        }
-                    }
                     if (i == center_idx)
                     {
                         active_line_h = lay.height;
@@ -2846,18 +2814,24 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     }
                     float karaoke = -1.0f;
                     float row_glow = is_active ? (0.22f + 0.38f * g_imm.pulse) : 0.0f;
-                    float unsung_tint =
-                        is_active ? (i == center_idx ? 0.45f : 1.0f) : 0.0f;
-                    // Line-timed lyrics use a simulated sweep. Keep it running
-                    // past the hand-off until the wipe actually reaches the last
-                    // glyph, while the line rises — same treatment as the real
-                    // word timings get above.
-                    if (!word_line && !preview && !lyric_intro &&
-                        tplay >= effective_start_time(*lx, i))
+                    // The un-sung part of the line stays neutral: it must not
+                    // look highlighted before the karaoke sweep reaches it.
+                    float unsung_tint = 0.0f;
+                    // Every synced line gets the simulated sweep as a fallback.
+                    // Word-timed lines normally use draw_words_app(), but this
+                    // also covers a word-timed line that is too wide for that
+                    // renderer. Computing the fraction even before the vocal
+                    // guard elapses keeps the line un-highlighted instead of
+                    // flashing fully accent until the sweep starts.
+                    if (!preview && !lyric_intro)
                     {
                         const float kf = line_karaoke_fraction(*lx, i, tplay);
                         const float rise = clampf((1.4f + d) / 1.4f, 0.0f, 1.0f);
-                        if (is_active || (rise > 0.0f && (kf < 0.999f || finished)))
+                        const bool sweep_after_start =
+                            tplay >= effective_start_time(*lx, i);
+                        if (is_active ||
+                            (sweep_after_start && rise > 0.0f &&
+                             (kf < 0.999f || finished)))
                         {
                             karaoke = kf;
                             if (!is_active && rise > 0.0f)
