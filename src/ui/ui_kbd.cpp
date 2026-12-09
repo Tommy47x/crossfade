@@ -1189,7 +1189,7 @@ void palette_execute(AppState &state, const char *raw)
     else if (head == "playlists")
         go(Tab::Playlists);
     else if (head == "youtube")
-        go(Tab::YouTube);
+        go(Tab::Playlists);
     else if (head == "queue")
         go(Tab::Queue);
     else if (head == "settings")

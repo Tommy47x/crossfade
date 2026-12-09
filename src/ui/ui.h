@@ -148,6 +148,15 @@ void bans_apply_to_state(AppState &state);
 // the nearest space when there is no sensible punctuation). Returns one entry
 // when no split is useful. Used by both the docked panel and immersive view.
 std::vector<std::string> split_lyric_display(const std::string &text);
+
+// Pulls the account's YouTube playlists into the unified Playlists panel and
+// sidebar (cached first, then one refresh). Safe to call every frame.
+void ensure_youtube_playlists(AppState &state);
+
+// Context menu for a YouTube playlist row (Play all / Download all / Export /
+// Refresh). `popup_id` must be unique per call site.
+void ui_youtube_playlist_context_menu(AppState &state, const std::string &id,
+                                      const char *popup_id);
 void queue_move(AppState &state, int from, int to);
 void queue_clear(AppState &state);
 

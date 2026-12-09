@@ -167,7 +167,7 @@ void stop_notifications();
 // ---- Background workers (app_workers.cpp) ----
 void cover_sweep_worker(std::vector<Track> tracks);
 void maybe_sweep_missing_covers();
-void background_download(const std::string &video_id);
+bool background_download(const std::string &video_id);
 void background_video_download(const std::string &video_id, int max_height);
 
 // ---- Playlist MP3 export (playlist_export.cpp) ----

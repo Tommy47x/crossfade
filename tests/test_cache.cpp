@@ -148,13 +148,13 @@ int main()
     check(cached.lines.size() == 1, "stale cache is still a fallback");
 
     write_file(lyrics / "english.json",
-               "{\"version\":5,\"synced\":true,\"translation_state\":\"not_needed\","
+               "{\"version\":6,\"synced\":true,\"translation_state\":\"not_needed\","
                "\"lines\":[{\"t\":1,\"text\":\"Hello\"}]}");
     check(load_lyrics_cache("english", cached), "English lyrics cache is fresh");
     check(cached.translation_state == "not_needed", "translation state parsed");
 
     write_file(lyrics / "failed.json",
-               "{\"version\":5,\"synced\":true,\"translation_state\":\"failed\","
+               "{\"version\":6,\"synced\":true,\"translation_state\":\"failed\","
                "\"lines\":[{\"t\":1,\"text\":\"Salut\"}]}");
     check(!load_lyrics_cache("failed", cached), "failed translation is refetched");
 
@@ -168,7 +168,7 @@ int main()
     line.translation = "Hello";
     fresh.rich.push_back(line);
     save_lyrics_cache("saved", fresh);
-    check(load_lyrics_cache("saved", cached), "saved v5 lyrics cache is fresh");
+    check(load_lyrics_cache("saved", cached), "saved v6 lyrics cache is fresh");
     check(cached.translation_state == "done", "saved translation state kept");
     check(cached.rich.size() == 1 && cached.rich[0].translation == "Hello",
           "saved translation kept");

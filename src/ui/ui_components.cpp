@@ -777,10 +777,12 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
             new_name[0] = '\0';
             s_add_menu_open = true;
         }
-        if (!state.playlists.empty())
+        const bool has_local = !state.playlists.empty();
+        const bool has_yt = !backend_is_guest() && !state.youtube_playlists.empty();
+        if (has_local || has_yt)
         {
-            const float list_h = std::min(230.0f * m.layout_scale,
-                                          ImGui::GetIO().DisplaySize.y * 0.34f);
+            const float list_h = std::min(260.0f * m.layout_scale,
+                                          ImGui::GetIO().DisplaySize.y * 0.40f);
             if (ImGui::BeginChild("##pl_list", ImVec2(0.0f, list_h), ImGuiChildFlags_None,
                                   ImGuiWindowFlags_NoBackground))
             {
@@ -792,6 +794,86 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
                         state.playlists[i].tracks.push_back(track);
                         save_playlist(pl.name, state.playlists[i].tracks);
                         wb_sync_playlist(pl.name, state.playlists[i].tracks);
+                        ui_notify(UiNotifyType::Success, "Added to playlist",
+                                  pl.name + " \xC2\xB7 " +
+                                      (track.title.empty() ? "Track" : track.title),
+                                  3.0f);
+                        ImGui::CloseCurrentPopup();
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                if (has_yt)
+                {
+                    if (has_local)
+                        menu_divider();
+                    ui_push_small();
+                    ImGui::TextColored(ui_c().text_muted, "YouTube Music");
+                    ImGui::PopFont();
+                    for (int i = 0; i < (int)state.youtube_playlists.size(); ++i)
+                    {
+                        const YouTubePlaylist &pl = state.youtube_playlists[i];
+                        ImGui::PushID(700000 + i);
+                        if (menu_row(pl.title.empty() ? "Untitled" : pl.title.c_str(),
+                                     UiIcon::Video))
+                        {
+                            if (pl.id == "LM")
+                            {
+                                if (writeback_enabled())
+                                {
+                                    wb_like(track.id, true);
+                                    ui_notify(UiNotifyType::Success, "Liked",
+                                              "Added to Liked Music.", 3.0f);
+                                }
+                                else
+                                {
+                                    ui_notify(UiNotifyType::Info, "Sync is off",
+                                              "Enable Settings \xE2\x86\x92 YouTube "
+                                              "Music \xE2\x86\x92 Sync to YouTube "
+                                              "Music to use Liked Music.",
+                                              6.0f);
+                                }
+                            }
+                            else
+                            {
+                                const std::string pid = pl.id;
+                                const std::string vid = track.id;
+                                const std::string name = pl.title;
+                                writeback_enqueue([pid, vid, name] {
+                                    if (!backend_add_playlist_items(pid, {vid}))
+                                    {
+                                        BackendError err = take_backend_error();
+                                        ui_notify(UiNotifyType::Error,
+                                                  "Couldn't add to playlist",
+                                                  err ? err.message
+                                                      : "YouTube Music did not "
+                                                        "accept the request.",
+                                                  6.0f);
+                                    }
+                                    (void)name;
+                                });
+                                // Optimistically extend the open contents cache.
+                                if (state.youtube_playlist_loaded_id == pl.id)
+                                {
+                                    auto cur =
+                                        std::atomic_load(&state.youtube_playlist_tracks);
+                                    if (cur)
+                                    {
+                                        auto copy = std::make_shared<std::vector<Track>>(*cur);
+                                        copy->push_back(track);
+                                        std::atomic_store(
+                                            &state.youtube_playlist_tracks,
+                                            std::shared_ptr<const std::vector<Track>>(copy));
+                                    }
+                                }
+                                ui_notify(UiNotifyType::Success, "Added to playlist",
+                                          (name.empty() ? "YouTube playlist" : name) +
+                                              " updated.",
+                                          3.5f);
+                            }
+                            ImGui::CloseCurrentPopup();
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::PopID();
                     }
                 }
             }
@@ -1635,7 +1717,7 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     bool play_gesture;
     if (state.settings.single_click_play)
         play_gesture = result.clicked && !double_clicked && !result.ctrl_clicked &&
-                       !result.shift_clicked && state.selection_context.empty();
+                       !result.shift_clicked;
     else
         play_gesture = double_clicked || (result.clicked && ui_touch_tap_recent());
     if (play_gesture && !result.deleted && opt.auto_play_double_click &&

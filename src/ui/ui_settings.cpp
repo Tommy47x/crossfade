@@ -191,6 +191,10 @@ void save_settings(const Settings &settings)
         << std::max(0, std::min(1, settings.lyrics_effect_style)) << ","
         << "\"lyrics_panel_open\":" << (settings.lyrics_panel_open ? "true" : "false") << ","
         << "\"lyrics_panel_width\":" << settings.lyrics_panel_width << ","
+        << "\"lyrics_immersive_translations\":"
+        << (settings.lyrics_immersive_translations ? "true" : "false") << ","
+        << "\"lyrics_translation_language\":\""
+        << json_escape(settings.lyrics_translation_language) << "\","
         << "\"ui_scale\":" << settings.ui_scale << ","
         << "\"ui_text_scale\":" << settings.ui_text_scale << ","
         << "\"ui_widget_scale\":" << settings.ui_widget_scale << ","
@@ -286,6 +290,7 @@ void save_settings(const Settings &settings)
     }
     out << ",\"discord_client_id\":\"" << settings.discord_client_id << "\""
         << ",\"server_sync\":" << (settings.server_sync ? "true" : "false")
+        << ",\"playlist_pull\":" << (settings.playlist_pull ? "true" : "false")
         << ",\"notes\":\"" << json_escape(settings.notes) << "\""
         << ",\"party\":{"
         << "\"name\":\"" << json_escape(settings.party.name) << "\""
@@ -529,6 +534,8 @@ Settings load_settings()
         s.discord_client_id = get_str("discord_client_id");
         if (json.find("\"server_sync\"") != std::string::npos)
             s.server_sync = get_bool("server_sync");
+        if (json.find("\"playlist_pull\"") != std::string::npos)
+            s.playlist_pull = get_bool("playlist_pull");
         s.ytdl_browser = get_str("ytdl_browser");
         if (s.ytdl_browser.empty())
             s.ytdl_browser = "firefox";
@@ -546,6 +553,16 @@ Settings load_settings()
         const int legacy_effect =
             (int)std::lround(get_float("lyrics_effect_style"));
         s.lyrics_effect_style = legacy_effect == 2 ? 1 : 0;
+        // Defaults to shown; an absent key in an older settings file keeps it.
+        if (json.find("\"lyrics_immersive_translations\"") != std::string::npos)
+            s.lyrics_immersive_translations =
+                get_bool("lyrics_immersive_translations");
+        if (json.find("\"lyrics_translation_language\"") != std::string::npos)
+        {
+            const std::string lang = get_str("lyrics_translation_language");
+            if (!lang.empty())
+                s.lyrics_translation_language = lang;
+        }
         // Keep the struct default (open) when the key is absent from an
         // older settings file -- get_bool would report false for a missing key.
         if (json.find("\"lyrics_panel_open\"") != std::string::npos)
@@ -2786,6 +2803,10 @@ void draw_settings_panel(AppState &state)
             writeback_set_enabled(state.settings.server_sync && !backend_is_guest());
             save = true;
         }
+        if (settings_toggle_row("##playlist_pull", "Load YouTube playlists automatically",
+                                &state.settings.playlist_pull,
+                                "Pull your account playlists into the Playlists panel on open (cached, read-only). Turning this off leaves them to a manual refresh."))
+            save = true;
         settings_row_label("Discord Rich Presence",
                            state.settings.discord_client_id.empty() ? "Off" : "Configured",
                            "Paste an application client id from discord.com/developers. Restart crossfade after changing it.");
@@ -2999,6 +3020,43 @@ void draw_settings_panel(AppState &state)
             save = true;
 
         settings_group_label("Immersive lyrics");
+        if (settings_toggle_row("##lyrics_translations", "Line translations",
+                                &state.settings.lyrics_immersive_translations,
+                                "Show the translated (or romanized) meaning of the active line in a card under it. Turn off to keep only the original lyric."))
+            save = true;
+        settings_gap();
+        {
+            static const char *langs[] = {
+                "English", "Romanian", "Spanish", "French", "German", "Italian",
+                "Portuguese", "Dutch", "Polish", "Turkish", "Russian", "Ukrainian",
+                "Japanese", "Korean", "Chinese (Simplified)", "Chinese (Traditional)",
+                "Arabic", "Hindi", "Indonesian", "Vietnamese", "Swedish", "Danish",
+                "Finnish", "Norwegian", "Czech", "Greek", "Hebrew", "Thai"};
+            static const char *codes[] = {
+                "en", "ro", "es", "fr", "de", "it", "pt", "nl", "pl", "tr", "ru",
+                "uk", "ja", "ko", "zh-CN", "zh-TW", "ar", "hi", "id", "vi", "sv",
+                "da", "fi", "no", "cs", "el", "he", "th"};
+            int current = 0;
+            for (int i = 0; i < (int)IM_ARRAYSIZE(codes); ++i)
+                if (state.settings.lyrics_translation_language == codes[i])
+                {
+                    current = i;
+                    break;
+                }
+            settings_row_label(
+                "Translation language", langs[current],
+                "Language the line translation is written in. Lyrics already "
+                "cached in another language are fetched again when this changes.");
+            ImGui::SetNextItemWidth(field_w);
+            if (ImGui::Combo("##lyrics_translation_language", &current, langs,
+                             IM_ARRAYSIZE(langs)))
+            {
+                state.settings.lyrics_translation_language = codes[current];
+                state.lyrics_refresh_requested = true;
+                save = true;
+            }
+        }
+        settings_gap();
         {
             static const char *effect_styles[] = {"Circle", "Off"};
             const int style =

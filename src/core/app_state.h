@@ -74,6 +74,17 @@ struct AppState
     // Which playlist the in-flight contents fetch belongs to. A fast second
     // click supersedes it; the stale worker is discarded by the request token.
     std::string youtube_playlist_loading_id;
+    // Unified Playlists panel: when non-empty, the right pane shows this
+    // YouTube playlist instead of the selected local one.
+    std::string playlists_youtube_id;
+    // Deferred action requested from a YouTube playlist context menu
+    // (1 = play all, 2 = download all, 3 = export MP3); executed once the
+    // contents are available in the pane.
+    std::string yt_action_id;
+    int yt_action_kind = 0;
+    // Sequential "download all" batch started from a playlist menu.
+    std::vector<Track> download_batch;
+    std::string download_batch_name;
     std::atomic<uint64_t> youtube_playlist_request{0};
     // Account-playlist list fetches are account-scoped too. Signing in/out or
     // pressing Retry invalidates an older worker so it cannot reinstate the

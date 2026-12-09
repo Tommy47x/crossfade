@@ -28,7 +28,8 @@ bool artist_of(const std::string &video_id, std::string &json, std::string &erro
 bool search_all(const std::string &query, int limit, std::string &json,
                 std::string &error);
 bool library_playlists(std::string &json, std::string &error);
-bool lyrics(const std::string &video_id, std::string &json, std::string &error);
+bool lyrics(const std::string &video_id, const std::string &target_lang,
+            std::string &json, std::string &error);
 // Song "About" data: description, view count, publish date and category from
 // the same player/microformat response as the meta lookup.
 bool song_about(const std::string &video_id, std::string &json, std::string &error);

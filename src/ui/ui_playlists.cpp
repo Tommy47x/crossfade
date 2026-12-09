@@ -12,11 +12,13 @@
 #include "tasks.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -528,9 +530,413 @@ void ui_playlist_context_tick(AppState &state)
         ui_activate_tab(state, Tab::Playlists);
 }
 
+// ---------------------------------------------------------------------------
+// Unified Playlists: YouTube playlists are pulled read-only into the same
+// panel by default (settings.playlist_pull). Pushing stays opt-in per local
+// playlist.
+// ---------------------------------------------------------------------------
+
+void ensure_youtube_playlists(AppState &state)
+{
+    if (backend_is_guest())
+        return;
+    std::lock_guard<std::recursive_mutex> lock(state.youtube_mutex);
+    const bool pull = state.settings.playlist_pull;
+    if (!state.youtube_playlists_loaded && !state.youtube_playlists_loading.load())
+    {
+        std::string raw;
+        if (!cache_older_than_auth(youtube_playlists_cache_path()) &&
+            read_text_file(youtube_playlists_cache_path(), raw) && !raw.empty())
+        {
+            auto cached = parse_youtube_playlists_response(raw);
+            if (!cached.empty())
+            {
+                state.youtube_playlists = std::move(cached);
+                state.youtube_playlists_loaded = true;
+                state.youtube_playlists_refreshed = false;
+            }
+        }
+        if (!state.youtube_playlists_loaded && pull)
+        {
+            state.youtube_playlists_loading = true;
+            const uint64_t token =
+                state.youtube_playlists_request.fetch_add(1, std::memory_order_relaxed) + 1;
+            tasks::spawn("youtube", [&state, token]() {
+                auto pls = fetch_youtube_playlists();
+                BackendError err = take_backend_error();
+                const bool got = !pls.empty();
+                if (!got && err)
+                    ui_notify_backend_error(err);
+                std::lock_guard<std::recursive_mutex> lock(state.youtube_mutex);
+                if (token != state.youtube_playlists_request.load(std::memory_order_relaxed))
+                    return;
+                if (got)
+                    state.youtube_playlists = std::move(pls);
+                state.youtube_playlists_loaded = true;
+                state.youtube_playlists_loading = false;
+                state.youtube_playlists_refreshed = got || !err;
+                state.repaint_requested = true;
+            });
+        }
+        return;
+    }
+    if (!pull)
+        return;
+    // A cached list is stale by definition: one silent refresh per session.
+    if (state.youtube_playlists_loaded && !state.youtube_playlists_loading.load() &&
+        !state.youtube_playlists_refreshed && state.youtube_playlists_retry_at == 0.0)
+    {
+        state.youtube_playlists_loading = true;
+        const uint64_t token =
+            state.youtube_playlists_request.fetch_add(1, std::memory_order_relaxed) + 1;
+        tasks::spawn("youtube", [&state, token]() {
+            auto pls = fetch_youtube_playlists();
+            BackendError err = take_backend_error();
+            const bool got = !pls.empty();
+            std::lock_guard<std::recursive_mutex> lock(state.youtube_mutex);
+            if (token != state.youtube_playlists_request.load(std::memory_order_relaxed))
+                return;
+            if (got)
+            {
+                state.youtube_playlists = std::move(pls);
+                state.youtube_playlists_refreshed = true;
+            }
+            else
+            {
+                // Leave the cached rows alone and don't retry every frame.
+                state.youtube_playlists_refreshed = true;
+                state.youtube_playlists_retry_at = 0.0;
+            }
+            state.youtube_playlists_loading = false;
+            state.repaint_requested = true;
+        });
+    }
+}
+
+static void ensure_youtube_playlist_tracks(AppState &state, const std::string &id)
+{
+    if (id.empty() || backend_is_guest())
+        return;
+    std::lock_guard<std::recursive_mutex> lock(state.youtube_mutex);
+    if (state.youtube_playlist_loading_id == id)
+        return;
+    if (state.youtube_playlist_loaded_id != id)
+    {
+        std::string raw;
+        const std::string cache_path = youtube_playlist_cache_path(id);
+        if (!cache_older_than_auth(cache_path) &&
+            read_text_file(cache_path, raw) && !raw.empty())
+        {
+            auto cached = parse_youtube_playlist_tracks_response(raw);
+            if (!cached.empty())
+            {
+                std::atomic_store(&state.youtube_playlist_tracks,
+                                  std::make_shared<const std::vector<Track>>(std::move(cached)));
+                state.youtube_playlist_loaded_id = id;
+                state.youtube_playlist_loaded_from_cache = true;
+            }
+        }
+    }
+    if (state.youtube_playlist_loaded_id != id &&
+        state.youtube_playlist_failed_id != id)
+    {
+        state.youtube_playlist_loading_id = id;
+        state.youtube_playlist_loading = true;
+        const uint64_t token =
+            state.youtube_playlist_request.fetch_add(1, std::memory_order_relaxed) + 1;
+        tasks::spawn("youtube-playlist", [&state, id, token]() {
+            auto tracks = fetch_youtube_playlist(id);
+            BackendError err = take_backend_error();
+            const bool got = !tracks.empty() || !err;
+            {
+                std::lock_guard<std::recursive_mutex> lock(state.youtube_mutex);
+                if (token != state.youtube_playlist_request.load(std::memory_order_relaxed))
+                    return;
+                state.youtube_playlist_loading_id.clear();
+                state.youtube_playlist_loading = false;
+                if (got)
+                {
+                    std::atomic_store(
+                        &state.youtube_playlist_tracks,
+                        std::make_shared<const std::vector<Track>>(std::move(tracks)));
+                    state.youtube_playlist_loaded_id = id;
+                    state.youtube_playlist_failed_id.clear();
+                    state.youtube_playlist_error_msg.clear();
+                }
+                else
+                {
+                    state.youtube_playlist_failed_id = id;
+                    state.youtube_playlist_error_msg = backend_error_user_message(err);
+                }
+                state.repaint_requested = true;
+            }
+            if (!got)
+                ui_notify_backend_error(err);
+        });
+    }
+}
+
+static void draw_playlists_youtube_contents(AppState &state)
+{
+    const UiMetrics &m = ui_m();
+    const YouTubePlaylist *pl = nullptr;
+    for (const auto &entry : state.youtube_playlists)
+        if (entry.id == state.playlists_youtube_id)
+        {
+            pl = &entry;
+            break;
+        }
+    if (!pl)
+    {
+        ui_empty_state(UiIcon::Playlist, "Playlist unavailable",
+                       "Refresh the YouTube Music playlists above");
+        return;
+    }
+
+    ensure_youtube_playlist_tracks(state, pl->id);
+    auto tracks = std::atomic_load(&state.youtube_playlist_tracks);
+    const bool current = state.youtube_playlist_loaded_id == pl->id;
+    const bool loading = state.youtube_playlist_loading.load() &&
+                         state.youtube_playlist_loading_id == pl->id;
+
+    // Shared by the header pills and the row context menu so both entry
+    // points queue the same work.
+    auto download_all = [&]() {
+        std::vector<Track> batch;
+        for (const Track &t : *tracks)
+            if (t.id.size() == 11 && find_cached_audio_path(t.id).empty())
+                batch.push_back(t);
+        state.download_batch = std::move(batch);
+        state.download_batch_name = pl->title;
+        ui_notify(UiNotifyType::Info, "Downloading playlist",
+                  std::to_string(state.download_batch.size()) +
+                      " tracks queued with lyrics and artwork.",
+                  5.0f);
+        state.repaint_requested = true;
+    };
+    auto export_mp3 = [&]() {
+        open_playlist_mp3_export(
+            state, pl->title.empty() ? "YouTube playlist" : pl->title, *tracks);
+    };
+    auto refresh_tracks = [&]() {
+        state.youtube_playlist_loaded_id.clear();
+        state.youtube_playlist_failed_id.clear();
+        state.repaint_requested = true;
+    };
+
+    // Execute a deferred context-menu action once the contents are here.
+    if (state.yt_action_id == pl->id)
+    {
+        if (current && tracks && !tracks->empty())
+        {
+            const int kind = state.yt_action_kind;
+            state.yt_action_id.clear();
+            state.yt_action_kind = 0;
+            if (kind == 1)
+                ui_play_track(state, tracks->front(), 0);
+            else if (kind == 2)
+                download_all();
+            else if (kind == 3)
+                export_mp3();
+        }
+        else if (!loading && state.youtube_playlist_failed_id == pl->id)
+        {
+            state.yt_action_id.clear();
+            state.yt_action_kind = 0;
+        }
+    }
+
+    std::string meta = std::to_string(pl->count > 0 ? pl->count : (tracks ? (int)tracks->size() : 0));
+    meta += pl->count == 1 ? " track" : " tracks";
+    ui_section_header(pl->title.empty() ? "YouTube playlist" : pl->title.c_str(),
+                      meta.c_str());
+
+    if (current && tracks && !tracks->empty())
+    {
+        // Same pill flow as the local playlist page: one row when it fits,
+        // wrapped rows on narrow panes, compact labels under 620px.
+        const float h = m.control_h;
+        const float gap = m.space_2;
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const bool compact = avail < 620.0f * m.layout_scale;
+        const float play_w = (compact ? 78.0f : 112.0f) * m.layout_scale;
+        const float download_w = (compact ? 112.0f : 158.0f) * m.layout_scale;
+        const float export_w = (compact ? 82.0f : 132.0f) * m.layout_scale;
+        const float refresh_w = (compact ? 88.0f : 126.0f) * m.layout_scale;
+        const float total_w =
+            play_w + download_w + export_w + refresh_w + gap * 3.0f;
+        const ImVec2 row_pos = ImGui::GetCursorScreenPos();
+        float x = row_pos.x;
+        float y = row_pos.y;
+        if (avail > total_w)
+            x += (avail - total_w) * 0.5f;
+
+        auto place = [&](const char *id, const char *label, UiIcon icon,
+                         float width, bool primary, bool enabled,
+                         bool *clicked) {
+            const float w = std::min(width, avail);
+            if (x > row_pos.x && x + w > row_pos.x + avail)
+            {
+                x = row_pos.x;
+                y += h + gap;
+            }
+            *clicked = ui_pill_button(id, label, icon, ImVec2(x, y),
+                                      ImVec2(w, h), primary, 1.0f, enabled);
+            x += w + gap;
+        };
+
+        bool play_clicked = false, download_clicked = false;
+        bool export_clicked = false, refresh_clicked = false;
+        place("yt_pl_play_all", "Play all", UiIcon::Play, play_w, true, true,
+              &play_clicked);
+        place("yt_pl_download_all", compact ? "Download" : "Download all",
+              UiIcon::Download, download_w, false, true, &download_clicked);
+        place("yt_pl_export_mp3", compact ? "MP3" : "Export MP3",
+              UiIcon::Download, export_w, false, true, &export_clicked);
+        place("yt_pl_refresh", "Refresh", UiIcon::Refresh, refresh_w, false,
+              !loading, &refresh_clicked);
+
+        if (play_clicked)
+            ui_play_track(state, tracks->front(), 0);
+        if (download_clicked)
+            download_all();
+        if (export_clicked)
+            export_mp3();
+        if (refresh_clicked)
+            refresh_tracks();
+
+        ImGui::SetCursorScreenPos(ImVec2(row_pos.x, y + h));
+        ImGui::Dummy(ImVec2(0.0f, m.space_2));
+
+        const double reveal_start = ui_anim_track_list_reveal("playlist:yt", *tracks);
+        const int count = (int)tracks->size();
+        const float row_pitch = ui_track_row_pitch(ui_elem("list_thumb", 44.0f));
+        ImGuiListClipper clipper;
+        clipper.Begin(count, row_pitch);
+        while (clipper.Step())
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+            {
+                const Track &track = (*tracks)[i];
+                TrackRowOptions opt;
+                opt.show_duration = true;
+                opt.art_size = ui_elem("list_thumb", 44.0f);
+                opt.reveal_start = reveal_start;
+                opt.reveal_index = std::max(0, i - clipper.DisplayStart);
+                ui_track_row(state, track, i, opt);
+            }
+        ImGui::Dummy(ImVec2(0.0f, m.space_4));
+        return;
+    }
+
+    if (loading)
+    {
+        ui_empty_state(UiIcon::Equalizer, "Loading playlist",
+                       "Fetching tracks from YouTube Music");
+        ui_anim_request();
+        return;
+    }
+    if (!state.youtube_playlist_failed_id.empty() &&
+        state.youtube_playlist_failed_id == pl->id)
+    {
+        if (ui_error_state(state.youtube_playlist_error_msg.empty()
+                               ? "Couldn't load this playlist"
+                               : state.youtube_playlist_error_msg.c_str()))
+        {
+            state.youtube_playlist_failed_id.clear();
+            state.youtube_playlist_error_msg.clear();
+            state.repaint_requested = true;
+        }
+        return;
+    }
+    ui_empty_state(UiIcon::Playlist, "Playlist is empty",
+                   "This playlist has no tracks yet");
+}
+
+void ui_youtube_playlist_context_menu(AppState &state, const std::string &id,
+                                      const char *popup_id)
+{
+    if (id.empty() || !popup_id)
+        return;
+    const UiMetrics &m = ui_m();
+    const bool glass = ui_popup_glass_supported();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(m.space_4, m.space_3 + 2.0f * m.layout_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg,
+                          glass ? ImVec4(0, 0, 0, 0) : ui_popup_bg());
+    ImGui::PushStyleColor(ImGuiCol_Border,
+                          glass ? ImVec4(0, 0, 0, 0) : ui_c().border_soft);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(240.0f * m.layout_scale, 0.0f),
+                                        ImVec2(380.0f * m.layout_scale, FLT_MAX));
+    if (ImGui::BeginPopup(popup_id))
+    {
+        ImDrawList *pdl = ImGui::GetWindowDrawList();
+        if (glass)
+        {
+            pdl->ChannelsSplit(2);
+            pdl->ChannelsSetCurrent(1);
+        }
+        const YouTubePlaylist *pl = nullptr;
+        for (const auto &entry : state.youtube_playlists)
+            if (entry.id == id)
+            {
+                pl = &entry;
+                break;
+            }
+        const std::string title = pl ? pl->title : std::string();
+        (void)title;
+        auto select_it = [&]() {
+            state.current_tab = Tab::Playlists;
+            state.playlists_youtube_id = id;
+            state.selected_playlist_index = -1;
+            state.current_playlist_source = PlaylistSource::YOUTUBE_PLAYLIST;
+            ensure_youtube_playlist_tracks(state, id);
+            state.repaint_requested = true;
+        };
+        auto request = [&](int kind) {
+            select_it();
+            state.yt_action_id = id;
+            state.yt_action_kind = kind;
+            ImGui::CloseCurrentPopup();
+        };
+        if (ui_menu_row("Play all", UiIcon::Play))
+            request(1);
+        if (ui_menu_row("Download all (audio + lyrics)", UiIcon::Download))
+            request(2);
+        if (ui_menu_row("Export as MP3", UiIcon::Download))
+            request(3);
+        if (ui_menu_row("Refresh from YouTube", UiIcon::Refresh))
+        {
+            state.youtube_playlist_loaded_id.clear();
+            state.youtube_playlist_failed_id.clear();
+            state.youtube_playlist_loading_id.clear();
+            state.youtube_playlist_refreshed_id.clear();
+            select_it();
+            ImGui::CloseCurrentPopup();
+        }
+        (void)title;
+        if (glass)
+        {
+            pdl->ChannelsSetCurrent(0);
+            const ImVec2 wp = ImGui::GetWindowPos();
+            const ImVec2 ws = ImGui::GetWindowSize();
+            const ImVec2 wmax(wp.x + ws.x, wp.y + ws.y);
+            const ImTextureID tex = ui_popup_blur_attach(pdl, wp, wmax);
+            if (tex)
+                ui_popup_glass_paint(pdl, tex, wp, wmax, m.radius_md);
+            pdl->ChannelsMerge();
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+}
+
 void draw_playlists_panel(AppState &state)
 {
     const UiMetrics &m = ui_m();
+    ensure_youtube_playlists(state);
     static int rename_index = -1;
     static char rename_buf[128] = "";
     static char new_name[128] = "";
@@ -844,6 +1250,7 @@ void draw_playlists_panel(AppState &state)
         const bool active = i == state.selected_playlist_index;
         if (clicked)
         {
+            state.playlists_youtube_id.clear();
             state.selected_playlist_index = i;
             state.current_playlist_source = PlaylistSource::PLAYLIST;
             state.local_search_active = false;
@@ -894,7 +1301,116 @@ void draw_playlists_panel(AppState &state)
         ImGui::PopID();
     }
 
-    if (state.playlists.empty())
+    if (!backend_is_guest())
+    {
+        ImGui::Dummy(ImVec2(0.0f, m.space_3));
+        ui_push_small();
+        ImGui::TextColored(ui_c().text_muted, "YouTube Music");
+        ImGui::PopFont();
+        if (state.youtube_playlists.empty())
+        {
+            ui_push_small();
+            ImGui::TextColored(ui_c().text_muted,
+                               state.youtube_playlists_loading.load()
+                                   ? "Loading playlists..."
+                                   : (state.settings.playlist_pull
+                                          ? "No playlists found."
+                                          : "Automatic loading is off."));
+            ImGui::PopFont();
+        }
+        for (int i = 0; i < (int)state.youtube_playlists.size(); ++i)
+        {
+            const YouTubePlaylist &pl = state.youtube_playlists[i];
+            const float h = pl_row_h;
+            const ImVec2 pos = ImGui::GetCursorScreenPos();
+            const float w = ImGui::GetContentRegionAvail().x;
+            ImGui::PushID(500000 + i);
+            ImGui::InvisibleButton("##yt_playlist_item", ImVec2(w, h),
+                                   ImGuiButtonFlags_MouseButtonLeft |
+                                       ImGuiButtonFlags_MouseButtonRight);
+            const bool hovered = ImGui::IsItemHovered();
+            const bool clicked = ImGui::IsItemClicked();
+            const bool active = state.playlists_youtube_id == pl.id;
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+            {
+                state.playlists_youtube_id = pl.id;
+                state.selected_playlist_index = -1;
+                state.current_playlist_source = PlaylistSource::YOUTUBE_PLAYLIST;
+                ensure_youtube_playlist_tracks(state, pl.id);
+                ImGui::OpenPopup("##yt_playlist_ctx");
+            }
+            if (clicked)
+            {
+                state.playlists_youtube_id = pl.id;
+                state.selected_playlist_index = -1;
+                state.current_playlist_source = PlaylistSource::YOUTUBE_PLAYLIST;
+                state.local_search_active = false;
+                state.local_search_results.clear();
+                state.selected_track_ids.clear();
+                state.selection_context.clear();
+                state.selection_anchor.clear();
+                ensure_youtube_playlist_tracks(state, pl.id);
+                state.repaint_requested = true;
+            }
+            const UiEntrance in =
+                ui_entrance(list_start, (int)state.playlists.size() + i + 1);
+            const ImVec2 dp(pos.x + in.dx, pos.y);
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            if (active)
+                dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                                  ui_with_alpha(ui_accent_u32(0.13f), in.alpha),
+                                  m.radius_sm);
+            else if (hovered)
+                dl->AddRectFilled(dp, ImVec2(dp.x + w, dp.y + h),
+                                  ui_with_alpha(ui_overlay_u32(0.045f), in.alpha),
+                                  m.radius_sm);
+            if (active)
+                dl->AddRectFilled(ImVec2(dp.x, dp.y + m.space_1),
+                                  ImVec2(dp.x + 3.0f * m.layout_scale,
+                                         dp.y + h - m.space_1),
+                                  ui_with_alpha(ui_accent_u32(1.0f), in.alpha), 1.5f);
+            ui_draw_icon(dl, UiIcon::Video,
+                         ImVec2(dp.x + m.space_3 + 9.0f * m.layout_scale,
+                                dp.y + h * 0.5f),
+                         18.0f * m.layout_scale,
+                         ui_with_alpha(active ? ui_accent_text_u32()
+                                              : ui_text_muted_u32(),
+                                       in.alpha),
+                         1.5f);
+            const float tx = dp.x + m.space_3 + 22.0f * m.layout_scale;
+            const std::string count =
+                pl.count > 0 ? std::to_string(pl.count) : std::string();
+            const float count_w = count.empty()
+                                      ? 0.0f
+                                      : g_ui_fonts.body
+                                            ->CalcTextSizeA(15.0f * m.text_scale,
+                                                            FLT_MAX, 0.0f,
+                                                            count.c_str())
+                                            .x +
+                                            m.space_2;
+            const float tw = w - (tx - dp.x) - count_w - m.space_2;
+            const std::string name = ui_ellipsize(
+                g_ui_fonts.medium, 19.0f,
+                pl.title.empty() ? "Untitled" : pl.title, tw);
+            dl->AddText(g_ui_fonts.medium, 19.0f * m.text_scale,
+                        ImVec2(tx, dp.y + (h - 19.0f * m.text_scale * 1.2f) * 0.5f),
+                        ui_with_alpha(active ? ui_accent_text_u32()
+                                             : (hovered ? ui_text_u32()
+                                                        : ui_text_dim_u32()),
+                                      in.alpha),
+                        name.c_str());
+            if (!count.empty())
+                dl->AddText(g_ui_fonts.body, 15.0f * m.text_scale,
+                            ImVec2(dp.x + w - count_w,
+                                   dp.y + (h - 15.0f * m.text_scale * 1.2f) * 0.5f),
+                            ui_with_alpha(ui_text_muted_u32(), in.alpha),
+                            count.c_str());
+            ui_youtube_playlist_context_menu(state, pl.id, "##yt_playlist_ctx");
+            ImGui::PopID();
+        }
+    }
+
+    if (state.playlists.empty() && state.youtube_playlists.empty())
     {
         ImGui::Dummy(ImVec2(0.0f, m.space_5));
         ui_push_small();
@@ -916,7 +1432,11 @@ void draw_playlists_panel(AppState &state)
     smooth_scroll_child();
     ui_scroll_top_begin();
 
-    if (state.selected_playlist_index < 0 || state.selected_playlist_index >= (int)state.playlists.size())
+    if (!state.playlists_youtube_id.empty())
+    {
+        draw_playlists_youtube_contents(state);
+    }
+    else if (state.selected_playlist_index < 0 || state.selected_playlist_index >= (int)state.playlists.size())
     {
         ui_empty_state(UiIcon::Playlist, "Select a playlist", "Your saved playlists live here");
     }
@@ -952,35 +1472,111 @@ void draw_playlists_panel(AppState &state)
         // The selected playlist is already highlighted in the left list, so the
         // page header shows its running time instead of repeating the name.
         ui_section_header(total.empty() ? "Playlist" : total.c_str(), meta.c_str());
-        if (!tracks.empty())
+
+        auto do_sync_toggle = [&](bool sync_on) {
+            if (!state.settings.server_sync)
+            {
+                ui_notify(UiNotifyType::Info, "Sync is off",
+                          "Turn on Settings \xE2\x86\x92 YouTube Music "
+                          "\xE2\x86\x92 Sync to YouTube Music first.",
+                          6.0f);
+            }
+            else if (sync_on)
+            {
+                set_playlist_sync(pl.name, false);
+                ui_notify(UiNotifyType::Info, "Stopped syncing",
+                          pl.name + " stays local from now on.", 4.5f);
+            }
+            else
+            {
+                set_playlist_sync(pl.name, true);
+                wb_sync_playlist(pl.name, pl.tracks);
+                ui_notify(UiNotifyType::Success, "Syncing playlist",
+                          pl.name + " will appear in YouTube Music.", 5.0f);
+            }
+            state.repaint_requested = true;
+        };
+
+        const float gap = m.space_2;
+        const float h = m.control_h;
+        const bool sync_on = playlist_sync_enabled(pl.name);
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const bool compact = avail < 540.0f * m.layout_scale;
+
+        if (tracks.empty())
         {
-            const float gap = m.space_2;
-            const float play_w = 126.0f * m.layout_scale;
-            const float rename_w = 118.0f * m.layout_scale;
-            const float export_w = 150.0f * m.layout_scale;
-            const float row_w = play_w + rename_w + export_w + gap * 2.0f;
-            const float avail = ImGui::GetContentRegionAvail().x;
-            const float h = m.control_h;
+            // No action pills to sit next to: keep the toggle visible on its
+            // own, still above the empty-state message.
+            const ImVec2 spos = ImGui::GetCursorScreenPos();
+            const float sw = std::min(320.0f * m.layout_scale, avail);
+            if (ui_pill_button("pl_sync_solo",
+                               sync_on ? "Syncing to YouTube Music"
+                                       : "Sync changes to YouTube Music",
+                               UiIcon::Check, spos, ImVec2(sw, h), sync_on, 1.0f,
+                               state.settings.server_sync))
+                do_sync_toggle(sync_on);
+            ImGui::SetCursorScreenPos(ImVec2(spos.x, spos.y + h));
+            ImGui::Dummy(ImVec2(0.0f, m.space_2));
+        }
+        else
+        {
             const ImVec2 row_pos = ImGui::GetCursorScreenPos();
+            const float play_w = (compact ? 78.0f : 112.0f) * m.layout_scale;
+            const float rename_w = (compact ? 92.0f : 104.0f) * m.layout_scale;
+            const float export_w = (compact ? 82.0f : 132.0f) * m.layout_scale;
+            const float sync_w = (compact ? 92.0f : 188.0f) * m.layout_scale;
+            const float total_w = play_w + rename_w + export_w + sync_w + gap * 3.0f;
+
             float x = row_pos.x;
-            if (avail > row_w)
-                x += (avail - row_w) * 0.5f;
-            if (ui_pill_button("pl_play_all", "Play all", UiIcon::Play,
-                               ImVec2(x, row_pos.y), ImVec2(play_w, h), true, 1.0f, true))
+            float y = row_pos.y;
+            if (avail > total_w)
+                x += (avail - total_w) * 0.5f;
+
+            // Flow layout: a pill that would cross the pane edge starts a new
+            // row (and is clamped to the pane width) instead of overlapping or
+            // spilling out of the child.
+            auto place = [&](const char *id, const char *label, UiIcon icon,
+                             float width, bool primary, bool enabled,
+                             bool *clicked) {
+                const float w = std::min(width, avail);
+                if (x > row_pos.x && x + w > row_pos.x + avail)
+                {
+                    x = row_pos.x;
+                    y += h + gap;
+                }
+                *clicked = ui_pill_button(id, label, icon, ImVec2(x, y),
+                                          ImVec2(w, h), primary, 1.0f, enabled);
+                x += w + gap;
+            };
+
+            bool play_clicked = false, rename_clicked = false;
+            bool export_clicked = false, sync_clicked = false;
+            place("pl_play_all", compact ? "Play" : "Play all", UiIcon::Play,
+                  play_w, true, true, &play_clicked);
+            place("pl_rename", "Rename", UiIcon::Pencil, rename_w, false, true,
+                  &rename_clicked);
+            place("pl_export_mp3", compact ? "MP3" : "Export MP3",
+                  UiIcon::Download, export_w, false, true, &export_clicked);
+            place("pl_sync", compact ? (sync_on ? "Synced" : "Sync")
+                                     : (sync_on ? "Synced to YouTube"
+                                                : "Sync to YouTube"),
+                  UiIcon::Check, sync_w, sync_on, state.settings.server_sync,
+                  &sync_clicked);
+
+            if (play_clicked)
                 ui_play_track(state, tracks.front(), 0);
-            x += play_w + gap;
-            if (ui_pill_button("pl_rename", "Rename", UiIcon::Pencil,
-                               ImVec2(x, row_pos.y), ImVec2(rename_w, h), false, 1.0f, true))
+            if (rename_clicked)
             {
                 rename_index = state.selected_playlist_index;
                 std::snprintf(rename_buf, sizeof(rename_buf), "%s", pl.name.c_str());
                 open_rename = true;
             }
-            x += rename_w + gap;
-            if (ui_pill_button("pl_export_mp3", "Export MP3", UiIcon::Download,
-                               ImVec2(x, row_pos.y), ImVec2(export_w, h), false, 1.0f, true))
+            if (export_clicked)
                 open_playlist_mp3_export(state, pl.name, pl.tracks);
-            ImGui::SetCursorScreenPos(ImVec2(row_pos.x, row_pos.y + h));
+            if (sync_clicked)
+                do_sync_toggle(sync_on);
+
+            ImGui::SetCursorScreenPos(ImVec2(row_pos.x, y + h));
             ImGui::Dummy(ImVec2(0.0f, m.space_2));
         }
 

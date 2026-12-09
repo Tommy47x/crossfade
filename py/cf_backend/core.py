@@ -1885,7 +1885,7 @@ def get_radio_tracks(yt, video_id, limit=50):
     return tracks
 
 
-def get_lyrics(yt, video_id):
+def get_lyrics(yt, video_id, target_lang='en'):
     """
     Fetch lyrics for a song. Metadata only -- no stream resolution, no
     downloads, so this also works for tracks that play from the local audio
@@ -1948,11 +1948,11 @@ def get_lyrics(yt, video_id):
         if not result:
             continue
         if result.get('synced'):
-            return _translate_lyrics(result, timeout=per_call, video_id=video_id)
+            return _translate_lyrics(result, timeout=per_call, video_id=video_id, target=target_lang)
         if plain_fallback is None:
             plain_fallback = result
     if plain_fallback:
-        return _translate_lyrics(plain_fallback, timeout=per_call, video_id=video_id)
+        return _translate_lyrics(plain_fallback, timeout=per_call, video_id=video_id, target=target_lang)
     return {'none': True}
 
 
@@ -2060,7 +2060,7 @@ def _plain_result(source, text):
     return {'synced': False, 'source': source, 'lines': lines} if lines else None
 
 
-def _translate_lyrics(result, timeout=None, video_id=''):
+def _translate_lyrics(result, timeout=None, video_id='', target='en'):
     """
     Add English translations (and romanization) to a line-level payload.
 
@@ -2075,6 +2075,7 @@ def _translate_lyrics(result, timeout=None, video_id=''):
     translation. A failed pass must never be cached as fresh forever.
     """
     lines = (result or {}).get('lines') or []
+    result['translation_lang'] = target or 'en'
     if not lines:
         result['translation_state'] = 'not_needed'
         return result
@@ -2107,7 +2108,7 @@ def _translate_lyrics(result, timeout=None, video_id=''):
     }
 
     def request(chunk):
-        body = json.dumps({'lines': chunk, 'to': 'en'}).encode('utf-8')
+        body = json.dumps({'lines': chunk, 'to': target or 'en'}).encode('utf-8')
         req = urllib.request.Request('https://unison.betterlyrics.org/translate',
                                      data=body, headers=headers, method='POST')
         with urllib.request.urlopen(req, timeout=timeout or 5) as resp:
@@ -2180,7 +2181,7 @@ def _translate_lyrics(result, timeout=None, video_id=''):
             result['translation_state'] = 'failed'
             print(f"[lyrics] {video_id} translate failed: {last_error}",
                   file=sys.stderr, flush=True)
-    elif 'en' in ((lang or '').lower() for lang in detected) or not rows_by_index:
+    elif (target or 'en').lower() in ((lang or '').lower() for lang in detected) or not rows_by_index:
         result['translation_state'] = 'not_needed'
     else:
         # Rows came back but none were usable. Retrying later may help.
@@ -4010,7 +4011,12 @@ def execute_command(yt, cmd, arg, guest=False):
         elif cmd == 'play_fresh':
             result = get_stream_url(arg, fresh=True) if arg else {'error': 'Missing video_id'}
         elif cmd == 'lyrics':
-            result = get_lyrics(yt, arg) if arg else {'error': 'Missing video_id'}
+            parts = (arg or '').split()
+            if not parts:
+                result = {'error': 'Missing video_id'}
+            else:
+                result = get_lyrics(yt, parts[0],
+                                    parts[1] if len(parts) > 1 else 'en')
         elif cmd == 'analyze':
             result = analyze_audio(_json_arg(arg))
         elif cmd == 'meta':

@@ -255,6 +255,7 @@ static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail
         ui_invalidate_forward(state);
         state.current_tab = Tab::Playlists;
         state.selected_playlist_index = index;
+        state.playlists_youtube_id.clear();
         state.current_playlist_source = PlaylistSource::PLAYLIST;
         state.selected_track_ids.clear();
         state.selection_context.clear();
@@ -289,8 +290,80 @@ static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail
 }
 
 
-static bool sidebar_theme_toggle(AppState &state, bool rail)
+// YouTube playlists in the sidebar. Selecting one opens the unified Playlists
+// tab with that row active in the right pane.
+static void sidebar_youtube_playlist(AppState &state, const YouTubePlaylist &pl,
+                                     int index)
 {
+    const UiMetrics &m = ui_m();
+    const float h = std::max(m.control_h * 0.88f, 30.0f * m.layout_scale);
+    const float w = ImGui::GetContentRegionAvail().x;
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImGui::PushID(600000 + index);
+    ImGui::InvisibleButton("##sidebar_yt_playlist", ImVec2(w, h),
+                           ImGuiButtonFlags_MouseButtonLeft |
+                               ImGuiButtonFlags_MouseButtonRight);
+    const bool hovered = ImGui::IsItemHovered();
+    const bool clicked = ImGui::IsItemClicked();
+    const bool active = state.current_tab == Tab::Playlists &&
+                        state.playlists_youtube_id == pl.id;
+    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+    {
+        state.playlists_youtube_id = pl.id;
+        state.selected_playlist_index = -1;
+        state.current_playlist_source = PlaylistSource::YOUTUBE_PLAYLIST;
+        ImGui::OpenPopup("##sidebar_yt_ctx");
+    }
+    if (clicked)
+    {
+        ui_invalidate_forward(state);
+        state.current_tab = Tab::Playlists;
+        state.playlists_youtube_id = pl.id;
+        state.selected_playlist_index = -1;
+        state.current_playlist_source = PlaylistSource::YOUTUBE_PLAYLIST;
+        state.selected_track_ids.clear();
+        state.selection_context.clear();
+        state.selection_anchor.clear();
+        reset_search_context(state);
+        ui_kbd::request_default_focus();
+        state.repaint_requested = true;
+    }
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    if (active)
+        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.11f),
+                          m.radius_sm);
+    else if (hovered)
+        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_overlay_u32(0.04f),
+                          m.radius_sm);
+    ui_draw_icon(dl, UiIcon::Video,
+                 ImVec2(pos.x + m.space_3 + 7.0f * m.layout_scale, pos.y + h * 0.5f),
+                 14.0f * m.layout_scale,
+                 active ? ui_accent_text_u32() : ui_text_muted_u32(), 1.4f);
+    const float tx = pos.x + m.space_3 + 18.0f * m.layout_scale;
+    const float count_w = 34.0f * m.layout_scale;
+    std::string txt = ui_ellipsize(g_ui_fonts.body, 18.0f,
+                                   pl.title.empty() ? "Untitled" : pl.title,
+                                   w - (tx - pos.x) - count_w - m.space_2);
+    const float fs = 18.0f * m.text_scale;
+    ImVec2 ts = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt.c_str());
+    dl->AddText(g_ui_fonts.body, fs,
+                ImVec2(tx, pos.y + (h - ts.y) * 0.5f),
+                active ? ui_accent_text_u32() : ui_text_dim_u32(), txt.c_str());
+    if (pl.count > 0)
+    {
+        const std::string count = std::to_string(pl.count);
+        ImVec2 cs = g_ui_fonts.body->CalcTextSizeA(14.0f * m.text_scale, FLT_MAX,
+                                                   0.0f, count.c_str());
+        dl->AddText(g_ui_fonts.body, 14.0f * m.text_scale,
+                    ImVec2(pos.x + w - cs.x - m.space_2,
+                           pos.y + (h - cs.y) * 0.5f),
+                    ui_text_muted_u32(), count.c_str());
+    }
+    ui_youtube_playlist_context_menu(state, pl.id, "##sidebar_yt_ctx");
+    ImGui::PopID();
+}
+
+static bool sidebar_theme_toggle(AppState &state, bool rail){
     const UiMetrics &m = ui_m();
     const double now = ImGui::GetTime();
     static double s_click_time = -10.0;
@@ -391,6 +464,7 @@ void draw_sidebar(AppState &state)
     const AppLayout l = ui_compute_layout(state, ImGui::GetIO());
     const UiMetrics &m = ui_m();
     const bool rail = l.sidebar_rail;
+    ensure_youtube_playlists(state);
 
     ScopedNoMinSize no_min_size;
     ImGui::SetNextWindowPos(l.sidebar_pos);
@@ -504,7 +578,6 @@ void draw_sidebar(AppState &state)
     nav_item(state, Tab::Albums, UiIcon::Album, "Albums", rail, state.current_tab == Tab::Album, state.current_tab == Tab::Album || state.current_tab == Tab::Albums);
     nav_item(state, Tab::Artists, UiIcon::Artist, "Artists", rail, state.current_tab == Tab::Artist, state.current_tab == Tab::Artist || state.current_tab == Tab::Artists);
     nav_item(state, Tab::Playlists, UiIcon::Playlist, "Playlists", rail);
-    nav_item(state, Tab::YouTube, UiIcon::Playlist, "YouTube", rail);
 
     if (!rail && !state.playlists.empty())
     {
@@ -518,6 +591,21 @@ void draw_sidebar(AppState &state)
             if (i >= 8)
                 break;
             sidebar_playlist(state, state.playlists[i], i, rail);
+        }
+    }
+
+    if (!rail && !backend_is_guest() && !state.youtube_playlists.empty())
+    {
+        ImGui::Dummy(ImVec2(0, m.space_2));
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + m.space_4);
+        ui_push_micro();
+        ImGui::TextColored(ui_c().text_muted, "YOUTUBE MUSIC");
+        ImGui::PopFont();
+        for (int i = 0; i < (int)state.youtube_playlists.size(); ++i)
+        {
+            if (i >= 6)
+                break;
+            sidebar_youtube_playlist(state, state.youtube_playlists[i], i);
         }
     }
 

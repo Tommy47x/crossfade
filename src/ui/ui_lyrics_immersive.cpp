@@ -2595,7 +2595,8 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 // karaoke/glow pass of its own. Reserve its height in the
                 // scroll pitch so it never collides with the next line.
                 const bool has_translation =
-                    !preview && center_idx < (int)lx->rich.size() &&
+                    state.settings.lyrics_immersive_translations && !preview &&
+                    center_idx < (int)lx->rich.size() &&
                     !lx->rich[(std::size_t)center_idx].translation.empty();
                 TextLayout trans_lay;
                 float trans_gap = 0.0f;

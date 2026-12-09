@@ -243,6 +243,13 @@ struct Settings
     // Immersive-lyrics intro/gap loader: 0 = clockwise progress ring,
     // 1 = disabled.
     int lyrics_effect_style = 0;
+    // Show the translation/romanization card under the active line in the
+    // immersive lyrics view. Off keeps only the original lyric; the docked
+    // panel is unaffected.
+    bool lyrics_immersive_translations = true;
+    // Target language code for lyric translations ("en", "ro", ...). Unison
+    // auto-detects the source; this is what it translates *to*.
+    std::string lyrics_translation_language = "en";
     // Horizontal width of the lyrics panel in logical units (persisted).
     // Multiplied by the layout scale and clamped at runtime; dragged by the
     // divider between the track list and the lyrics panel.
@@ -422,6 +429,10 @@ struct Settings
     // Server write-back master switch (off by default): mirror likes and
     // playlist edits to the signed-in YouTube Music account.
     bool server_sync = false;
+    // Pull YouTube playlists automatically when the Playlists panel opens.
+    // Read-only mirroring stays on by default; pushing is opted into per
+    // playlist.
+    bool playlist_pull = true;
 
     // Used by the periodic-save dirty check in the main loop.
     bool operator==(const Settings &o) const
@@ -436,6 +447,8 @@ struct Settings
                auth_mode == o.auth_mode && lyrics_panel_open == o.lyrics_panel_open &&
                lyrics_offset == o.lyrics_offset &&
                lyrics_effect_style == o.lyrics_effect_style &&
+               lyrics_immersive_translations == o.lyrics_immersive_translations &&
+               lyrics_translation_language == o.lyrics_translation_language &&
                lyrics_panel_width == o.lyrics_panel_width && ui_scale == o.ui_scale &&
                ui_text_scale == o.ui_text_scale &&
                ui_widget_scale == o.ui_widget_scale &&
@@ -484,7 +497,7 @@ struct Settings
                room_eq_auto_room == o.room_eq_auto_room &&
                room_eq_curve == o.room_eq_curve &&
                discord_client_id == o.discord_client_id &&
-               server_sync == o.server_sync && party == o.party;
+               server_sync == o.server_sync && playlist_pull == o.playlist_pull && party == o.party;
     }
 };
 

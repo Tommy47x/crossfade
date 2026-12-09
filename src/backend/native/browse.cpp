@@ -2640,7 +2640,8 @@ bool lyric_text_meaningful(const std::string &text)
 // the service returned any usable translation, which lets callers distinguish
 // a failed pass from English lyrics that need no translation.
 bool unison_translate(std::vector<RawLyricLine> &lines,
-                      const std::string &language, bool &applied)
+                      const std::string &language, const std::string &target,
+                      bool &applied)
 {
     applied = false;
     std::vector<std::string> unique;
@@ -2685,7 +2686,7 @@ bool unison_translate(std::vector<RawLyricLine> &lines,
                 body += ",";
             body += "\"" + escape(chunk[i]) + "\"";
         }
-        body += "],\"to\":\"en\"";
+        body += "],\"to\":\"" + escape(target.empty() ? std::string("en") : target) + "\"";
         if (!language.empty())
             body += ",\"from\":\"" + escape(language) + "\"";
         body += "}";
@@ -2777,7 +2778,8 @@ bool unison_translate(std::vector<RawLyricLine> &lines,
 // Add translation/romanization to a line-level payload (YouTube timed, LRCLIB,
 // lyrics.ovh). Unison's translate endpoint auto-detects the language, so this
 // also gives English subtitles for providers that have no extras of their own.
-std::string translate_payload(const std::string &payload)
+std::string translate_payload(const std::string &payload,
+                              const std::string &target_lang)
 {
     jsonv::Value root;
     std::string parse_error;
@@ -2805,10 +2807,11 @@ std::string translate_payload(const std::string &payload)
                                            return false;
                                        });
     std::string translation_state = "not_needed";
-    if (language.empty() || language != "en" || non_latin)
+    const std::string target = target_lang.empty() ? "en" : target_lang;
+    if (language.empty() || language != target || non_latin)
     {
         bool applied = false;
-        if (!unison_translate(lines, language, applied))
+        if (!unison_translate(lines, language, target, applied))
             translation_state = "failed";
         else
             translation_state = applied ? "done" : "not_needed";
@@ -2818,7 +2821,8 @@ std::string translate_payload(const std::string &payload)
     out += root.boolean("synced") ? "true" : "false";
     out += ",\"source\":\"" + escape(root.str("source")) + "\",\"language\":\"" +
            escape(language) + "\",\"translation_state\":\"" +
-           escape(translation_state) + "\",\"lines\":[";
+           escape(translation_state) + "\",\"translation_lang\":\"" +
+           escape(target) + "\",\"lines\":[";
     for (std::size_t i = 0; i < lines.size(); ++i)
     {
         if (i)
@@ -2839,7 +2843,8 @@ std::string translate_payload(const std::string &payload)
 }
 
 std::string unison_lyrics(const std::string &video_id, const std::string &title,
-                          const std::string &artist, int duration)
+                          const std::string &artist, int duration,
+                          const std::string &target_lang)
 {
     // Title/artist/duration are hints; the lookup key is the video id. Keep
     // working when only the id is known (cache upgrades probe by id alone).
@@ -2888,10 +2893,11 @@ std::string unison_lyrics(const std::string &video_id, const std::string &title,
                                            return false;
                                        });
     std::string translation_state = "not_needed";
-    if (synced && (language.empty() || language != "en" || non_latin))
+    const std::string target = target_lang.empty() ? "en" : target_lang;
+    if (synced && (language.empty() || language != target || non_latin))
     {
         bool applied = false;
-        if (!unison_translate(lines, language, applied))
+        if (!unison_translate(lines, language, target, applied))
             translation_state = "failed";
         else
             translation_state = applied ? "done" : "not_needed";
@@ -2900,7 +2906,7 @@ std::string unison_lyrics(const std::string &video_id, const std::string &title,
     out += synced ? "true" : "false";
     out += ",\"source\":\"Unison\",\"language\":\"" + escape(language) +
            "\",\"translation_state\":\"" + escape(translation_state) +
-           "\",\"lines\":[";
+           "\",\"translation_lang\":\"" + escape(target) + "\",\"lines\":[";
     for (std::size_t i = 0; i < lines.size(); ++i)
     {
         if (i)
@@ -2935,7 +2941,8 @@ std::string unison_lyrics(const std::string &video_id, const std::string &title,
 
 } // namespace
 
-bool lyrics(const std::string &video_id, std::string &json, std::string &error)
+bool lyrics(const std::string &video_id, const std::string &target_lang,
+            std::string &json, std::string &error)
 {
     if (video_id.size() != 11)
     {
@@ -2976,7 +2983,8 @@ bool lyrics(const std::string &video_id, std::string &json, std::string &error)
     auto synced = [](const std::string &payload) {
         return payload.find("\"synced\":true") != std::string::npos;
     };
-    std::string result = unison_lyrics(video_id, seed.title, seed.artist, seed.duration);
+    std::string result = unison_lyrics(video_id, seed.title, seed.artist,
+                                       seed.duration, target_lang);
     if (synced(result))
     {
         json = result;
@@ -2986,7 +2994,7 @@ bool lyrics(const std::string &video_id, std::string &json, std::string &error)
     result = ytm_timed(lyrics_browse_id);
     if (synced(result))
     {
-        json = translate_payload(result);
+        json = translate_payload(result, target_lang);
         return true;
     }
     if (plain.empty())
@@ -2994,7 +3002,7 @@ bool lyrics(const std::string &video_id, std::string &json, std::string &error)
     result = lrclib(seed.title, seed.artist);
     if (synced(result))
     {
-        json = translate_payload(result);
+        json = translate_payload(result, target_lang);
         return true;
     }
     if (plain.empty())
@@ -3002,7 +3010,7 @@ bool lyrics(const std::string &video_id, std::string &json, std::string &error)
     result = lyrics_ovh(seed.title, seed.artist);
     if (synced(result))
     {
-        json = translate_payload(result);
+        json = translate_payload(result, target_lang);
         return true;
     }
     if (plain.empty())
@@ -3012,7 +3020,7 @@ bool lyrics(const std::string &video_id, std::string &json, std::string &error)
         json = "{\"none\":true}";
         return true;
     }
-    json = translate_payload(plain);
+    json = translate_payload(plain, target_lang);
     return true;
 }
 
@@ -3026,7 +3034,7 @@ bool word_lyrics(const std::string &video_id, std::string &json, std::string &er
         error = "Missing video_id";
         return false;
     }
-    std::string payload = unison_lyrics(video_id, "", "", 0);
+    std::string payload = unison_lyrics(video_id, "", "", 0, "en");
     if (payload.empty() || payload.find("\"words\":") == std::string::npos)
     {
         error = "No word-timed lyrics";

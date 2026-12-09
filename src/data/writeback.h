@@ -27,6 +27,12 @@ void wb_like(const std::string &video_id, bool liked);
 // server-side extras, appends missing tracks and reorders to match. Call it
 // after every local playlist mutation (save_playlist sites).
 void wb_sync_playlist(const std::string &name, const std::vector<Track> &tracks);
+// Per-playlist write permission for the automatic mirror. Off by default for
+// unlinked playlists (a normal local playlist never publishes itself); linked
+// playlists default to on so existing mirrors keep working. Persisted in the
+// playlist's meta file.
+bool playlist_sync_enabled(const std::string &name);
+void set_playlist_sync(const std::string &name, bool enabled);
 // One-off manual push from a playlist's context menu. Unlike the automatic
 // mirror this ignores the "Sync to YouTube Music" master switch, so a single
 // playlist can be sent without turning continuous syncing on. It still needs

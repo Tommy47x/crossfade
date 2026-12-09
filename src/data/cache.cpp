@@ -52,7 +52,7 @@ bool load_lyrics_cache(const std::string &video_id, Lyrics &out)
     // records that status, so a failed pass is retried while English/symbol-
     // only lyrics stay cached. The caller keeps this payload as a fallback if
     // the refetch fails.
-    if (out.version < 5)
+    if (out.version < 6)
         return false;
     return out.translation_state != "failed";
 }
@@ -72,15 +72,16 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
                                   : lyrics.translation_state;
     if (lyrics.none)
     {
-        out << "{\"version\":5,\"none\":true,\"translation_state\":\""
+        out << "{\"version\":6,\"none\":true,\"translation_state\":\""
             << json_escape(state) << "\"}";
         out.close();
         return;
     }
-    out << "{\"version\":5,\"synced\":" << (lyrics.synced ? "true" : "false")
+    out << "{\"version\":6,\"synced\":" << (lyrics.synced ? "true" : "false")
         << ",\"source\":\"" << json_escape(lyrics.source) << "\",\"language\":\""
         << json_escape(lyrics.language) << "\",\"translation_state\":\""
-        << json_escape(state) << "\",\"lines\":[";
+        << json_escape(state) << "\",\"translation_lang\":\""
+        << json_escape(lyrics.translation_lang) << "\",\"lines\":[";
     const size_t count = std::max(lyrics.lines.size(), lyrics.rich.size());
     for (size_t i = 0; i < count; ++i)
     {

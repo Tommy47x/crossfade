@@ -58,24 +58,24 @@ void maybe_sweep_missing_covers()
 }
 
 
-void background_download(const std::string &video_id)
+bool background_download(const std::string &video_id)
 {
     if (power::low_power())
-        return; // low power: never download ahead of playback
+        return false; // low power: never download ahead of playback
     if (video_id.empty())
-        return;
+        return false;
     if (is_local_track_id(video_id))
-        return; // local files are already on disk
+        return false; // local files are already on disk
     if (!find_cached_audio_path(video_id).empty())
-        return;
+        return false;
     {
         std::lock_guard<std::mutex> lock(g_download_mutex);
         if (!g_downloading.insert(video_id).second)
-            return; // already running
+            return false; // already running
         if (g_bg_download_count.load() >= tunable_int("playback.bg_downloads"))
         {
             g_downloading.erase(video_id);
-            return; // retried by the next predownload pass
+            return false; // retried by the next predownload pass
         }
     }
     g_bg_download_count.fetch_add(1);
@@ -89,6 +89,7 @@ void background_download(const std::string &video_id)
         }
         if (!path.empty())
             g_downloads_dirty = true; });
+    return true;
 }
 
 
@@ -500,7 +501,11 @@ void prefetch_lyrics(const std::vector<std::string> &track_ids)
         if (id.empty())
             continue;
         Lyrics lx;
-        if (load_lyrics_cache(id, lx))
+        bool cached = load_lyrics_cache(id, lx);
+        if (cached && !lx.none &&
+            lx.translation_lang != lyrics_translation_language())
+            cached = false;
+        if (cached)
             continue;
         // Stale cache: keep it as a fallback, but try the richer provider
         // cascade before giving up on translations and word timings.
@@ -513,7 +518,10 @@ void prefetch_lyrics(const std::vector<std::string> &track_ids)
 void load_lyrics_worker(std::string track_id, int expect_seq)
 {
     Lyrics lx;
-    const bool have_cached = load_lyrics_cache(track_id, lx);
+    const bool have_cached = load_lyrics_cache(track_id, lx) &&
+                             (lx.none ||
+                              lx.translation_lang ==
+                                  lyrics_translation_language());
     if (!have_cached)
     {
         Lyrics fresh;

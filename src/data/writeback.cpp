@@ -67,7 +67,52 @@ std::string read_server_id(const std::string &meta_path)
 
 void write_server_id(const std::string &meta_path, const std::string &id)
 {
-    write_text_file(meta_path, "{\"server_id\":\"" + id + "\"}\n");
+    // Preserve an explicit "sync" choice across create/rename.
+    std::string old;
+    bool has_sync = false;
+    bool sync = true;
+    if (read_text_file(meta_path, old))
+    {
+        if (old.find("\"sync\"") != std::string::npos)
+        {
+            has_sync = true;
+            sync = jsonutil::get_bool(old, "sync", true);
+        }
+    }
+    std::string out = "{\"server_id\":\"" + id + "\"";
+    if (has_sync)
+        out += std::string(",\"sync\":") + (sync ? "true" : "false");
+    out += "}\n";
+    write_text_file(meta_path, out);
+}
+
+bool meta_sync_enabled(const std::string &name)
+{
+    if (name.empty())
+        return false;
+    const std::string meta = playlist_meta_path(name);
+    std::string data;
+    if (!read_text_file(meta, data))
+        return false; // never mirrored: a local playlist is local-only
+    if (data.find("\"sync\"") != std::string::npos)
+        return jsonutil::get_bool(data, "sync", false);
+    // Legacy meta files only carry server_id: those playlists were already
+    // mirrored by the old writeback switch, so keep them syncing.
+    return data.find("\"server_id\"") != std::string::npos &&
+           !read_server_id(meta).empty();
+}
+
+void meta_set_sync(const std::string &name, bool enabled)
+{
+    if (name.empty())
+        return;
+    const std::string meta = playlist_meta_path(name);
+    const std::string server_id = read_server_id(meta);
+    std::string out = "{";
+    if (!server_id.empty())
+        out += "\"server_id\":\"" + server_id + "\",";
+    out += std::string("\"sync\":") + (enabled ? "true" : "false") + "}\n";
+    write_text_file(meta, out);
 }
 
 bool notify_backend_failure()
@@ -218,6 +263,16 @@ SyncResult sync_playlist(const std::string &name, const std::vector<Track> &trac
 
 } // namespace
 
+bool playlist_sync_enabled(const std::string &name)
+{
+    return meta_sync_enabled(name);
+}
+
+void set_playlist_sync(const std::string &name, bool enabled)
+{
+    meta_set_sync(name, enabled);
+}
+
 void start_writeback_worker()
 {
     std::lock_guard<std::mutex> lock(wb_mutex);
@@ -276,7 +331,7 @@ void wb_like(const std::string &video_id, bool liked)
 
 void wb_sync_playlist(const std::string &name, const std::vector<Track> &tracks)
 {
-    if (name.empty() || !g_wb_enabled.load())
+    if (name.empty() || !g_wb_enabled.load() || !playlist_sync_enabled(name))
         return;
     writeback_enqueue([name, tracks] { (void)sync_playlist(name, tracks); });
 }
@@ -297,6 +352,9 @@ void wb_push_playlist(const std::string &name, const std::vector<Track> &tracks)
         const SyncResult result = sync_playlist(name, tracks);
         if (result == SyncResult::Ok)
         {
+            // Publishing manually is the opt-in: keep this playlist in sync
+            // from now on until the user turns it off in the header.
+            set_playlist_sync(name, true);
             ui_notify(UiNotifyType::Success,
                       linked ? "Playlist synced to YouTube Music"
                              : "Playlist sent to YouTube Music",

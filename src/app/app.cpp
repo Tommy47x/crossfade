@@ -932,6 +932,7 @@ int app_run(int argc, char **argv)
     diagnostics::start_boot_clock();
     // ---- Load settings (needed to know whether single-instance is enabled) ----
     g_state.settings = load_settings();
+    set_lyrics_translation_language(g_state.settings.lyrics_translation_language);
     bans_load();
 
     // Warm start: hand the command to a resident instance and exit without
@@ -2239,6 +2240,45 @@ int app_run(int argc, char **argv)
                 g_state.repaint_requested = true;
             }
 
+            // "Download all" playlist batches: dispatch one track per tick
+            // while respecting the background download cap, and warm lyrics +
+            // artwork for each. Tracks already on disk are skipped.
+            if (!g_state.download_batch.empty())
+            {
+                const Track t = g_state.download_batch.back();
+                if (t.id.size() != 11)
+                {
+                    g_state.download_batch.pop_back();
+                }
+                else if (background_download(t.id))
+                {
+                    g_state.download_batch.pop_back();
+                    if (!t.thumbnail_url.empty())
+                        texture_info(t.thumbnail_url);
+                    const std::string lyrics_id = t.id;
+                    tasks::spawn("lyrics", [lyrics_id]() {
+                        Lyrics lx;
+                        if (load_lyrics_cache(lyrics_id, lx))
+                            return;
+                        if (fetch_lyrics(lyrics_id, lx))
+                            save_lyrics_cache(lyrics_id, lx);
+                    });
+                    if (g_state.download_batch.empty())
+                        ui_notify(UiNotifyType::Success, "Downloads started",
+                                  (g_state.download_batch_name.empty()
+                                       ? std::string("The playlist")
+                                       : g_state.download_batch_name) +
+                                      " is downloading with lyrics and artwork.",
+                                  4.5f);
+                    g_state.repaint_requested = true;
+                }
+                else if (!find_cached_audio_path(t.id).empty())
+                {
+                    g_state.download_batch.pop_back();
+                    g_state.repaint_requested = true;
+                }
+            }
+
             // ---- Video surface ----
             // The UI only raises requests; entering/leaving video mode touches
             // mpv, the render surface and the recording state, so it runs
@@ -3137,6 +3177,8 @@ int app_run(int argc, char **argv)
                 low_power != s_applied_low_power ||
                 ui_theme_animating())
             {
+                set_lyrics_translation_language(
+                    g_state.settings.lyrics_translation_language);
                 apply_ui_scale(g_state.settings);
                 s_last_applied_settings = g_state.settings;
                 s_settings_applied = true;

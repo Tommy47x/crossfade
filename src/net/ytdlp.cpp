@@ -135,6 +135,8 @@ struct BackendChannel
 #endif
 };
 static BackendChannel g_backend;
+// Target language for lyric translations; included in every lyrics command.
+static std::string g_lyrics_lang = "en";
 static BackendChannel g_play_backend;
 static BackendChannel g_prefetch_backend;
 // One-shot worker: started for a single command the native backend does not
@@ -1818,6 +1820,7 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
     out.source.clear();
     out.language.clear();
     out.translation_state.clear();
+    out.translation_lang.clear();
     out.times.clear();
     out.lines.clear();
     out.rich.clear();
@@ -1832,6 +1835,7 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
     out.source = json_get_string(json, "source");
     out.language = json_get_string(json, "language");
     out.translation_state = json_get_string(json, "translation_state");
+    out.translation_lang = json_get_string(json, "translation_lang");
 
     size_t lines_key = json.find("\"lines\":");
     if (lines_key == std::string::npos)
@@ -3799,8 +3803,19 @@ bool fetch_lyrics(const std::string &video_id, Lyrics &out)
     }
     // Lyrics are a slow provider cascade and are never needed on the
     // interactive path: keep them off the main channel (meta, then prefetch).
-    std::string response = send_meta_command("lyrics " + video_id);
+    std::string response =
+        send_meta_command("lyrics " + video_id + " " + g_lyrics_lang);
     return parse_lyrics_json(response, out);
+}
+
+void set_lyrics_translation_language(const std::string &lang)
+{
+    g_lyrics_lang = lang.empty() ? "en" : lang;
+}
+
+std::string lyrics_translation_language()
+{
+    return g_lyrics_lang;
 }
 
 bool native_word_lyrics_available()
@@ -4351,10 +4366,14 @@ static bool native_handle_command(const std::string &cmd, std::string &out,
         if (!error.empty())
             error_out = error;
     }
-    if (word == "lyrics" && arg.size() == 11)
+    if (word == "lyrics" && arg.size() >= 11)
     {
+        const std::string vid = arg.substr(0, 11);
+        std::string lang = arg.size() > 12 ? arg.substr(12) : std::string();
+        if (lang.empty())
+            lang = "en";
         std::string error;
-        if (native::lyrics(arg, out, error))
+        if (native::lyrics(vid, lang, out, error))
             return true;
         if (!error.empty())
             error_out = error;

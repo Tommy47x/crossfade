@@ -2,6 +2,34 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.7.5 - 2026-12-10
+
+### New
+
+- **Unified playlists.** Local and YouTube Music playlists now live in the same
+  Playlists tab and sidebar. Account playlists are pulled by default (cached,
+  read-only), open in the same track pane, and appear in Add to playlist.
+  YouTube playlist rows are right-clickable with Play all, Download all
+  (audio + lyrics + artwork), Export MP3 and Refresh.
+- **Per-playlist sync.** Local playlists gain a "Sync changes to YouTube Music"
+  toggle in the header. It stays off by default; enabling creates a private
+  server copy that follows edits, disabling keeps the playlist local.
+- **Lyric translation language.** Settings > Lyrics chooses the language line
+  translations are written in. Cached lyrics are fetched again when the target
+  changes.
+- **Faster playlist page actions.** Play all, Rename, Export MP3 and the sync
+  toggle share one responsive row and reflow on narrow windows.
+
+### Fixes
+
+- Single-click play now works for songs inside local playlists.
+- Playlist action pills no longer overlap when the window is small.
+- Add to playlist closes after a pick and confirms with a toast; queue inserts
+  still refuse duplicates.
+- Immersive lyrics: long line-synced verses split into two rows, the sung
+  syllable's glow finishes while the verse rises, and the translation card is
+  centred with the app's type and glass styling.
+
 ## 0.7.4 - 2026-12-08
 
 ### New

@@ -63,6 +63,7 @@ struct Lyrics
     bool synced = false;
     std::string source;
     std::string language;
+    std::string translation_lang; // target language of cached translations
     // "done" = translations applied, "not_needed" = English/symbol-only,
     // "failed" = the translation request failed and must be retried.
     std::string translation_state;
@@ -551,6 +552,10 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out);
 // On success `out.ok` is set (and maybe `out.none`). Returns false when the
 // backend could not be reached or reported an error.
 bool fetch_lyrics(const std::string &video_id, Lyrics &out);
+// Target language for line translations ("en" by default). Included in every
+// lyrics request so native and Python providers translate to the same target.
+void set_lyrics_translation_language(const std::string &lang);
+std::string lyrics_translation_language();
 // Unison-only probe for word/syllable timings; used to upgrade line-synced
 // caches without re-running the whole provider cascade.
 bool fetch_word_lyrics(const std::string &video_id, Lyrics &out);
