@@ -104,7 +104,7 @@ def main():
         "id": browse_id, "offset": offset, "count": count}
     core.artist_for_track = lambda yt, video_id: {"artist": video_id}
     core.get_track_meta = lambda yt, video_id: {"id": video_id}
-    core.get_lyrics = lambda yt, video_id: {"id": video_id, "lines": []}
+    core.get_lyrics = lambda yt, video_id, target_lang='en': {"id": video_id, "lines": []}
     core.get_stream_url = lambda video_id, fresh=False: {"url": f"url:{video_id}"}
     out = run([
         "recommendations",
