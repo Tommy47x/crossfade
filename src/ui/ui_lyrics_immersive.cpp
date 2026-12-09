@@ -239,6 +239,46 @@ TextLayout layout_text(ImFont *font, const std::string &text, float max_w,
     return out;
 }
 
+// Line-synced lyrics from LRCLIB/YouTube often put a whole sentence on one
+// row. Long rows force the shared font size down and read badly at focal
+// scale, so display them as two short verses split at the comma/semicolon
+// nearest the middle. Word-timed lines are left alone: their per-word sweep
+// is laid out as one row.
+std::vector<std::string> display_verses(const std::string &text)
+{
+    return split_lyric_display(text);
+}
+
+TextLayout layout_display(ImFont *font, const std::vector<std::string> &verses,
+                          float max_w, float size)
+{
+    TextLayout out;
+    out.size = size;
+    out.line_h = size * 1.26f;
+    for (const std::string &verse : verses)
+    {
+        std::vector<TextRow> rows = wrap_paragraph(font, size, verse, max_w);
+        out.rows.insert(out.rows.end(), rows.begin(), rows.end());
+    }
+    if (out.rows.empty())
+        out.rows.push_back({std::string(), 0.0f});
+    out.height = out.rows.size() * out.line_h;
+    return out;
+}
+
+TextLayout lyric_line_layout(const Lyrics &lx, int i, ImFont *font, float max_w,
+                             float size)
+{
+    if (i < 0 || i >= (int)lx.lines.size())
+        return TextLayout{};
+    const bool word_line =
+        i < (int)lx.rich.size() && !lx.rich[(std::size_t)i].words.empty();
+    if (word_line)
+        return layout_text(font, lx.lines[(std::size_t)i], max_w, size, size);
+    return layout_display(font, display_verses(lx.lines[(std::size_t)i]), max_w,
+                          size);
+}
+
 // One high-note "drop": a group of smooth concentric wavefronts that emerges
 // from under the circle and travels to the edge of the takeover.
 struct CircleRipple
@@ -265,6 +305,10 @@ struct ImmersiveAnim
     double switch_start = -100.0;
     Track prev_display;
     Track current_display;
+    // Translation card reveal: keyed by the text so a new line's translation
+    // fades/slides in instead of popping under the new active line.
+    std::string trans_key;
+    double trans_since = 0.0;
     // Where the outgoing cover was when the song changed, and how it was
     // drawn, so it can slide away without jumping layouts mid-flight.
     float prev_cover_x = -1.0f;
@@ -540,19 +584,23 @@ void draw_sweep_glyphs(ImDrawList *dl, ImFont *font, float size, float x, float 
         if (!space)
         {
             const float frac = clampf(reveal - (float)gi, 0.0f, 1.0f);
-            // 1 exactly while the front crosses this glyph's centre, 0 once
-            // it is a glyph away in either direction.
-            const float emphasis =
-                clampf(1.0f - std::fabs(reveal - ((float)gi + 0.5f)) * 2.0f,
-                       0.0f, 1.0f);
-            const float gs = size * (1.0f + 0.16f * emphasis);
+            // Soft leading wave: a very low-amplitude envelope that reaches a
+            // little ahead of the sweep and settles behind it. Deliberately
+            // subtle — it should read as light and air in the type, not as
+            // letters bouncing.
+            const float dist = reveal - ((float)gi + 0.5f);
+            const float sigma = dist >= 0.0f ? 0.85f : 1.25f;
+            const float wave =
+                std::exp(-0.5f * (dist * dist) / (sigma * sigma));
+            const float gs = size * (1.0f + 0.06f * wave);
             const float gw = measure(font, gs, glyph);
             const float dx = (w - gw) * 0.5f;
-            const float dy = (size - gs) * 0.5f;
-            if (glow > 0.001f && emphasis > 0.001f)
+            const float dy = (size - gs) * 0.5f - 0.012f * size * wave;
+            if (glow > 0.001f && wave > 0.02f)
             {
-                const float o = (1.4f + 1.8f * glow) * (gs / std::max(1.0f, size));
-                const float a = glow * 0.075f * emphasis;
+                const float o = (1.4f + 1.2f * glow) *
+                                (gs / std::max(1.0f, size));
+                const float a = glow * 0.050f * wave;
                 dl->AddText(font, gs, ImVec2(gx + dx - o, y + dy),
                             ui_with_alpha(glow_col, a), glyph.c_str());
                 dl->AddText(font, gs, ImVec2(gx + dx + o, y + dy),
@@ -733,7 +781,7 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float size, ImVec2 center,
                     // glow_tail while it travels upward.
                     const float boost =
                         clampf((float)((t - w.end) / 0.12), 0.0f, 1.0f) * glow_tail;
-                    const float gs = size * (1.0f + 0.16f * boost);
+                    const float gs = size * (1.0f + 0.06f * boost);
                     const float gw0 = measure(font, size, glyph);
                     const float gw = measure(font, gs, glyph);
                     const float dx = (gw0 - gw) * 0.5f;
@@ -2513,15 +2561,29 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 // front, not by zooming neighbours in and out.
                 float uniform_size = active_pref;
                 const float uniform_floor = std::max(18.0f, active_pref * 0.5f);
+                int display_rows = 1;
                 {
                     const float step = std::max(1.0f, active_pref * 0.035f);
                     while (uniform_size > uniform_floor)
                     {
                         float widest = 0.0f;
-                        for (const std::string &ln : lx->lines)
-                            if (!ln.empty())
-                                widest = std::max(widest,
-                                                  measure(font, uniform_size, ln));
+                        display_rows = 1;
+                        for (int k = 0; k < (int)lx->lines.size(); ++k)
+                        {
+                            const bool word_line =
+                                k < (int)lx->rich.size() &&
+                                !lx->rich[(std::size_t)k].words.empty();
+                            const std::vector<std::string> parts =
+                                word_line ? std::vector<std::string>{lx->lines[(std::size_t)k]}
+                                          : display_verses(lx->lines[(std::size_t)k]);
+                            if (parts.size() > 1)
+                                display_rows = 2;
+                            for (const std::string &part : parts)
+                                if (!part.empty())
+                                    widest = std::max(
+                                        widest,
+                                        measure(font, uniform_size, part));
+                        }
                         if (widest <= max_text_w)
                             break;
                         uniform_size = std::max(uniform_floor, uniform_size - step);
@@ -2541,13 +2603,13 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 if (has_translation)
                 {
                     const float trans_size =
-                        clampf(uniform_size * 0.42f, 14.0f, 30.0f);
-                    const float trans_max_w = std::max(80.0f, max_text_w * 0.78f);
-                    trans_lay = layout_text(g_ui_fonts.body,
+                        clampf(uniform_size * 0.40f, 15.0f, 28.0f);
+                    const float trans_max_w = std::max(80.0f, max_text_w * 0.86f);
+                    trans_lay = layout_text(g_ui_fonts.medium,
                                             lx->rich[(std::size_t)center_idx].translation,
                                             trans_max_w, trans_size,
-                                            std::max(12.0f, trans_size * 0.85f));
-                    trans_gap = ui_px(10.0f);
+                                            std::max(13.0f, trans_size * 0.85f));
+                    trans_gap = ui_px(11.0f);
                     trans_pill_h = trans_lay.height + ui_px(18.0f);
                 }
 
@@ -2584,7 +2646,8 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     animating = true;
                 }
 
-                float pitch = uniform_size * 1.92f;
+                float pitch = uniform_size *
+                              (1.26f * (float)display_rows + 0.66f);
                 if (g_imm.energy_pocket > 0.0f)
                 {
                     // Open a real pocket between lyric rows so the ring never
@@ -2606,8 +2669,8 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                         center_idx < (int)lx->lines.size())
                     {
                         const TextLayout active_lay =
-                            layout_text(font, lx->lines[(std::size_t)center_idx],
-                                        max_text_w, uniform_size, uniform_size);
+                            lyric_line_layout(*lx, center_idx, font, max_text_w,
+                                              uniform_size);
                         active_h = active_lay.height;
                     }
                     const float min_pitch =
@@ -2735,8 +2798,8 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                         (is_active || finished || read_t > 0.0f)
                             ? ui_accent_text_u32()
                             : ui_text_dim_u32();
-                    TextLayout lay = layout_text(font, lx->lines[i], max_text_w,
-                                                 uniform_size, uniform_size);
+                    TextLayout lay = lyric_line_layout(*lx, i, font, max_text_w,
+                                                       uniform_size);
                     const float size = lay.size;
                     bool drew_words = false;
                     const ImVec2 line_center(focal.x,
@@ -2781,11 +2844,31 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                         active_line_alpha = alpha;
                     }
                     float karaoke = -1.0f;
-                    if (is_active)
+                    float row_glow = is_active ? (0.22f + 0.38f * g_imm.pulse) : 0.0f;
+                    float unsung_tint =
+                        is_active ? (i == center_idx ? 0.45f : 1.0f) : 0.0f;
+                    // Line-timed lyrics use a simulated sweep. Keep it running
+                    // past the hand-off until the wipe actually reaches the last
+                    // glyph, while the line rises — same treatment as the real
+                    // word timings get above.
+                    if (!word_line && !preview && !lyric_intro &&
+                        tplay >= effective_start_time(*lx, i))
                     {
-                        karaoke = line_karaoke_fraction(*lx, i, tplay);
-                        if (state.playing && karaoke >= 0.0f && karaoke < 1.0f)
-                            animating = true;
+                        const float kf = line_karaoke_fraction(*lx, i, tplay);
+                        const float rise = clampf((1.4f + d) / 1.4f, 0.0f, 1.0f);
+                        if (is_active || (rise > 0.0f && (kf < 0.999f || finished)))
+                        {
+                            karaoke = kf;
+                            if (!is_active && rise > 0.0f)
+                            {
+                                row_glow = 0.55f * rise;
+                                unsung_tint = 0.65f * rise;
+                                alpha = std::max(
+                                    alpha, view_a * (0.34f + 0.21f * rise));
+                            }
+                            if (state.playing && kf < 1.0f)
+                                animating = true;
+                        }
                     }
                     if ((is_active || still_singing || glow_tail > 0.0f) &&
                         i < (int)lx->rich.size())
@@ -2796,61 +2879,76 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                             lay.line_h);
                     if (!drew_words)
                         draw_rows(dl, font, lay, line_center, row_col,
-                                  alpha, 1.0f,
-                                  is_active ? (0.22f + 0.38f * g_imm.pulse) : 0.0f,
-                                  karaoke, is_active ? (i == center_idx ? 0.45f : 1.0f) : 0.0f);
+                                  alpha, 1.0f, row_glow, karaoke, unsung_tint);
                 }
 
                 // Liquid-glass translation card. It is static: only the
                 // original lyric receives the per-letter karaoke sweep.
                 if (has_translation && active_line_h > 0.0f)
                 {
+                    const std::string &tr_text =
+                        lx->rich[(std::size_t)center_idx].translation;
+                    if (g_imm.trans_key != tr_text)
+                    {
+                        g_imm.trans_key = tr_text;
+                        g_imm.trans_since = now;
+                    }
+                    const float tr_t = ease_out(clampf(
+                        (float)((now - g_imm.trans_since) / 0.30), 0.0f, 1.0f));
+                    if (tr_t < 1.0f)
+                        animating = true;
+
                     float trans_w = 0.0f;
                     for (const TextRow &row : trans_lay.rows)
                         trans_w = std::max(trans_w,
-                                           measure(g_ui_fonts.body, trans_lay.size, row.text));
-                    const float pad_x = ui_px(20.0f);
+                                           measure(g_ui_fonts.medium, trans_lay.size,
+                                                   row.text));
+                    const float pad_x = ui_px(22.0f);
                     const float pad_y = ui_px(9.0f);
                     const float pill_w =
-                        std::min(max_text_w * 0.92f,
-                                 std::max(ui_px(120.0f), trans_w + pad_x * 2.0f));
+                        std::min(max_text_w * 0.94f,
+                                 std::max(ui_px(132.0f), trans_w + pad_x * 2.0f));
                     const float pill_h = trans_lay.height + pad_y * 2.0f;
+                    const float slide = (1.0f - tr_t) * ui_px(8.0f);
                     const ImVec2 p0(focal.x - pill_w * 0.5f,
-                                    active_line_center_y + active_line_h * 0.5f + trans_gap);
+                                    active_line_center_y + active_line_h * 0.5f +
+                                        trans_gap + slide);
                     const ImVec2 p1(p0.x + pill_w, p0.y + pill_h);
                     const float rounding = pill_h * 0.5f;
-                    const float ga = clampf(active_line_alpha, 0.0f, 1.0f);
+                    const float ga = clampf(active_line_alpha, 0.0f, 1.0f) * tr_t;
 
-                    // Soft drop shadow, translucent theme wash, and a thin
-                    // accent rim. The white top edge is the "glass" catch.
+                    // Soft drop shadow, theme wash, accent rim, and a hairline
+                    // top catch: the same glass language the app's popups use.
                     dl->AddRectFilled(ImVec2(p0.x + ui_px(2.0f), p0.y + ui_px(4.0f)),
                                       ImVec2(p1.x + ui_px(2.0f), p1.y + ui_px(4.0f)),
                                       ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.16f * ga),
                                       rounding);
                     dl->AddRectFilled(p0, p1,
-                                      ui_with_alpha(ui_overlay_u32(1.0f), 0.075f * ga),
+                                      ui_with_alpha(ui_overlay_u32(1.0f), 0.085f * ga),
                                       rounding);
                     dl->AddRectFilled(p0, p1,
-                                      ui_with_alpha(ui_accent_u32(1.0f), 0.045f * ga),
+                                      ui_with_alpha(ui_accent_u32(1.0f), 0.05f * ga),
                                       rounding);
                     dl->AddRect(p0, p1,
-                                ui_with_alpha(ui_accent_text_u32(), 0.16f * ga),
+                                ui_with_alpha(ui_accent_text_u32(), 0.18f * ga),
                                 rounding, ImDrawFlags_None, ui_px(1.0f));
                     dl->AddRectFilled(
-                        ImVec2(p0.x + rounding * 0.55f, p0.y + ui_px(1.0f)),
-                        ImVec2(p1.x - rounding * 0.55f, p0.y + ui_px(1.6f)),
+                        ImVec2(p0.x + rounding * 0.58f, p0.y + ui_px(1.0f)),
+                        ImVec2(p1.x - rounding * 0.58f, p0.y + ui_px(1.6f)),
                         ui_with_alpha(IM_COL32(255, 255, 255, 255),
-                                      (ui_theme_is_light() ? 0.55f : 0.12f) * ga),
+                                      (ui_theme_is_light() ? 0.50f : 0.11f) * ga),
                         ui_px(0.6f));
 
-                    float ty = p0.y + pad_y;
+                    const ImU32 text_col =
+                        lerp_col(ui_text_u32(), ui_accent_text_u32(), 0.10f);
+                    float ty = p0.y + (pill_h - trans_lay.height) * 0.5f;
                     for (const TextRow &row : trans_lay.rows)
                     {
                         const float rw =
-                            measure(g_ui_fonts.body, trans_lay.size, row.text);
-                        dl->AddText(g_ui_fonts.body, trans_lay.size,
+                            measure(g_ui_fonts.medium, trans_lay.size, row.text);
+                        dl->AddText(g_ui_fonts.medium, trans_lay.size,
                                     ImVec2(focal.x - rw * 0.5f, ty),
-                                    ui_with_alpha(ui_text_u32(), 0.86f * ga),
+                                    ui_with_alpha(text_col, 0.88f * ga),
                                     row.text.c_str());
                         ty += trans_lay.line_h;
                     }

@@ -229,6 +229,11 @@ void centered_wrapped_text(const char *text, ImU32 col, float wrap_size = 0.0f,
         const char *q = p;
         while (*q)
         {
+            if (*q == '\n')
+            {
+                line_end = q; // forced break (long verse split)
+                break;
+            }
             if (*q == ' ')
                 last_space = q;
             const char *cand = q + 1;
@@ -257,6 +262,8 @@ void centered_wrapped_text(const char *text, ImU32 col, float wrap_size = 0.0f,
         y += line_h;
 
         p = line_end;
+        if (*p == '\n')
+            ++p;
         while (*p == ' ')
             ++p;
     }
@@ -834,12 +841,17 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                     col.w *= alpha * panel_alpha;
 
                     float top_y = ImGui::GetCursorPosY();
+                    std::string lyric_line = lx.lines[i];
+                    const std::vector<std::string> halves =
+                        split_lyric_display(lyric_line);
+                    if (halves.size() == 2)
+                        lyric_line = halves[0] + "\n" + halves[1];
                     // ImGui rounds font sizes to whole pixels, so animating
                     // the scale only ever walks the ~10 sizes between 28 and
                     // 37 px (packed incrementally by the GL3 backend) while
                     // colour, glow and the layout ease continuously.
                     ImGui::PushFont(nullptr, font_base * ls.scale);
-                    centered_wrapped_text(lx.lines[i].c_str(),
+                    centered_wrapped_text(lyric_line.c_str(),
                                           ImGui::ColorConvertFloat4ToU32(col),
                                           wrap_size, content_w);
                     ImGui::PopFont();
@@ -898,7 +910,12 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                 {
                     const ImU32 ucol = ui_with_alpha(
                         ui_text_dim_u32(), alpha * panel_alpha * 0.85f);
-                    centered_wrapped_text(lx.lines[i].c_str(), ucol, 0.0f, content_w);
+                    std::string lyric_line = lx.lines[i];
+                    const std::vector<std::string> halves =
+                        split_lyric_display(lyric_line);
+                    if (halves.size() == 2)
+                        lyric_line = halves[0] + "\n" + halves[1];
+                    centered_wrapped_text(lyric_line.c_str(), ucol, 0.0f, content_w);
                     ImGui::PushID(i);
                     const ImGuiID line_id = ImGui::GetID("##lyric_line_plain");
                     ImGui::PopID();

@@ -142,6 +142,12 @@ void queue_remove_at(AppState &state, int index);
 
 // Re-applies the ban list to every loaded list/queue and to the current track.
 void bans_apply_to_state(AppState &state);
+
+// Line-synced lyrics often put a whole sentence on one row. Split a long line
+// into two balanced display rows at the comma/semicolon nearest the middle (or
+// the nearest space when there is no sensible punctuation). Returns one entry
+// when no split is useful. Used by both the docked panel and immersive view.
+std::vector<std::string> split_lyric_display(const std::string &text);
 void queue_move(AppState &state, int from, int to);
 void queue_clear(AppState &state);
 

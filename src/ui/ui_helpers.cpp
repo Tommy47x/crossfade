@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -216,8 +217,7 @@ void queue_remove_at(AppState &state, int index)
 }
 
 void queue_move(AppState &state, int from, int to)
-{
-    if (from < 0 || from >= (int)state.play_queue.size())
+{    if (from < 0 || from >= (int)state.play_queue.size())
         return;
     to = std::max(0, std::min((int)state.play_queue.size() - 1, to));
     if (from == to)
@@ -227,6 +227,64 @@ void queue_move(AppState &state, int from, int to)
     state.play_queue.insert(state.play_queue.begin() + to, std::move(t));
     state.queue_dirty = true;
     state.repaint_requested = true;
+}
+
+std::vector<std::string> split_lyric_display(const std::string &text)
+{
+    auto trim = [](std::string s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+            s.erase(0, 1);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+            s.pop_back();
+        return s;
+    };
+    if (text.size() < 46)
+        return {text};
+
+    const std::size_t middle = text.size() / 2;
+    std::size_t best = std::string::npos;
+    int best_score = 0x7fffffff;
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        if (text[i] != ',' && text[i] != ';')
+            continue;
+        const int score = std::abs((int)i - (int)middle);
+        if (score < best_score)
+        {
+            best_score = score;
+            best = i;
+        }
+    }
+    const bool punct_ok =
+        best != std::string::npos &&
+        trim(text.substr(0, best)).size() >= 12 &&
+        trim(text.substr(best + 1)).size() >= 12;
+    if (!punct_ok)
+    {
+        // No useful punctuation break: fall back to the space nearest the
+        // middle so a long verse still becomes two balanced rows.
+        best = std::string::npos;
+        best_score = 0x7fffffff;
+        for (std::size_t i = 0; i < text.size(); ++i)
+        {
+            if (text[i] != ' ')
+                continue;
+            const int score = std::abs((int)i - (int)middle);
+            if (score < best_score)
+            {
+                best_score = score;
+                best = i;
+            }
+        }
+    }
+    if (best == std::string::npos)
+        return {text};
+
+    std::string left = trim(text.substr(0, best + 1));
+    std::string right = trim(text.substr(best + 1));
+    if (left.size() < 8 || right.size() < 8)
+        return {text};
+    return {left, right};
 }
 
 void bans_apply_to_state(AppState &state)
