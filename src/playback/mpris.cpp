@@ -79,6 +79,10 @@ static GVariant *build_metadata_gvariant(const Track &track, double duration_sec
             art_url = "file://" + get_cached_thumbnail_path(track.thumbnail_url);
         else
             texture_info(track.thumbnail_url);
+        // MPRIS spec name is mpris:artUrl. Some older clients looked for a
+        // non-standard xesam:artUrl, so expose both keys.
+        g_variant_builder_add(&builder, "{sv}", "mpris:artUrl",
+                              g_variant_new_string(art_url.c_str()));
         g_variant_builder_add(&builder, "{sv}", "xesam:artUrl",
                               g_variant_new_string(art_url.c_str()));
     }
@@ -230,7 +234,13 @@ private:
                                        gpointer user_data)
     {
         if (strcmp(property_name, "Identity") == 0)
-            return g_variant_new_string("p100 Music Player");
+            return g_variant_new_string("Crossfade");
+        if (strcmp(property_name, "DesktopEntry") == 0)
+            return g_variant_new_string("crossfade");
+        if (strcmp(property_name, "CanRaise") == 0)
+            return g_variant_new_boolean(FALSE);
+        if (strcmp(property_name, "CanQuit") == 0)
+            return g_variant_new_boolean(FALSE);
         if (strcmp(property_name, "SupportedUriSchemes") == 0)
         {
             const char *schemes[] = {"file", "http", "https", nullptr};
@@ -408,6 +418,9 @@ private:
             "<node>"
             "  <interface name='org.mpris.MediaPlayer2'>"
             "    <property name='Identity' type='s' access='read'/>"
+            "    <property name='DesktopEntry' type='s' access='read'/>"
+            "    <property name='CanRaise' type='b' access='read'/>"
+            "    <property name='CanQuit' type='b' access='read'/>"
             "    <property name='SupportedUriSchemes' type='as' access='read'/>"
             "    <property name='SupportedMimeTypes' type='as' access='read'/>"
             "  </interface>"
