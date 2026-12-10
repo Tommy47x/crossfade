@@ -286,6 +286,7 @@ struct CircleRipple
     bool active = false;
     float age = 0.0f;
     float strength = 0.0f;
+    float tone = 0.0f; // 0 = warm/instrument (album tint), 1 = bright/treble (accent)
 };
 
 constexpr int kCircleRipples = 12;
@@ -376,7 +377,27 @@ struct ImmersiveAnim
     float circle_drop = 0.0f;
     float circle_pulse = 1.0f;
     bool circle_init = false;
+    // Last on-screen placement of the live ring, so the completion burst can
+    // explode exactly where the ring was instead of following the lyrics.
+    ImVec2 circle_last_centre = ImVec2(0.0f, 0.0f);
+    float circle_last_radius = 0.0f;
+    bool circle_have_centre = false;
+    // "NOW" completion burst: frozen centre, own clock.
+    bool burst_active = false;
+    double burst_id = -100.0;
+    double burst_t0 = 0.0;
+    ImVec2 burst_centre = ImVec2(0.0f, 0.0f);
+    float burst_radius = 0.0f;
+    float burst_seed = 0.0f;
 };
+
+// Tessellation that keeps a circle visually round at any size: roughly one
+// segment per 5 px of circumference.
+int circle_segs(float radius)
+{
+    const float circ = 6.2831853f * std::max(radius, 1.0f);
+    return std::clamp((int)std::ceil(circ / ui_px(5.0f)), 48, 360);
+}
 
 // Soft radial bloom used to carry the app's album-colour backdrop into the
 // takeover. Drawn as a vertex-coloured triangle fan so the falloff is
@@ -391,8 +412,12 @@ void soft_glow(ImDrawList *dl, ImVec2 centre, float radius, ImVec4 col,
 
     const int vtx_count = 1 + (rings + 1) * segs;
     const int idx_count = segs * 3 + rings * segs * 6;
-    const unsigned int base = dl->VtxBuffer.Size;
     dl->PrimReserve(idx_count, vtx_count);
+    // Read the base index *after* reserving. With 16-bit indices ImGui may
+    // open a new vertex-offset block inside PrimReserve and reset the current
+    // index to 0; VtxBuffer.Size would then overflow ImDrawIdx and stitch the
+    // triangles to the wrong vertices (visibly distorted circles).
+    const unsigned int base = dl->_VtxCurrentIdx;
 
     dl->PrimWriteVtx(centre, uv,
                      ImGui::GetColorU32(ImVec4(col.x, col.y, col.z, peak)));
@@ -438,33 +463,124 @@ void soft_glow(ImDrawList *dl, ImVec2 centre, float radius, ImVec4 col,
     }
 }
 
-// Smooth glowing ring. Unlike AddCircle, the colour is a vertex-interpolated
-// bell across the whole band (zero at both edges, brightest in the middle), so
-// a wavefront reads as a soft halo like the ambient background blooms instead
-// of a hard pen stroke.
-void soft_ring(ImDrawList *dl, ImVec2 centre, float radius, float width,
-               ImVec4 col, float peak, int segs = 144)
+ImVec4 mix4(const ImVec4 &a, const ImVec4 &b, float t)
 {
+    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                  a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+}
+
+ImU32 lerp_col(ImU32 a, ImU32 b, float t)
+{
+    t = clampf(t, 0.0f, 1.0f);
+    const ImVec4 ca = ImGui::ColorConvertU32ToFloat4(a);
+    const ImVec4 cb = ImGui::ColorConvertU32ToFloat4(b);
+    return ImGui::GetColorU32(mix4(ca, cb, t));
+}
+
+// Shared liquid-glass surface used by the translation pill, floating dock,
+// hover highlights and chrome buttons. Balances readability over bright and
+// dark album artwork in both day and night themes.
+void draw_glass_surface(ImDrawList *dl, ImVec2 p0, ImVec2 p1, float rounding,
+                        float alpha, float accent_mix = 0.06f,
+                        float shadow_alpha = 0.22f, float border_boost = 0.0f)
+{
+    if (alpha <= 0.002f || p1.x <= p0.x || p1.y <= p0.y)
+        return;
+    const bool light = ui_theme_is_light();
+    const float max_r = std::min((p1.x - p0.x) * 0.5f, (p1.y - p0.y) * 0.5f);
+    const float r = std::min(rounding, max_r);
+
+    // Multi-layered soft drop shadow for realistic elevation.
+    if (shadow_alpha > 0.001f)
+    {
+        dl->AddRectFilled(ImVec2(p0.x + ui_px(1.0f), p0.y + ui_px(3.0f)),
+                          ImVec2(p1.x + ui_px(1.0f), p1.y + ui_px(5.0f)),
+                          ui_with_alpha(IM_COL32(0, 0, 0, 255),
+                                        shadow_alpha * 0.55f * alpha),
+                          r);
+        dl->AddRectFilled(ImVec2(p0.x + ui_px(2.0f), p0.y + ui_px(8.0f)),
+                          ImVec2(p1.x + ui_px(2.0f), p1.y + ui_px(12.0f)),
+                          ui_with_alpha(IM_COL32(0, 0, 0, 255),
+                                        shadow_alpha * 0.45f * alpha),
+                          r);
+    }
+
+    // Translucent base fill so text inside stays legible over bright covers.
+    dl->AddRectFilled(
+        p0, p1,
+        ui_with_alpha(ui_col(ui_c().bg), (light ? 0.62f : 0.48f) * alpha), r);
+    dl->AddRectFilled(
+        p0, p1,
+        ui_with_alpha(ui_overlay_u32(1.0f), (light ? 0.22f : 0.075f) * alpha),
+        r);
+    if (accent_mix > 0.001f)
+        dl->AddRectFilled(p0, p1,
+                          ui_with_alpha(ui_accent_u32(1.0f), accent_mix * alpha),
+                          r);
+
+    // Specular rim + subtle top-edge light catch.
+    const ImU32 rim_col = lerp_col(ui_overlay_u32(1.0f), ui_accent_text_u32(),
+                                   0.35f + 0.45f * border_boost);
+    dl->AddRect(
+        p0, p1,
+        ui_with_alpha(rim_col, (0.18f + 0.24f * border_boost) * alpha), r,
+        ImDrawFlags_None, ui_px(1.0f));
+    const float inset = std::min((p1.x - p0.x) * 0.35f, r * 0.58f);
+    if (p1.x - p0.x > inset * 2.0f + ui_px(8.0f))
+    {
+        dl->AddRectFilled(
+            ImVec2(p0.x + inset, p0.y + ui_px(1.0f)),
+            ImVec2(p1.x - inset, p0.y + ui_px(1.75f)),
+            ui_with_alpha(IM_COL32(255, 255, 255, 255),
+                          ((light ? 0.55f : 0.14f) + 0.12f * border_boost) *
+                              alpha),
+            ui_px(0.6f));
+    }
+}
+
+// Perfectly round acoustic wavefront: a vertex-interpolated ribbon with
+//   - an asymmetric caustic profile (crisper leading crest, softer trailing
+//     wake);
+//   - a crest-to-rim colour shift from `rim_col` at the edges to `crest_col`
+//     at the peak.
+// No radial modulation: every row is a true circle around `centre`.
+void soft_wave_ring(ImDrawList *dl, ImVec2 centre, float radius, float width,
+                    ImVec4 rim_col, ImVec4 crest_col, float peak, int segs = 0)
+{
+    if (segs <= 0)
+        segs = circle_segs(radius + width * 0.5f);
     if (radius <= 0.5f || width <= 0.25f || peak <= 0.0005f)
         return;
     constexpr int kRows = 8;
     const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
     const int vtx_count = (kRows + 1) * segs;
     const int idx_count = kRows * segs * 6;
-    const unsigned int base = dl->VtxBuffer.Size;
     dl->PrimReserve(idx_count, vtx_count);
+    // Read the base index *after* reserving. With 16-bit indices ImGui may
+    // open a new vertex-offset block inside PrimReserve and reset the current
+    // index to 0; VtxBuffer.Size would then overflow ImDrawIdx and stitch the
+    // triangles to the wrong vertices (visibly distorted circles).
+    const unsigned int base = dl->_VtxCurrentIdx;
 
     const float inner = radius - width * 0.5f;
+    constexpr float kCrest = 0.62f;
     for (int r = 0; r <= kRows; ++r)
     {
         const float t = (float)r / (float)kRows;
-        const float rr = inner + width * t;
-        const float edge = 1.0f - std::fabs(2.0f * t - 1.0f);
-        const float a = peak * edge * edge;
+        // Asymmetric bell: softer trailing wake (t < kCrest), crisper leading
+        // edge (t >= kCrest).
+        const float norm =
+            t < kCrest ? (t / kCrest) : ((1.0f - t) / (1.0f - kCrest));
+        const float env = clampf(norm, 0.0f, 1.0f);
+        const float bell = env * env;
+        const float a = peak * bell;
+        const ImVec4 col = mix4(rim_col, crest_col, bell);
         const ImU32 c = ImGui::GetColorU32(ImVec4(col.x, col.y, col.z, a));
+        const float base_rr = inner + width * t;
         for (int s = 0; s < segs; ++s)
         {
             const float ang = (float)s / (float)segs * 6.28318530718f;
+            const float rr = std::max(0.5f, base_rr);
             dl->PrimWriteVtx(ImVec2(centre.x + std::cos(ang) * rr,
                                     centre.y + std::sin(ang) * rr),
                              uv, c);
@@ -488,10 +604,61 @@ void soft_ring(ImDrawList *dl, ImVec2 centre, float radius, float width,
     }
 }
 
-ImVec4 mix4(const ImVec4 &a, const ImVec4 &b, float t)
+// Luminous progress arc: constant width (so the ring stays evenly round),
+// with colour and opacity ramping from the faint tail (`start_ang`) up to the
+// bright leading head (`end_ang`).
+void draw_luminous_arc(ImDrawList *dl, ImVec2 centre, float radius,
+                       float start_ang, float end_ang, float thickness,
+                       ImVec4 tail_col, ImVec4 head_col, float alpha,
+                       int segs = 0)
 {
-    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
-                  a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+    if (segs <= 0)
+        segs = circle_segs(radius);
+    if (radius <= 0.5f || thickness <= 0.25f || alpha <= 0.001f ||
+        end_ang <= start_ang)
+        return;
+    const float span = end_ang - start_ang;
+    const int steps = std::max(12, (int)std::ceil(segs * (span / 6.2831853f)));
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    const int vtx_count = (steps + 1) * 2;
+    const int idx_count = steps * 6;
+    dl->PrimReserve(idx_count, vtx_count);
+    // Read the base index *after* reserving. With 16-bit indices ImGui may
+    // open a new vertex-offset block inside PrimReserve and reset the current
+    // index to 0; VtxBuffer.Size would then overflow ImDrawIdx and stitch the
+    // triangles to the wrong vertices (visibly distorted circles).
+    const unsigned int base = dl->_VtxCurrentIdx;
+
+    for (int i = 0; i <= steps; ++i)
+    {
+        const float u = (float)i / (float)steps;
+        const float ang = start_ang + span * u;
+        const float ca = std::cos(ang);
+        const float sa = std::sin(ang);
+        const float ease = 0.30f + 0.70f * (u * u * (3.0f - 2.0f * u));
+        const float half_w = thickness * 0.5f;
+        const ImVec4 col = mix4(tail_col, head_col, u);
+        const ImU32 c =
+            ImGui::GetColorU32(ImVec4(col.x, col.y, col.z, alpha * ease));
+        dl->PrimWriteVtx(ImVec2(centre.x + ca * (radius - half_w),
+                                centre.y + sa * (radius - half_w)),
+                         uv, c);
+        dl->PrimWriteVtx(ImVec2(centre.x + ca * (radius + half_w),
+                                centre.y + sa * (radius + half_w)),
+                         uv, c);
+    }
+
+    for (int i = 0; i < steps; ++i)
+    {
+        const unsigned int a0 = base + (unsigned int)(i * 2);
+        const unsigned int a1 = a0 + 2;
+        dl->PrimWriteIdx((ImDrawIdx)(a0 + 0));
+        dl->PrimWriteIdx((ImDrawIdx)(a0 + 1));
+        dl->PrimWriteIdx((ImDrawIdx)(a1 + 1));
+        dl->PrimWriteIdx((ImDrawIdx)(a0 + 0));
+        dl->PrimWriteIdx((ImDrawIdx)(a1 + 1));
+        dl->PrimWriteIdx((ImDrawIdx)(a1 + 0));
+    }
 }
 
 // Four anchor points the ambient blooms wander between. Normalised so the
@@ -549,17 +716,6 @@ int count_cp_layout(const TextLayout &lay)
     for (const TextRow &r : lay.rows)
         n += count_cp(r.text);
     return n;
-}
-
-ImU32 lerp_col(ImU32 a, ImU32 b, float t)
-{
-    t = clampf(t, 0.0f, 1.0f);
-    const ImVec4 ca = ImGui::ColorConvertU32ToFloat4(a);
-    const ImVec4 cb = ImGui::ColorConvertU32ToFloat4(b);
-    return ImGui::GetColorU32(ImVec4(ca.x + (cb.x - ca.x) * t,
-                                     ca.y + (cb.y - ca.y) * t,
-                                     ca.z + (cb.z - ca.z) * t,
-                                     ca.w + (cb.w - ca.w) * t));
 }
 
 // One karaoke row, drawn glyph by glyph. `reveal` is measured in glyphs, so
@@ -837,102 +993,158 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float size, ImVec2 center,
     return true;
 }
 
-// Artwork-only state: while lyrics are loading (or when a track has none),
-// show the cover, title and artist instead of an empty message. The blurred
-// cover already lives in the backdrop; this is the sharp card on top.
-void draw_cover_card(ImDrawList *dl, const Track &display, ImVec2 focal,
-                     float w, float h, float alpha, float y_shift = 0.0f)
+// Shared cover-sleeve renderer used by both the centred no-lyrics card and the
+// split-view left artwork column: ambient palette aura, multi-pass elevation
+// shadow, sharp rounded cover, specular glass rim, hover feedback and metadata.
+void draw_cover_artwork(ImDrawList *dl, const Track &display, ImVec2 centre,
+                        float art, float max_text_w, float title_size,
+                        float alpha, float y_shift, float bass, float beat,
+                        bool hover_hint, float hover_t)
 {
-    if (alpha <= 0.003f)
-        return;
-    const float s = std::min(w, h);
-    const ImVec2 fc(focal.x, focal.y + y_shift);
-    const float art = std::min(s * 0.48f, std::min(w * 0.44f, 520.0f));
-    const ImVec2 p0(fc.x - art * 0.5f, fc.y - art * 0.62f);
+    const ImVec2 cc(centre.x, centre.y + y_shift);
+    const ImVec2 p0(cc.x - art * 0.5f, cc.y - art * 0.56f);
     const ImVec2 p1(p0.x + art, p0.y + art);
-    const float rounding = std::max(8.0f, art * 0.035f);
-    dl->AddRectFilled(ImVec2(p0.x + 8.0f, p0.y + 14.0f), ImVec2(p1.x + 8.0f, p1.y + 14.0f),
-                      ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.30f * alpha), rounding);
+    const float rounding = std::max(10.0f, art * 0.040f);
+
+    // Ambient album-tinted aura behind the sharp artwork so the sleeve glows
+    // gently into the stage and breathes with bass/beat transients.
+    TextureColor palette[3];
+    ImVec4 aura_col = mix4(ui_backdrop_tint(),
+                           ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f)),
+                           0.28f);
+    if (texture_cover_palette(display.thumbnail_url, palette) && palette[1].valid)
+        aura_col = mix4(ImVec4(palette[1].r, palette[1].g, palette[1].b, 1.0f),
+                        ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f)),
+                        0.22f);
+    const float day = clampf(ui_theme_progress(), 0.0f, 1.0f);
+    const ImVec2 art_mid((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
+    soft_glow(dl, art_mid, art * (0.95f + 0.08f * bass + 0.12f * beat),
+              aura_col,
+              (0.16f + 0.08f * bass + 0.08f * beat + 0.06f * hover_t) *
+                  (1.0f - 0.35f * day) * alpha,
+              6, 72);
+
+    // Multi-pass soft shadow for natural card depth.
+    dl->AddRectFilled(
+        ImVec2(p0.x + ui_px(4.0f), p0.y + ui_px(10.0f)),
+        ImVec2(p1.x + ui_px(4.0f), p1.y + ui_px(10.0f)),
+        ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.24f * alpha), rounding);
+    dl->AddRectFilled(
+        ImVec2(p0.x + ui_px(10.0f), p0.y + ui_px(20.0f)),
+        ImVec2(p1.x + ui_px(10.0f), p1.y + ui_px(24.0f)),
+        ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.22f * alpha), rounding);
+
     TextureInfo ti = texture_cover_info(display.thumbnail_url, display.id);
     if (ti.id != 0)
     {
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
         if (cover_uv(ti, art, art, u0, v0, u1, v1))
-            dl->AddImageRounded((ImTextureID)(intptr_t)ti.id, p0, p1, ImVec2(u0, v0),
-                                ImVec2(u1, v1), ui_with_alpha(IM_COL32_WHITE, alpha),
-                                rounding);
+            dl->AddImageRounded((ImTextureID)(intptr_t)ti.id, p0, p1,
+                                ImVec2(u0, v0), ImVec2(u1, v1),
+                                ui_with_alpha(IM_COL32_WHITE, alpha), rounding);
     }
     else
     {
-        dl->AddRectFilled(p0, p1, ui_with_alpha(ui_accent_u32(0.22f), alpha), rounding);
-        dl->AddRect(p0, p1, ui_with_alpha(ui_accent_u32(0.35f), alpha), rounding, 0, 1.0f);
+        dl->AddRectFilled(p0, p1, ui_with_alpha(ui_accent_u32(0.22f), alpha),
+                          rounding);
+        dl->AddRect(p0, p1, ui_with_alpha(ui_accent_u32(0.35f), alpha),
+                    rounding, 0, 1.0f);
     }
-    float ty = p1.y + std::max(18.0f, art * 0.06f);
-    const float title_size = std::max(22.0f, std::min(38.0f, art * 0.09f));
-    const std::string title = ui_ellipsize(g_ui_fonts.semibold, title_size,
-                                           display.title.empty() ? "Nothing playing" : display.title,
-                                           w * 0.78f);
+
+    // Crisp glass sleeve rim + top specular edge catch.
+    const ImU32 rim =
+        lerp_col(ui_overlay_u32(1.0f), ui_accent_text_u32(),
+                 0.25f + 0.55f * hover_t);
+    dl->AddRect(p0, p1,
+                ui_with_alpha(rim, (0.16f + 0.34f * hover_t) * alpha),
+                rounding, ImDrawFlags_None, ui_px(1.0f + 0.5f * hover_t));
+    dl->AddRectFilled(
+        ImVec2(p0.x + rounding * 0.6f, p0.y + ui_px(1.0f)),
+        ImVec2(p1.x - rounding * 0.6f, p0.y + ui_px(1.8f)),
+        ui_with_alpha(IM_COL32(255, 255, 255, 255),
+                      ((ui_theme_is_light() ? 0.42f : 0.14f) +
+                       0.12f * hover_t) *
+                          alpha),
+        ui_px(0.6f));
+
+    // Subtle frosted badge on cover hover so click-to-exit is discoverable.
+    if (hover_hint && hover_t > 0.02f)
+    {
+        const char *hint = "Exit fullscreen";
+        const float hs = ui_px(12.5f);
+        const float hw = measure(g_ui_fonts.medium, hs, hint);
+        const float pw = hw + ui_px(24.0f);
+        const float ph = hs + ui_px(12.0f);
+        const ImVec2 hp0(cc.x - pw * 0.5f, p1.y - ph - ui_px(14.0f));
+        const ImVec2 hp1(hp0.x + pw, hp0.y + ph);
+        draw_glass_surface(dl, hp0, hp1, ph * 0.5f, alpha * hover_t, 0.08f,
+                           0.28f, 0.5f);
+        dl->AddText(g_ui_fonts.medium, hs,
+                    ImVec2(cc.x - hw * 0.5f, hp0.y + (ph - hs) * 0.5f - ui_px(1.0f)),
+                    ui_with_alpha(ui_text_u32(), 0.94f * alpha * hover_t), hint);
+    }
+
+    float ty = p1.y + std::max(20.0f, art * 0.065f);
+    const std::string title = ui_ellipsize(
+        g_ui_fonts.semibold, title_size,
+        display.title.empty() ? "Nothing playing" : display.title, max_text_w);
     const float tw = measure(g_ui_fonts.semibold, title_size, title);
     dl->AddText(g_ui_fonts.semibold, title_size,
-                ImVec2(fc.x - tw * 0.5f, ty),
-                ui_with_alpha(ui_text_u32(), 0.94f * alpha), title.c_str());
-    ty += title_size * 1.35f;
+                ImVec2(cc.x - tw * 0.5f, ty),
+                ui_with_alpha(ui_text_u32(), 0.96f * alpha), title.c_str());
+    ty += title_size * 1.34f;
     if (!display.artist.empty())
     {
-        const float as = std::max(14.0f, title_size * 0.52f);
-        const std::string ar = ui_ellipsize(g_ui_fonts.body, as, display.artist, w * 0.72f);
-        const float aw = measure(g_ui_fonts.body, as, ar);
-        dl->AddText(g_ui_fonts.body, as, ImVec2(fc.x - aw * 0.5f, ty),
-                    ui_with_alpha(ui_text_dim_u32(), 0.80f * alpha), ar.c_str());
+        const float as = std::max(14.0f, title_size * 0.54f);
+        const std::string ar =
+            ui_ellipsize(g_ui_fonts.medium, as, display.artist, max_text_w * 0.94f);
+        const float aw = measure(g_ui_fonts.medium, as, ar);
+        dl->AddText(g_ui_fonts.medium, as, ImVec2(cc.x - aw * 0.5f, ty),
+                    ui_with_alpha(ui_text_dim_u32(), 0.88f * alpha), ar.c_str());
+        ty += as * 1.36f;
     }
+    if (!display.album.empty() && display.album != display.title)
+    {
+        const float als = std::max(12.5f, title_size * 0.43f);
+        const std::string al =
+            ui_ellipsize(g_ui_fonts.body, als, display.album, max_text_w * 0.90f);
+        const float alw = measure(g_ui_fonts.body, als, al);
+        dl->AddText(g_ui_fonts.body, als, ImVec2(cc.x - alw * 0.5f, ty),
+                    ui_with_alpha(ui_text_muted_u32(), 0.78f * alpha), al.c_str());
+    }
+}
+
+// Artwork-only state: while lyrics are loading (or when a track has none),
+// show the cover, title and artist instead of an empty message. The blurred
+// cover already lives in the backdrop; this is the sharp card on top.
+void draw_cover_card(ImDrawList *dl, const Track &display, ImVec2 focal,
+                     float w, float h, float alpha, float y_shift = 0.0f,
+                     float bass = 0.0f, float beat = 0.0f,
+                     bool hover_hint = false, float hover_t = 0.0f)
+{
+    if (alpha <= 0.003f)
+        return;
+    const float s = std::min(w, h);
+    const float art = std::min(s * 0.48f, std::min(w * 0.44f, 520.0f));
+    const float title_size = std::max(22.0f, std::min(38.0f, art * 0.09f));
+    draw_cover_artwork(dl, display, ImVec2(focal.x, focal.y - art * 0.06f), art,
+                       w * 0.78f, title_size, alpha, y_shift, bass, beat,
+                       hover_hint, hover_t);
 }
 
 // The artwork column kept from the immersive experiment: wide windows put the
 // sharp cover on the left and the existing line-timed lyrics on the right.
 void draw_cover_column(ImDrawList *dl, const Track &display, ImVec2 centre,
-                       float col_w, float h, float alpha, float y_shift = 0.0f)
+                       float col_w, float h, float alpha, float y_shift = 0.0f,
+                       float bass = 0.0f, float beat = 0.0f,
+                       bool hover_hint = false, float hover_t = 0.0f)
 {
     if (alpha <= 0.003f)
         return;
-    const ImVec2 cc(centre.x, centre.y + y_shift);
-    const float art = std::min(std::min(col_w * 0.86f, h * 0.56f), 560.0f);
-    const ImVec2 p0(cc.x - art * 0.5f, cc.y - art * 0.55f);
-    const ImVec2 p1(p0.x + art, p0.y + art);
-    const float rounding = std::max(8.0f, art * 0.035f);
-    dl->AddRectFilled(ImVec2(p0.x + 10.0f, p0.y + 18.0f), ImVec2(p1.x + 10.0f, p1.y + 18.0f),
-                      ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.34f * alpha), rounding);
-    TextureInfo ti = texture_cover_info(display.thumbnail_url, display.id);
-    if (ti.id != 0)
-    {
-        float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
-        if (cover_uv(ti, art, art, u0, v0, u1, v1))
-            dl->AddImageRounded((ImTextureID)(intptr_t)ti.id, p0, p1, ImVec2(u0, v0),
-                                ImVec2(u1, v1), ui_with_alpha(IM_COL32_WHITE, alpha),
-                                rounding);
-    }
-    else
-    {
-        dl->AddRectFilled(p0, p1, ui_with_alpha(ui_accent_u32(0.22f), alpha), rounding);
-        dl->AddRect(p0, p1, ui_with_alpha(ui_accent_u32(0.35f), alpha), rounding, 0, 1.0f);
-    }
-    float ty = p1.y + std::max(20.0f, art * 0.065f);
+    const float art = std::min(std::min(col_w * 0.84f, h * 0.55f), 560.0f);
     const float title_size = std::max(22.0f, std::min(36.0f, art * 0.085f));
-    const std::string title = ui_ellipsize(g_ui_fonts.semibold, title_size,
-                                           display.title.empty() ? "Nothing playing" : display.title,
-                                           col_w * 0.92f);
-    const float tw = measure(g_ui_fonts.semibold, title_size, title);
-    dl->AddText(g_ui_fonts.semibold, title_size,
-                ImVec2(cc.x - tw * 0.5f, ty),
-                ui_with_alpha(ui_text_u32(), 0.94f * alpha), title.c_str());
-    ty += title_size * 1.35f;
-    if (!display.artist.empty())
-    {
-        const float as = std::max(14.0f, title_size * 0.52f);
-        const std::string ar = ui_ellipsize(g_ui_fonts.body, as, display.artist, col_w * 0.88f);
-        const float aw = measure(g_ui_fonts.body, as, ar);
-        dl->AddText(g_ui_fonts.body, as, ImVec2(cc.x - aw * 0.5f, ty),
-                    ui_with_alpha(ui_text_dim_u32(), 0.80f * alpha), ar.c_str());
-    }
+    draw_cover_artwork(dl, display, centre, art, col_w * 0.90f, title_size,
+                       alpha, y_shift, bass, beat, hover_hint, hover_t);
 }
 
 bool draw_transport_button(AppState &state, const char *id, UiIcon icon, ImVec2 centre,
@@ -1480,24 +1692,203 @@ EnergyLoader prepare_energy_loader(const AppState &state, MpvPlayer &player,
     return out;
 }
 
+constexpr float kBurstLife = 0.95f;
+constexpr int kBurstSparks = 22;
+
+// Deterministic 0..1 hash for per-spark variation.
+float burst_hash(float x)
+{
+    float h = std::sin(x * 12.9898f + 78.233f) * 43758.5453f;
+    h -= std::floor(h);
+    return h;
+}
+
+// The "NOW" completion: the ring detonates outward from where it last sat.
+// It owns its own clock and frozen centre, so it never follows the lyric rows
+// as the pocket closes and never shrinks; everything only expands and fades.
+void draw_now_burst(ImDrawList *dl, ImmersiveAnim &anim, float size,
+                    float view_a, bool motion, bool &animating)
+{
+    if (!anim.burst_active)
+        return;
+    const float age = (float)(ImGui::GetTime() - anim.burst_t0);
+    const float life = motion ? kBurstLife : 0.40f;
+    if (age < 0.0f || age >= life)
+    {
+        anim.burst_active = false;
+        return;
+    }
+    animating = true;
+
+    const float t = age / life;
+    const ImVec2 c = anim.burst_centre;
+    const float R = anim.burst_radius;
+    const ImVec4 accent = ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f));
+    const ImVec4 accent_hi =
+        ImGui::ColorConvertU32ToFloat4(ui_accent_text_u32());
+    const ImVec4 warm_col = mix4(accent, ui_backdrop_tint(), 0.52f);
+    const ImVec4 white(1.0f, 1.0f, 1.0f, 1.0f);
+    const ImVec4 crest_hi = mix4(accent_hi, white, 0.25f);
+    const float thickness = std::max(ui_px(2.5f), R * 0.11f);
+    constexpr float kTau = 6.2831853f;
+    // Fast detonation, long glide.
+    const float e = 1.0f - std::pow(1.0f - t, 3.0f);
+    const float fade = (1.0f - t) * (1.0f - t);
+    const float arc_r = R * 0.90f;
+
+    if (motion)
+    {
+        // White-hot flash for the first instant, then an album-tinted bloom
+        // that widens and dissolves with the blast.
+        const float flash = clampf(1.0f - age / 0.14f, 0.0f, 1.0f);
+        soft_glow(dl, c, R * (1.30f + 1.10f * e), warm_col,
+                  (0.16f * fade + 0.10f * flash) * view_a, 6,
+                  circle_segs(R * 2.4f));
+        soft_glow(dl, c, R * (0.70f + 0.60f * e), crest_hi,
+                  0.38f * flash * flash * view_a, 4, circle_segs(R));
+
+        // Main shock ring: starts exactly on the progress track and blows
+        // outward, thinning as it disperses.
+        const float r = arc_r * (1.0f + 2.1f * e);
+        soft_wave_ring(dl, c, r, thickness * (1.4f + 2.8f * e), warm_col,
+                       crest_hi, 0.70f * fade * view_a);
+        dl->AddCircle(c, r,
+                      ImGui::GetColorU32(ImVec4(crest_hi.x, crest_hi.y,
+                                                crest_hi.z,
+                                                0.60f * fade * view_a)),
+                      circle_segs(r),
+                      std::max(ui_px(1.0f), thickness * 0.75f * (1.0f - t)));
+
+        // Two delayed echo shockwaves.
+        for (int k = 1; k <= 2; ++k)
+        {
+            const float delay = 0.10f * (float)k;
+            const float tk = clampf((age - delay) / (life - delay), 0.0f, 1.0f);
+            if (tk <= 0.0f || tk >= 1.0f)
+                continue;
+            const float ek = 1.0f - std::pow(1.0f - tk, 2.6f);
+            const float rk = arc_r * (1.0f + (1.7f - 0.35f * (float)k) * ek);
+            const float fk = (1.0f - tk) * (1.0f - tk);
+            soft_wave_ring(dl, c, rk, thickness * (1.1f + 1.8f * ek), warm_col,
+                           mix4(accent, crest_hi, 0.5f),
+                           (k == 1 ? 0.34f : 0.18f) * fk * view_a);
+        }
+
+        // Spark shards flung radially out of the ring.
+        const ImVec4 spark = mix4(crest_hi, white, 0.30f);
+        for (int i = 0; i < kBurstSparks; ++i)
+        {
+            const float h0 = burst_hash((float)i + anim.burst_seed);
+            const float h1 = burst_hash((float)i * 1.7f + anim.burst_seed + 3.1f);
+            const float ang = anim.burst_seed + kTau * ((float)i + 0.6f * h0) /
+                                                    (float)kBurstSparks;
+            const float speed = 0.75f + 0.65f * h1;
+            const float ca = std::cos(ang);
+            const float sa = std::sin(ang);
+            const float head_d = arc_r + R * 2.3f * speed * e;
+            const float len =
+                thickness * (2.0f + 3.5f * speed) * (1.0f - 0.7f * t);
+            const float tail_d = std::max(arc_r, head_d - len);
+            const float sa_fade = std::pow(1.0f - t, 1.5f);
+            const ImVec2 hp(c.x + ca * head_d, c.y + sa * head_d);
+            const ImVec2 tp(c.x + ca * tail_d, c.y + sa * tail_d);
+            dl->AddLine(tp, hp,
+                        ImGui::GetColorU32(ImVec4(spark.x, spark.y, spark.z,
+                                                  0.80f * sa_fade * view_a)),
+                        std::max(ui_px(1.0f),
+                                 ui_px(2.2f) * (1.0f - 0.6f * t)));
+            dl->AddCircleFilled(
+                hp, std::max(ui_px(0.8f), ui_px(1.8f) * (1.0f - t)),
+                ImGui::GetColorU32(ImVec4(spark.x, spark.y, spark.z,
+                                          0.95f * sa_fade * view_a)),
+                12);
+        }
+    }
+    else
+    {
+        dl->AddCircle(c, arc_r,
+                      ui_with_alpha(ui_accent_text_u32(),
+                                    0.70f * (1.0f - t) * view_a),
+                      circle_segs(arc_r), thickness);
+    }
+
+    // NOW grows and fades in the middle of the blast rather than shrinking.
+    const float label_a = 1.0f - smooth_unit(clampf(t / 0.80f, 0.0f, 1.0f));
+    if (label_a > 0.002f)
+    {
+        const char *label = "NOW";
+        const float label_s = clampf(size * 0.24f, 11.0f, 15.0f) *
+                              (motion ? 1.0f + 0.45f * e : 1.0f);
+        const float label_w = measure(g_ui_fonts.body, label_s, label);
+        const ImVec2 lpos(c.x - label_w * 0.5f, c.y - label_s * 0.55f);
+        const float o = ui_px(1.4f);
+        const ImU32 glow_c = ImGui::GetColorU32(
+            ImVec4(accent_hi.x, accent_hi.y, accent_hi.z,
+                   0.16f * label_a * view_a));
+        dl->AddText(g_ui_fonts.body, label_s, ImVec2(lpos.x - o, lpos.y),
+                    glow_c, label);
+        dl->AddText(g_ui_fonts.body, label_s, ImVec2(lpos.x + o, lpos.y),
+                    glow_c, label);
+        dl->AddText(g_ui_fonts.body, label_s, ImVec2(lpos.x, lpos.y - o),
+                    glow_c, label);
+        dl->AddText(g_ui_fonts.body, label_s, ImVec2(lpos.x, lpos.y + o),
+                    glow_c, label);
+        dl->AddText(g_ui_fonts.body, label_s, lpos,
+                    ImGui::GetColorU32(ImVec4(crest_hi.x, crest_hi.y,
+                                              crest_hi.z,
+                                              0.96f * label_a * view_a)),
+                    label);
+    }
+}
+
 void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
                         ImmersiveAnim &anim, const ImVec2 &wp, float left,
                         float right, float center_y, float size, float view_a,
-                        bool motion, bool &animating)
+                        bool motion, bool &animating, float focal_h = 0.0f)
 {
-    if (!dl || view_a <= 0.003f || left >= right ||
-        (!loader.active && !loader.hit))
+    if (!dl)
+        return;
+
+    // Loader just finished: detonate at the ring's last on-screen position.
+    if (loader.hit && anim.burst_id != anim.energy_hit_start)
+    {
+        anim.burst_id = anim.energy_hit_start;
+        if (anim.circle_have_centre)
+        {
+            anim.burst_active = true;
+            anim.burst_t0 = ImGui::GetTime();
+            anim.burst_centre = anim.circle_last_centre;
+            anim.burst_radius = anim.circle_last_radius;
+            anim.burst_seed =
+                (float)(bg_rand() & 0xFFFFu) / 65536.0f * 6.2831853f;
+        }
+        anim.circle_have_centre = false;
+        anim.circle_init = false;
+        anim.circle_drop = 0.0f;
+        for (int i = 0; i < kCircleRipples; ++i)
+            anim.circle_ripples[i].active = false;
+    }
+    draw_now_burst(dl, anim, size, view_a, motion, animating);
+
+    if (view_a <= 0.003f || left >= right || !loader.active)
         return;
 
     const float diameter = energy_band_height(size);
     const float radius = diameter * 0.5f;
-    const float text_h = size * 1.26f;
-    // The ring always sits in the pocket above the focal lyric: above the
-    // first word for the intro, above the upcoming line for a gap.
+    const float text_h = focal_h > 0.0f ? focal_h : size * 1.26f;
+    // The ring always sits comfortably above the focal lyric (including
+    // multi-row lines) so neither the ring nor the final "NOW" burst touches
+    // the lyrics below it.
     const ImVec2 centre(wp.x + (left + right) * 0.5f,
                         wp.y + center_y - text_h * 0.5f - radius -
-                            ui_px(14.0f));
+                            ui_px(26.0f));
     const ImVec4 accent = ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f));
+    const ImVec4 accent_hi =
+        ImGui::ColorConvertU32ToFloat4(ui_accent_text_u32());
+    const ImVec4 tint = ui_backdrop_tint();
+    const ImVec4 warm_col = mix4(accent, tint, 0.52f);
+    const ImVec4 crest_hi =
+        mix4(accent_hi, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.25f);
     const float thickness = std::max(ui_px(2.5f), radius * 0.11f);
     constexpr float kTau = 6.2831853f;
     constexpr float kTop = -1.5707963f;
@@ -1505,92 +1896,89 @@ void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
     // next lyric starts.
     const float p = clampf(loader.progress, 0.0f, 1.0f);
 
-    if (loader.active)
+    const bool live = motion && loader.moving;
+    const float dt = clampf(ImGui::GetIO().DeltaTime, 0.0f, 0.05f);
+    const float bass = clampf(loader.bass + 0.45f * loader.beat, 0.0f, 1.0f);
+
+    // High-band onset: the "drop". A new ripple is only born when the
+    // treble/instrument energy jumps, not while a note is merely held, so
+    // silence genuinely hides the effect again. A short cooldown lets a run
+    // of consecutive high notes lay down overlapping wave trains.
+    const float high =
+        clampf(std::max(loader.treble, loader.pluck) +
+                   0.28f * loader.instrument + 0.15f * loader.density,
+               0.0f, 1.0f);
+    if (!anim.circle_init)
     {
-        const bool live = motion && loader.moving;
-        const float dt = clampf(ImGui::GetIO().DeltaTime, 0.0f, 0.05f);
-        const float bass =
-            clampf(loader.bass + 0.45f * loader.beat, 0.0f, 1.0f);
-
-        // High-band onset: the "drop". A new ripple is only born when the
-        // treble/instrument energy jumps, not while a note is merely held, so
-        // silence genuinely hides the effect again. A short cooldown lets a
-        // run of consecutive high notes lay down overlapping wave trains.
-        const float high =
-            clampf(std::max(loader.treble, loader.pluck) +
-                       0.28f * loader.instrument + 0.15f * loader.density,
-                   0.0f, 1.0f);
-        if (!anim.circle_init)
-        {
-            anim.circle_init = true;
-            anim.circle_high_prev = high;
-            anim.circle_pulse =
-                1.0f + 0.035f * bass + 0.030f * anim.circle_drop;
-        }
-        if (live)
-        {
-            anim.circle_high_cool =
-                std::max(0.0f, anim.circle_high_cool - dt);
-            const bool rising =
-                high > 0.24f && high > anim.circle_high_prev + 0.06f;
-            if (rising && anim.circle_high_cool <= 0.0f)
-            {
-                CircleRipple &rp =
-                    anim.circle_ripples[anim.circle_ripple_next];
-                anim.circle_ripple_next =
-                    (anim.circle_ripple_next + 1) % kCircleRipples;
-                rp.active = true;
-                rp.age = 0.0f;
-                rp.strength = clampf(0.55f + 0.65f * high, 0.55f, 1.0f);
-                anim.circle_high_cool = 0.085f;
-                anim.circle_drop = 1.0f;
-            }
-            anim.circle_drop =
-                std::max(0.0f, anim.circle_drop - dt / 0.38f);
-            for (int i = 0; i < kCircleRipples; ++i)
-            {
-                CircleRipple &rp = anim.circle_ripples[i];
-                if (!rp.active)
-                    continue;
-                rp.age += dt;
-                if (rp.age >= kCircleRippleLife)
-                    rp.active = false;
-            }
-        }
+        anim.circle_init = true;
         anim.circle_high_prev = high;
+        anim.circle_pulse = 1.0f + 0.035f * bass + 0.030f * anim.circle_drop;
+    }
+    if (live)
+    {
+        anim.circle_high_cool = std::max(0.0f, anim.circle_high_cool - dt);
+        const bool rising = high > 0.24f && high > anim.circle_high_prev + 0.06f;
+        if (rising && anim.circle_high_cool <= 0.0f)
+        {
+            CircleRipple &rp = anim.circle_ripples[anim.circle_ripple_next];
+            anim.circle_ripple_next =
+                (anim.circle_ripple_next + 1) % kCircleRipples;
+            rp.active = true;
+            rp.age = 0.0f;
+            rp.strength = clampf(0.55f + 0.65f * high, 0.55f, 1.0f);
+            const float tone_num = loader.treble + 0.35f * loader.pluck;
+            const float tone_den = tone_num + loader.instrument + 0.05f;
+            rp.tone = clampf(tone_num / tone_den, 0.0f, 1.0f);
+            anim.circle_high_cool = 0.085f;
+            anim.circle_drop = 1.0f;
+        }
+        anim.circle_drop = std::max(0.0f, anim.circle_drop - dt / 0.38f);
+        for (int i = 0; i < kCircleRipples; ++i)
+        {
+            CircleRipple &rp = anim.circle_ripples[i];
+            if (!rp.active)
+                continue;
+            rp.age += dt;
+            if (rp.age >= kCircleRippleLife)
+                rp.active = false;
+        }
+    }
+    anim.circle_high_prev = high;
 
-        const float pulse_target =
-            1.0f + 0.035f * bass + 0.010f * loader.beat +
-            0.030f * anim.circle_drop;
-        anim.circle_pulse +=
-            (pulse_target - anim.circle_pulse) *
-            (live ? 1.0f - std::exp(-dt * 7.0f) : 0.0f);
-        const float pulse = clampf(anim.circle_pulse, 1.0f, 1.08f);
-        const float ring_r = radius * pulse;
+    const float pulse_target =
+        motion ? (1.0f + 0.035f * bass + 0.010f * loader.beat +
+                  0.030f * anim.circle_drop)
+               : 1.0f;
+    anim.circle_pulse +=
+        (pulse_target - anim.circle_pulse) *
+        (live ? 1.0f - std::exp(-dt * 7.0f) : (motion ? 0.0f : 1.0f));
+    const float pulse = clampf(anim.circle_pulse, 1.0f, 1.08f);
+    const float ring_r = radius * pulse;
+    anim.circle_last_centre = centre;
+    anim.circle_last_radius = ring_r;
+    anim.circle_have_centre = true;
 
-        // Theme-tinted bloom: strongest at the instant of a drop.
-        soft_glow(dl, centre, ring_r * (1.30f + 0.10f * bass),
-                  accent,
-                  (0.045f + 0.030f * bass + 0.090f * anim.circle_drop) *
-                      view_a,
-                  4, 48);
-        dl->AddCircleFilled(
-            centre, ring_r * 1.01f,
-            ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z,
-                                      0.014f * view_a)),
-            96);
+    // Ambient album-tinted bloom behind the circle: swells with bass and
+    // flares at the instant of a note drop.
+    soft_glow(dl, centre, ring_r * (1.42f + 0.14f * bass), warm_col,
+              (0.050f + 0.035f * bass + 0.080f * anim.circle_drop) * view_a, 5,
+              circle_segs(ring_r * 1.5f));
+    // Subtle translucent glass disc inside the ring.
+    dl->AddCircleFilled(centre, ring_r * 0.96f,
+                        ImGui::GetColorU32(ImVec4(warm_col.x, warm_col.y,
+                                                  warm_col.z, 0.030f * view_a)),
+                        circle_segs(ring_r));
 
-        // Water ripples. Each drop emits a group of three smooth concentric
-        // wavefronts. They start at the circle's outer edge (so they are
-        // hidden under it) and ease out to the farthest screen corner, fading
-        // as they travel. Drawing happens before the ring, so the timer stays
-        // crisp on top.
+    // Acoustic ripples: each drop emits one crisp crest with a soft halo and
+    // two fainter trailing echoes. All perfectly round, fading with distance.
+    if (motion)
+    {
         const ImVec2 ds = ImGui::GetIO().DisplaySize;
         const float far_x = std::max(centre.x, ds.x - centre.x);
         const float far_y = std::max(centre.y, ds.y - centre.y);
-        const float max_r = std::sqrt(far_x * far_x + far_y * far_y) +
-                            ui_px(48.0f);
-        const float start_r = ring_r * 0.98f;
+        const float max_r =
+            std::sqrt(far_x * far_x + far_y * far_y) + ui_px(48.0f);
+        const float start_r = ring_r * 0.96f;
         for (int i = 0; i < kCircleRipples; ++i)
         {
             const CircleRipple &rp = anim.circle_ripples[i];
@@ -1600,92 +1988,92 @@ void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
             // Quick launch, gentle deceleration: a drop spreading outward.
             const float ease = 1.0f - std::pow(1.0f - t, 2.4f);
             const float r = start_r + (max_r - start_r) * ease;
-            const float fade = (1.0f - t) * (1.0f - t);
-            const float gap = ui_px(9.0f) + ui_px(18.0f) * rp.strength;
+            const float fade = std::pow(1.0f - t, 2.2f);
+            const float gap = ui_px(10.0f) + ui_px(16.0f) * rp.strength;
+            const ImVec4 base_rim = mix4(warm_col, accent, rp.tone);
+            const ImVec4 base_crest =
+                mix4(accent, crest_hi, 0.35f + 0.45f * rp.tone);
             for (int k = 0; k < 3; ++k)
             {
                 const float rr = r - (float)k * gap;
                 if (rr < start_r)
                     continue;
-                const float trail = k == 0 ? 1.0f : (k == 1 ? 0.52f : 0.26f);
-                const float peak =
-                    0.32f * rp.strength * fade * trail * view_a;
+                const float trail = k == 0 ? 1.0f : (k == 1 ? 0.45f : 0.20f);
+                const float peak = 0.26f * rp.strength * fade * trail * view_a;
                 if (peak <= 0.002f)
                     continue;
-                // Vertex-interpolated bell band, matching the soft ambient
-                // blooms rather than a hard 1px ring.
+                // Wavefront gently broadens as it disperses outward.
+                const float disperse = 1.0f + 0.85f * t;
                 const float band =
                     std::max(ui_px(6.0f),
-                             thickness * (1.15f + 0.95f * rp.strength)) *
-                    (k == 0 ? 1.0f : 0.82f);
-                soft_ring(dl, centre, rr, band, accent, peak, 160);
+                             thickness * (1.15f + 0.85f * rp.strength)) *
+                    disperse * (k == 0 ? 1.0f : 0.82f);
+                const ImVec4 rim_c =
+                    k == 0 ? base_rim : mix4(warm_col, base_rim, 0.5f);
+                const ImVec4 crest_c =
+                    k == 0 ? base_crest : mix4(base_rim, base_crest, 0.55f);
+                soft_wave_ring(dl, centre, rr, band, rim_c, crest_c, peak);
+                if (k == 0)
+                {
+                    // Crisp hairline on the leading crest.
+                    dl->AddCircle(
+                        centre, rr + band * 0.12f,
+                        ImGui::GetColorU32(ImVec4(crest_c.x, crest_c.y,
+                                                  crest_c.z, peak * 0.85f)),
+                        circle_segs(rr), ui_px(1.0f));
+                }
             }
         }
+    }
 
-        // The timer track and clockwise fill stay crisp, just inside the
-        // ring.
-        const float arc_r = radius * pulse * 0.90f;
-        dl->AddCircle(centre, arc_r, ui_accent_u32(0.10f * view_a), 96,
-                      thickness * 0.72f);
-        if (p > 0.001f)
-        {
-            const float head = kTop + kTau * p;
-            const ImU32 arc_col =
-                ui_with_alpha(ui_accent_text_u32(), 0.96f * view_a);
-            dl->PathArcTo(centre, arc_r, kTop, head, 96);
-            dl->PathStroke(ui_with_alpha(ui_accent_text_u32(),
-                                        0.16f * view_a),
-                           thickness * 2.4f, 0);
-            dl->PathArcTo(centre, arc_r, kTop, head, 96);
-            dl->PathStroke(arc_col, thickness, 0);
-            // Leading-edge spark: a tight bloom plus a bright dot so the
-            // progress tip reads even over the expanding ripples.
-            const ImVec2 tip(centre.x + std::cos(head) * arc_r,
-                             centre.y + std::sin(head) * arc_r);
-            soft_glow(dl, tip, thickness * (2.1f + 0.5f * bass),
-                      ImVec4(accent.x, accent.y, accent.z, 1.0f),
-                      (0.28f + 0.18f * loader.beat) * view_a, 3, 24);
-            dl->AddCircleFilled(tip, thickness * 0.58f,
-                                ui_with_alpha(ui_accent_text_u32(),
-                                              0.98f * view_a),
-                                14);
-        }
-        // The core is the drop point: it flashes briefly on a high note.
-        const float core =
-            radius * (0.10f + 0.035f * loader.beat +
-                      0.020f * loader.pluck + 0.060f * anim.circle_drop) *
-            pulse;
+    // Glass track (outer hairline + soft track ring) under the progress arc.
+    const float arc_r = ring_r * 0.90f;
+    const int arc_segs = circle_segs(arc_r);
+    dl->AddCircle(centre, arc_r + thickness * 0.75f,
+                  ImGui::GetColorU32(ImVec4(warm_col.x, warm_col.y, warm_col.z,
+                                            0.10f * view_a)),
+                  arc_segs, ui_px(1.0f));
+    dl->AddCircle(centre, arc_r, ui_accent_u32(0.12f * view_a), arc_segs,
+                  thickness);
+    if (p > 0.001f)
+    {
+        const float head = kTop + kTau * p;
+        // Soft glow ribbon behind the arc, then the crisp ribbon on top.
+        draw_luminous_arc(dl, centre, arc_r, kTop, head, thickness * 2.6f,
+                          warm_col, accent_hi, 0.16f * view_a);
+        draw_luminous_arc(dl, centre, arc_r, kTop, head, thickness,
+                          mix4(warm_col, accent_hi, 0.45f), crest_hi,
+                          0.96f * view_a);
+        // Round head cap with a soft bloom: the leading spark.
+        const ImVec2 tip(centre.x + std::cos(head) * arc_r,
+                         centre.y + std::sin(head) * arc_r);
+        soft_glow(dl, tip, thickness * (2.4f + 0.6f * bass), warm_col,
+                  (0.24f + 0.16f * loader.beat) * view_a, 4, 32);
+        soft_glow(dl, tip, thickness * (1.3f + 0.3f * bass), crest_hi,
+                  (0.34f + 0.14f * loader.beat) * view_a, 3, 32);
         dl->AddCircleFilled(
-            centre, core,
-            ui_with_alpha(ui_accent_text_u32(),
-                          (0.24f + 0.25f * loader.beat +
-                           0.35f * anim.circle_drop) *
-                              view_a),
+            tip, thickness * 0.5f,
+            ImGui::GetColorU32(ImVec4(crest_hi.x, crest_hi.y, crest_hi.z,
+                                      0.98f * view_a)),
             24);
     }
 
-    if (loader.hit)
-    {
-        // The track and fill vanish at completion; only this short expansion
-        // and the NOW label remain, then they fade too.
-        const float flash = loader.flash;
-        soft_glow(dl, centre, radius * (1.10f + 0.50f * (1.0f - flash)),
-                  accent, (0.16f * flash + 0.04f * loader.beat) * view_a, 4,
-                  48);
-        dl->AddCircle(centre, radius * (0.60f + 0.50f * (1.0f - flash)),
-                      ui_with_alpha(ui_accent_text_u32(),
-                                    0.75f * flash * view_a),
-                      64, thickness);
-        const char *label = "NOW";
-        const float label_s = clampf(size * 0.24f, 11.0f, 15.0f);
-        const float label_w = measure(g_ui_fonts.body, label_s, label);
-        dl->AddText(g_ui_fonts.body, label_s,
-                    ImVec2(centre.x - label_w * 0.5f,
-                           centre.y - label_s * 0.55f),
-                    ui_with_alpha(ui_accent_text_u32(),
-                                  0.95f * flash * view_a),
-                    label);
-    }
+    // Breathing core: a small bright dot with a bass halo that only really
+    // flares on high-note drops.
+    const float core = radius *
+                       (0.085f + 0.025f * loader.beat + 0.015f * loader.pluck +
+                        0.050f * anim.circle_drop) *
+                       pulse;
+    soft_glow(dl, centre, core * (3.4f + 0.9f * anim.circle_drop), warm_col,
+              (0.16f + 0.14f * bass + 0.24f * anim.circle_drop) * view_a, 4,
+              40);
+    dl->AddCircleFilled(
+        centre, core,
+        ImGui::GetColorU32(ImVec4(crest_hi.x, crest_hi.y, crest_hi.z,
+                                  (0.32f + 0.22f * loader.beat +
+                                   0.38f * anim.circle_drop) *
+                                      view_a)),
+        32);
 
     if (motion && loader.moving)
         animating = true;
@@ -2244,6 +2632,26 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
             soft_glow(dl, gc, r, bloom_col[i], peak * view_a);
         }
 
+        // Cinematic edge vignette: gently frames the stage so the sharp artwork
+        // and focal lyric line stay grounded against bright or busy covers.
+        {
+            const float vig_a = (day > 0.5f ? 0.14f : 0.34f) * view_a;
+            const ImU32 edge_c = ui_with_alpha(ui_col(ui_c().bg), vig_a);
+            const ImU32 clear_c = ui_with_alpha(ui_col(ui_c().bg), 0.0f);
+            const float vw = w * 0.16f;
+            const float vh = h * 0.16f;
+            dl->AddRectFilledMultiColor(wp, ImVec2(wp.x + w, wp.y + vh),
+                                        edge_c, edge_c, clear_c, clear_c);
+            dl->AddRectFilledMultiColor(ImVec2(wp.x, wp.y + h - vh),
+                                        ImVec2(wp.x + w, wp.y + h),
+                                        clear_c, clear_c, edge_c, edge_c);
+            dl->AddRectFilledMultiColor(wp, ImVec2(wp.x + vw, wp.y + h),
+                                        edge_c, clear_c, clear_c, edge_c);
+            dl->AddRectFilledMultiColor(ImVec2(wp.x + w - vw, wp.y),
+                                        ImVec2(wp.x + w, wp.y + h),
+                                        clear_c, edge_c, edge_c, clear_c);
+        }
+
         if (g_imm.pulse > 0.002f && motion)
         {
             g_imm.pulse *= std::exp(-kPulseDecay * dt);
@@ -2254,21 +2662,17 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
         else if (!motion)
             g_imm.pulse = 0.0f;
 
-        const float glow_r = std::min(w, h) * 0.46f;
+        const float glow_r = std::min(w, h) * 0.48f;
         soft_glow(dl, focal, glow_r,
-                  accent, (0.030f + g_imm.pulse * 0.045f + 0.020f * au.bass +
-                           0.025f * au.beat) * view_a);
-        soft_glow(dl, focal, glow_r * 0.72f,
-                  accent, (0.022f + g_imm.pulse * 0.030f + 0.014f * au.mid +
-                           0.018f * au.beat) * view_a);
-        if (g_imm.pulse > 0.0f || reactive)
-        {
-            const float ring = 0.70f + 0.03f * g_imm.pulse + 0.02f * au.beat;
-            dl->AddCircle(focal, glow_r * ring,
-                          ui_accent_u32((0.06f * g_imm.pulse + 0.035f * au.beat +
-                                         0.020f * au.bass) * view_a),
-                          96, ui_px(1.5f));
-        }
+                  accent, (0.036f + g_imm.pulse * 0.050f + 0.024f * au.bass +
+                           0.028f * au.beat) * view_a);
+        soft_glow(dl, focal, glow_r * 0.68f,
+                  accent, (0.026f + g_imm.pulse * 0.035f + 0.018f * au.mid +
+                           0.022f * au.beat) * view_a);
+        soft_glow(dl, focal, glow_r * 0.36f,
+                  mix4(accent, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.20f),
+                  (0.018f + g_imm.pulse * 0.025f + 0.014f * au.instrument) *
+                      view_a);
 
         // ---- Covers ----
         // Split layouts keep the sharp cover in the left column; a track with
@@ -2285,13 +2689,61 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
             !display.id.empty() &&
             (split || no_lyrics_only || g_imm.switch_next_card || !has_payload ||
              !snap->lyrics.ok);
-        auto draw_cover_at = [&](const Track &t, bool card, float cx, float alpha,
-                                 float y_shift) {
-            if (card)
-                draw_cover_card(dl, t, ImVec2(cx, focal_y), w, h, alpha, y_shift);
+        static float s_cover_hover = 0.0f;
+        bool cover_hovered = false;
+        ImVec2 ap0(0.0f, 0.0f), ap1(0.0f, 0.0f);
+        if (cover_visible)
+        {
+            if (cover_card)
+            {
+                const float s = std::min(w, h);
+                const float art = std::min(s * 0.48f, std::min(w * 0.44f, 520.0f));
+                ap0 = ImVec2(cover_x - art * 0.5f, focal_y - art * 0.06f - art * 0.56f);
+                ap1 = ImVec2(ap0.x + art, ap0.y + art);
+            }
             else
-                draw_cover_column(dl, t, ImVec2(cx, h * 0.43f), cover_col_w, h, alpha,
-                                  y_shift);
+            {
+                const float art =
+                    std::min(std::min(cover_col_w * 0.84f, h * 0.55f), 560.0f);
+                const ImVec2 cc(cover_x, h * 0.43f);
+                ap0 = ImVec2(cc.x - art * 0.5f, cc.y - art * 0.56f);
+                ap1 = ImVec2(ap0.x + art, ap0.y + art);
+            }
+            if (!transitioning)
+            {
+                ImGui::SetCursorScreenPos(ap0);
+                ImGui::InvisibleButton("##immersive_cover",
+                                       ImVec2(ap1.x - ap0.x, ap1.y - ap0.y));
+                cover_hovered = ImGui::IsItemHovered();
+                if (cover_hovered)
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (ImGui::IsItemClicked())
+                    ui_toggle_immersive_lyrics(state);
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                    ImGui::OpenPopup("TrackContextMenu");
+            }
+        }
+        const float hover_target = cover_hovered ? 1.0f : 0.0f;
+        if (!motion)
+            s_cover_hover = hover_target;
+        else
+        {
+            s_cover_hover += (hover_target - s_cover_hover) *
+                             (1.0f - std::exp(-12.0f * dt));
+            if (std::fabs(hover_target - s_cover_hover) > 0.005f)
+                animating = true;
+        }
+        const float cover_bass = reactive ? au.bass : 0.0f;
+        const float cover_beat = reactive ? au.beat : 0.0f;
+        auto draw_cover_at = [&](const Track &t, bool card, float cx, float alpha,
+                                 float y_shift, float bass, float beat,
+                                 bool hint, float ht) {
+            if (card)
+                draw_cover_card(dl, t, ImVec2(cx, focal_y), w, h, alpha,
+                                y_shift, bass, beat, hint, ht);
+            else
+                draw_cover_column(dl, t, ImVec2(cx, h * 0.43f), cover_col_w, h,
+                                  alpha, y_shift, bass, beat, hint, ht);
         };
         if (cover_visible)
         {
@@ -2310,45 +2762,16 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                         ? old_x + (column_cx - old_x) * left_p
                         : old_x;
                 draw_cover_at(g_imm.prev_display, g_imm.prev_cover_card, exit_x,
-                              view_a, -h * out_p);
+                              view_a, -h * out_p, 0.0f, 0.0f, false, 0.0f);
                 draw_cover_at(display, cover_card, cover_x, view_a,
-                              h * (1.0f - in_p));
+                              h * (1.0f - in_p), cover_bass, cover_beat, false,
+                              0.0f);
             }
             else
-                draw_cover_at(display, cover_card, cover_x, view_a, 0.0f);
+                draw_cover_at(display, cover_card, cover_x, view_a, 0.0f,
+                              cover_bass, cover_beat, true, s_cover_hover);
             g_imm.cover_x = cover_x;
             g_imm.cover_card = cover_card;
-
-            // Clicking the artwork leaves the immersive view, mirroring the
-            // docked panel's art (which enters it).
-            ImVec2 ap0, ap1;
-            if (cover_card)
-            {
-                const float s = std::min(w, h);
-                const float art = std::min(s * 0.48f, std::min(w * 0.44f, 520.0f));
-                ap0 = ImVec2(cover_x - art * 0.5f, focal_y - art * 0.62f);
-                ap1 = ImVec2(ap0.x + art, ap0.y + art);
-            }
-            else
-            {
-                const float art =
-                    std::min(std::min(cover_col_w * 0.86f, h * 0.56f), 560.0f);
-                const ImVec2 cc(cover_x, h * 0.43f);
-                ap0 = ImVec2(cc.x - art * 0.5f, cc.y - art * 0.55f);
-                ap1 = ImVec2(ap0.x + art, ap0.y + art);
-            }
-            if (!transitioning)
-            {
-                ImGui::SetCursorScreenPos(ap0);
-                ImGui::InvisibleButton("##immersive_cover",
-                                       ImVec2(ap1.x - ap0.x, ap1.y - ap0.y));
-                if (ImGui::IsItemHovered())
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                if (ImGui::IsItemClicked())
-                    ui_toggle_immersive_lyrics(state);
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
-                    ImGui::OpenPopup("TrackContextMenu");
-            }
         }
 
         // ---- Lyrics ----
@@ -2567,7 +2990,6 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     while (uniform_size > uniform_floor)
                     {
                         float widest = 0.0f;
-                        display_rows = 1;
                         for (int k = 0; k < (int)lx->lines.size(); ++k)
                         {
                             const bool word_line =
@@ -2576,8 +2998,6 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                             const std::vector<std::string> parts =
                                 word_line ? std::vector<std::string>{lx->lines[(std::size_t)k]}
                                           : display_verses(lx->lines[(std::size_t)k]);
-                            if (parts.size() > 1)
-                                display_rows = 2;
                             for (const std::string &part : parts)
                                 if (!part.empty())
                                     widest = std::max(
@@ -2588,17 +3008,39 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                             break;
                         uniform_size = std::max(uniform_floor, uniform_size - step);
                     }
+                    for (int k = 0; k < (int)lx->lines.size(); ++k)
+                    {
+                        if (blank(lx->lines[(std::size_t)k]))
+                            continue;
+                        const TextLayout row_lay = lyric_line_layout(
+                            *lx, k, font, max_text_w, uniform_size);
+                        display_rows =
+                            std::max(display_rows, (int)row_lay.rows.size());
+                    }
                 }
 
-                // Translation for the focal line. It sits under the active
-                // lyric in a frosted-glass pill and deliberately has no
+                // Translation / romanization card for the focal line. It sits
+                // under the active lyric in a liquid-glass pill and has no
                 // karaoke/glow pass of its own. Reserve its height in the
                 // scroll pitch so it never collides with the next line.
+                const std::string trans_text =
+                    (!preview && center_idx < (int)lx->rich.size())
+                        ? lx->rich[(std::size_t)center_idx].translation
+                        : std::string();
+                const std::string raw_roman =
+                    (!preview && center_idx < (int)lx->rich.size())
+                        ? lx->rich[(std::size_t)center_idx].romanization
+                        : std::string();
+                const std::string roman_text =
+                    (raw_roman != lx->lines[(std::size_t)center_idx] &&
+                     raw_roman != trans_text)
+                        ? raw_roman
+                        : std::string();
                 const bool has_translation =
-                    state.settings.lyrics_immersive_translations && !preview &&
-                    center_idx < (int)lx->rich.size() &&
-                    !lx->rich[(std::size_t)center_idx].translation.empty();
+                    state.settings.lyrics_immersive_translations &&
+                    (!trans_text.empty() || !roman_text.empty());
                 TextLayout trans_lay;
+                TextLayout roman_lay;
                 float trans_gap = 0.0f;
                 float trans_pill_h = 0.0f;
                 if (has_translation)
@@ -2606,13 +3048,49 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     const float trans_size =
                         clampf(uniform_size * 0.40f, 15.0f, 28.0f);
                     const float trans_max_w = std::max(80.0f, max_text_w * 0.86f);
-                    trans_lay = layout_text(g_ui_fonts.medium,
-                                            lx->rich[(std::size_t)center_idx].translation,
-                                            trans_max_w, trans_size,
-                                            std::max(13.0f, trans_size * 0.85f));
-                    trans_gap = ui_px(11.0f);
-                    trans_pill_h = trans_lay.height + ui_px(18.0f);
+                    if (!roman_text.empty())
+                    {
+                        const float r_size = std::max(13.0f, trans_size * 0.86f);
+                        roman_lay = layout_text(g_ui_fonts.body, roman_text,
+                                                trans_max_w, r_size,
+                                                std::max(12.0f, r_size * 0.85f));
+                    }
+                    if (!trans_text.empty())
+                    {
+                        trans_lay = layout_text(g_ui_fonts.medium, trans_text,
+                                                trans_max_w, trans_size,
+                                                std::max(13.0f, trans_size * 0.85f));
+                    }
+                    const float inner_h =
+                        roman_lay.height + trans_lay.height +
+                        (!roman_lay.rows.empty() && !trans_lay.rows.empty()
+                             ? ui_px(4.0f)
+                             : 0.0f);
+                    trans_gap = ui_px(18.0f);
+                    trans_pill_h = inner_h + ui_px(18.0f);
                 }
+
+                // Pre-compute chrome hit zones so lyric click-to-seek never
+                // steals clicks or hovers underneath the floating dock or
+                // top-right close button.
+                const float dock_w =
+                    std::min(std::max(ui_px(120.0f), w - pad * 2.0f),
+                             ui_px(760.0f));
+                const float dock_h = ui_px(100.0f);
+                const float dock_x0 = wp.x + (w - dock_w) * 0.5f;
+                const float dock_y1 = wp.y + h - pad - l.bottom_safe;
+                const float dock_y0 = dock_y1 - dock_h;
+                const float close_sz = ui_px(36.0f);
+                const float close_x1 = wp.x + w - pad;
+                const float close_y0 = wp.y + pad * 0.62f;
+                const bool over_chrome =
+                    chrome_a > 0.15f &&
+                    ((mp.x >= dock_x0 && mp.x <= dock_x0 + dock_w &&
+                      mp.y >= dock_y0 && mp.y <= dock_y1) ||
+                     (mp.x >= close_x1 - close_sz - ui_px(4.0f) &&
+                      mp.x <= close_x1 + ui_px(4.0f) &&
+                      mp.y >= close_y0 - ui_px(4.0f) &&
+                      mp.y <= close_y0 + close_sz + ui_px(4.0f)));
 
                 const EnergyLoader energy = prepare_energy_loader(
                     state, player, *lx, au, g_imm.energy_done,
@@ -2647,36 +3125,67 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     animating = true;
                 }
 
+                const int last_active_idx =
+                    (!preview && !active_group.empty()) ? active_group.back()
+                                                        : center_idx;
+                const float active_h =
+                    (center_idx >= 0 && center_idx < (int)lx->lines.size())
+                        ? lyric_line_layout(*lx, center_idx, font, max_text_w,
+                                            uniform_size)
+                              .height
+                        : uniform_size * 1.26f;
+                const float last_active_h =
+                    (last_active_idx >= 0 &&
+                     last_active_idx < (int)lx->lines.size())
+                        ? lyric_line_layout(*lx, last_active_idx, font,
+                                            max_text_w, uniform_size)
+                              .height
+                        : active_h;
+
                 float pitch = uniform_size *
-                              (1.26f * (float)display_rows + 0.66f);
+                              (1.26f * (float)display_rows + 1.05f);
                 if (g_imm.energy_pocket > 0.0f)
                 {
-                    // Open a real pocket between lyric rows so the ring never
-                    // sits on top of the text.
+                    // Open a real pocket between lyric rows so the ring and
+                    // its final NOW explosion never touch surrounding lines.
+                    int prev_idx = -1;
+                    for (int k = center_idx - 1; k >= 0; --k)
+                    {
+                        if (!blank(lx->lines[(std::size_t)k]))
+                        {
+                            prev_idx = k;
+                            break;
+                        }
+                    }
+                    const float prev_h =
+                        prev_idx >= 0
+                            ? lyric_line_layout(*lx, prev_idx, font, max_text_w,
+                                                uniform_size)
+                                  .height
+                            : uniform_size * 1.26f;
                     const float wanted_h = energy_band_height(uniform_size);
-                    const float full_pitch =
-                        std::max(pitch, wanted_h + uniform_size * 1.26f +
-                                            ui_px(22.0f));
+                    const float full_pitch = std::max(
+                        pitch, active_h * 0.5f + wanted_h + ui_px(52.0f) +
+                                   prev_h * 0.5f);
                     pitch += (full_pitch - pitch) *
                              smooth_unit(g_imm.energy_pocket);
                 }
                 if (has_translation)
                 {
-                    // Reserve a real gap below the glass card. Measuring the
-                    // focal line instead of assuming one row also covers a
-                    // wrapped translation/original pair.
-                    float active_h = uniform_size * 1.26f;
-                    if (center_idx >= 0 &&
-                        center_idx < (int)lx->lines.size())
-                    {
-                        const TextLayout active_lay =
-                            lyric_line_layout(*lx, center_idx, font, max_text_w,
-                                              uniform_size);
-                        active_h = active_lay.height;
-                    }
+                    // Reserve generous clearance below the glass pill so
+                    // wrapped translations never collide with either the active
+                    // group above or the next lyric line below.
+                    const int next_idx =
+                        next_nonempty_index(*lx, last_active_idx + 1);
+                    const float next_h =
+                        (next_idx >= 0 && next_idx < (int)lx->lines.size())
+                            ? lyric_line_layout(*lx, next_idx, font, max_text_w,
+                                                uniform_size)
+                                  .height
+                            : uniform_size * 1.26f;
                     const float min_pitch =
-                        active_h * 0.5f + trans_gap + trans_pill_h +
-                        ui_px(30.0f) + uniform_size * 0.5f;
+                        last_active_h * 0.5f + trans_gap + trans_pill_h +
+                        ui_px(36.0f) + next_h * 0.5f;
                     pitch = std::max(pitch, min_pitch);
                 }
 
@@ -2686,16 +3195,24 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     draw_energy_circle(dl, energy, g_imm, wp,
                                        lyrics_x + pad * 0.45f, w - pad * 0.65f,
                                        focal.y, uniform_size, view_a, motion,
-                                       animating);
+                                       animating, active_h);
 
                 const double tplay = lyrics_playback_time(state, player) -
                                      state.settings.lyrics_offset;
-                const int lo = std::max(0, (int)std::floor(g_imm.scroll) - 3);
+                const int lo = std::max(0, (int)std::floor(g_imm.scroll) - 4);
                 const int hi = std::min((int)lx->lines.size() - 1,
-                                        (int)std::ceil(g_imm.scroll) + 3);
+                                        (int)std::ceil(g_imm.scroll) + 4);
                 float active_line_h = 0.0f;
                 float active_line_center_y = 0.0f;
                 float active_line_alpha = 0.0f;
+                float pill_anchor_h = 0.0f;
+                float pill_anchor_center_y = 0.0f;
+                float pill_anchor_alpha = 0.0f;
+                const float lyrics_top = wp.y + pad * 0.55f;
+                const float lyrics_bot = wp.y + h - pad * 0.55f - l.bottom_safe;
+                const float lyrics_edge = std::max(ui_px(48.0f), h * 0.11f);
+                dl->PushClipRect(ImVec2(wp.x + lyrics_x, lyrics_top),
+                                 ImVec2(wp.x + w, lyrics_bot), true);
                 for (int i = lo; i <= hi; ++i)
                 {
                     if (blank(lx->lines[i]))
@@ -2703,11 +3220,13 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     const float d = (float)i - g_imm.scroll;
                     // Opacity still falls off with distance, but the font
                     // size is fixed so a line never looks pre-highlighted
-                    // just because it is sliding toward the centre.
-                    const float focus = clampf(1.0f - std::fabs(d) * 0.55f, 0.0f, 1.0f);
+                    // just because it is sliding toward the centre. Upcoming
+                    // lines keep slightly more presence than distant past ones.
+                    const float dist_rate = d > 0.0f ? 0.42f : 0.50f;
+                    const float focus = clampf(1.0f - std::fabs(d) * dist_rate, 0.0f, 1.0f);
                     const float f2 = focus * focus;
                     float alpha =
-                        (preview ? 0.60f : 1.0f) * (0.08f + 0.92f * f2) * view_a;
+                        (preview ? 0.62f : 1.0f) * (0.06f + 0.94f * f2) * view_a;
                     float reveal = 1.0f;
                     if (lyric_intro)
                     {
@@ -2806,14 +3325,102 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     const ImVec2 line_center(focal.x,
                                              focal.y + d * pitch +
                                                  (1.0f - reveal) * ui_px(16.0f));
+                    // Smooth vertical dissolve toward top and bottom edges.
+                    if (line_center.y < lyrics_top + lyrics_edge)
+                        alpha *= clampf((line_center.y - lyrics_top) / lyrics_edge,
+                                        0.0f, 1.0f);
+                    if (line_center.y > lyrics_bot - lyrics_edge)
+                        alpha *= clampf((lyrics_bot - line_center.y) / lyrics_edge,
+                                        0.0f, 1.0f);
+
                     if (i == center_idx)
                     {
                         active_line_h = lay.height;
                         active_line_center_y = line_center.y;
                         active_line_alpha = alpha;
                     }
+                    if (i == last_active_idx)
+                    {
+                        pill_anchor_h = lay.height;
+                        pill_anchor_center_y = line_center.y;
+                        pill_anchor_alpha = alpha;
+                    }
+
+                    // Click-to-seek on synced lines, with a frosted hover pill
+                    // and compact timestamp tag.
+                    const double line_seek_ts = lyric_start_time(*lx, i);
+                    bool line_hovered = false;
+                    if (!transitioning && !lyric_intro && !over_chrome &&
+                        alpha > 0.06f && line_seek_ts >= 0.0)
+                    {
+                        float widest_row = 0.0f;
+                        for (const TextRow &r : lay.rows)
+                            widest_row = std::max(widest_row, r.width);
+                        const float ts_s = ui_px(11.5f);
+                        const std::string ts_str = fmt_time((int)line_seek_ts);
+                        const float ts_w = measure(g_ui_fonts.medium, ts_s, ts_str);
+                        const float hpad_x = ui_px(20.0f);
+                        const float hpad_y = ui_px(8.0f);
+                        const float pill_w = std::min(
+                            max_text_w + ui_px(28.0f),
+                            widest_row + hpad_x * 2.0f + ts_w + ui_px(22.0f));
+                        const ImVec2 hp0(
+                            std::max(wp.x + lyrics_x + pad * 0.35f,
+                                     line_center.x - pill_w * 0.5f),
+                            line_center.y - lay.height * 0.5f - hpad_y);
+                        const ImVec2 hp1(
+                            std::min(wp.x + w - pad * 0.35f,
+                                     line_center.x + pill_w * 0.5f),
+                            line_center.y + lay.height * 0.5f + hpad_y);
+                        if (hp1.y > lyrics_top && hp0.y < lyrics_bot &&
+                            hp1.x > hp0.x + ui_px(20.0f))
+                        {
+                            ImGui::PushID(i);
+                            ImGui::SetCursorScreenPos(hp0);
+                            ImGui::InvisibleButton(
+                                "##imm_lyric_seek",
+                                ImVec2(hp1.x - hp0.x, hp1.y - hp0.y));
+                            line_hovered = ImGui::IsItemHovered();
+                            const bool line_clicked = ImGui::IsItemClicked();
+                            ImGui::PopID();
+                            if (line_hovered)
+                            {
+                                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                                draw_glass_surface(dl, hp0, hp1, ui_px(14.0f),
+                                                   view_a * 0.90f, 0.07f, 0.14f,
+                                                   0.45f);
+                                const float ts_x =
+                                    hp1.x - ts_w - ui_px(12.0f);
+                                const float ts_y =
+                                    line_center.y - ts_s * 0.5f - ui_px(1.0f);
+                                if (ts_x > line_center.x + widest_row * 0.5f +
+                                               ui_px(6.0f))
+                                {
+                                    dl->AddText(
+                                        g_ui_fonts.medium, ts_s,
+                                        ImVec2(ts_x, ts_y),
+                                        ui_with_alpha(ui_accent_text_u32(),
+                                                      0.86f * view_a),
+                                        ts_str.c_str());
+                                }
+                                if (state.crossfade_active)
+                                    ImGui::SetTooltip(
+                                        "Seeking is unavailable during a crossfade");
+                            }
+                            if (line_clicked && !state.crossfade_active)
+                            {
+                                player.seek(line_seek_ts +
+                                            (double)state.settings.lyrics_offset);
+                                animating = true;
+                            }
+                        }
+                    }
+
                     float karaoke = -1.0f;
-                    float row_glow = is_active ? (0.22f + 0.38f * g_imm.pulse) : 0.0f;
+                    float row_glow = is_active
+                                         ? (0.26f + 0.42f * g_imm.pulse +
+                                            (reactive ? 0.18f * au.instrument : 0.0f))
+                                         : (line_hovered ? 0.25f : 0.0f);
                     // The un-sung part of the line stays neutral: it must not
                     // look highlighted before the karaoke sweep reaches it.
                     float unsung_tint = 0.0f;
@@ -2845,27 +3452,36 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                                 animating = true;
                         }
                     }
+                    const float draw_alpha =
+                        line_hovered ? std::max(alpha, 0.92f * view_a) : alpha;
                     if ((is_active || still_singing || glow_tail > 0.0f) &&
                         i < (int)lx->rich.size())
                         drew_words = draw_words_app(
                             dl, font, size, line_center, max_text_w, lx->rich[(size_t)i],
                             tplay, effective_start_time(*lx, i),
-                            effective_end_time(*lx, i), alpha, glow_tail,
+                            effective_end_time(*lx, i), draw_alpha, glow_tail,
                             lay.line_h);
                     if (!drew_words)
                         draw_rows(dl, font, lay, line_center, row_col,
-                                  alpha, 1.0f, row_glow, karaoke, unsung_tint);
+                                  draw_alpha, 1.0f, row_glow, karaoke, unsung_tint);
                 }
+                dl->PopClipRect();
 
-                // Liquid-glass translation card. It is static: only the
+                // Liquid-glass translation / romanization card. Static: only the
                 // original lyric receives the per-letter karaoke sweep.
-                if (has_translation && active_line_h > 0.0f)
+                const float anchor_h =
+                    pill_anchor_h > 0.0f ? pill_anchor_h : active_line_h;
+                const float anchor_y =
+                    pill_anchor_h > 0.0f ? pill_anchor_center_y
+                                         : active_line_center_y;
+                const float anchor_a =
+                    pill_anchor_h > 0.0f ? pill_anchor_alpha : active_line_alpha;
+                if (has_translation && anchor_h > 0.0f)
                 {
-                    const std::string &tr_text =
-                        lx->rich[(std::size_t)center_idx].translation;
-                    if (g_imm.trans_key != tr_text)
+                    const std::string pill_key = roman_text + "\n" + trans_text;
+                    if (g_imm.trans_key != pill_key)
                     {
-                        g_imm.trans_key = tr_text;
+                        g_imm.trans_key = pill_key;
                         g_imm.trans_since = now;
                     }
                     const float tr_t = ease_out(clampf(
@@ -2873,59 +3489,70 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     if (tr_t < 1.0f)
                         animating = true;
 
-                    float trans_w = 0.0f;
+                    float pill_content_w = 0.0f;
+                    for (const TextRow &row : roman_lay.rows)
+                        pill_content_w = std::max(
+                            pill_content_w,
+                            measure(g_ui_fonts.body, roman_lay.size, row.text));
                     for (const TextRow &row : trans_lay.rows)
-                        trans_w = std::max(trans_w,
-                                           measure(g_ui_fonts.medium, trans_lay.size,
-                                                   row.text));
-                    const float pad_x = ui_px(22.0f);
+                        pill_content_w = std::max(
+                            pill_content_w,
+                            measure(g_ui_fonts.medium, trans_lay.size, row.text));
+                    const float pad_x = ui_px(24.0f);
                     const float pad_y = ui_px(9.0f);
+                    const float both_gap =
+                        (!roman_lay.rows.empty() && !trans_lay.rows.empty())
+                            ? ui_px(4.0f)
+                            : 0.0f;
+                    const float inner_h =
+                        roman_lay.height + trans_lay.height + both_gap;
                     const float pill_w =
                         std::min(max_text_w * 0.94f,
-                                 std::max(ui_px(132.0f), trans_w + pad_x * 2.0f));
-                    const float pill_h = trans_lay.height + pad_y * 2.0f;
+                                 std::max(ui_px(136.0f),
+                                          pill_content_w + pad_x * 2.0f));
+                    const float pill_h = inner_h + pad_y * 2.0f;
                     const float slide = (1.0f - tr_t) * ui_px(8.0f);
                     const ImVec2 p0(focal.x - pill_w * 0.5f,
-                                    active_line_center_y + active_line_h * 0.5f +
+                                    anchor_y + anchor_h * 0.5f +
                                         trans_gap + slide);
                     const ImVec2 p1(p0.x + pill_w, p0.y + pill_h);
-                    const float rounding = pill_h * 0.5f;
-                    const float ga = clampf(active_line_alpha, 0.0f, 1.0f) * tr_t;
+                    const float rounding = std::min(ui_px(22.0f), pill_h * 0.5f);
+                    const float ga = clampf(anchor_a, 0.0f, 1.0f) * tr_t;
 
-                    // Soft drop shadow, theme wash, accent rim, and a hairline
-                    // top catch: the same glass language the app's popups use.
-                    dl->AddRectFilled(ImVec2(p0.x + ui_px(2.0f), p0.y + ui_px(4.0f)),
-                                      ImVec2(p1.x + ui_px(2.0f), p1.y + ui_px(4.0f)),
-                                      ui_with_alpha(IM_COL32(0, 0, 0, 255), 0.16f * ga),
-                                      rounding);
-                    dl->AddRectFilled(p0, p1,
-                                      ui_with_alpha(ui_overlay_u32(1.0f), 0.085f * ga),
-                                      rounding);
-                    dl->AddRectFilled(p0, p1,
-                                      ui_with_alpha(ui_accent_u32(1.0f), 0.05f * ga),
-                                      rounding);
-                    dl->AddRect(p0, p1,
-                                ui_with_alpha(ui_accent_text_u32(), 0.18f * ga),
-                                rounding, ImDrawFlags_None, ui_px(1.0f));
-                    dl->AddRectFilled(
-                        ImVec2(p0.x + rounding * 0.58f, p0.y + ui_px(1.0f)),
-                        ImVec2(p1.x - rounding * 0.58f, p0.y + ui_px(1.6f)),
-                        ui_with_alpha(IM_COL32(255, 255, 255, 255),
-                                      (ui_theme_is_light() ? 0.50f : 0.11f) * ga),
-                        ui_px(0.6f));
+                    draw_glass_surface(dl, p0, p1, rounding, ga, 0.055f, 0.20f,
+                                       0.22f);
 
-                    const ImU32 text_col =
-                        lerp_col(ui_text_u32(), ui_accent_text_u32(), 0.10f);
-                    float ty = p0.y + (pill_h - trans_lay.height) * 0.5f;
-                    for (const TextRow &row : trans_lay.rows)
+                    float ty = p0.y + (pill_h - inner_h) * 0.5f;
+                    if (!roman_lay.rows.empty())
                     {
-                        const float rw =
-                            measure(g_ui_fonts.medium, trans_lay.size, row.text);
-                        dl->AddText(g_ui_fonts.medium, trans_lay.size,
-                                    ImVec2(focal.x - rw * 0.5f, ty),
-                                    ui_with_alpha(text_col, 0.88f * ga),
-                                    row.text.c_str());
-                        ty += trans_lay.line_h;
+                        const ImU32 rom_col =
+                            lerp_col(ui_text_dim_u32(), ui_accent_text_u32(), 0.22f);
+                        for (const TextRow &row : roman_lay.rows)
+                        {
+                            const float rw =
+                                measure(g_ui_fonts.body, roman_lay.size, row.text);
+                            dl->AddText(g_ui_fonts.body, roman_lay.size,
+                                        ImVec2(focal.x - rw * 0.5f, ty),
+                                        ui_with_alpha(rom_col, 0.84f * ga),
+                                        row.text.c_str());
+                            ty += roman_lay.line_h;
+                        }
+                        ty += both_gap;
+                    }
+                    if (!trans_lay.rows.empty())
+                    {
+                        const ImU32 text_col =
+                            lerp_col(ui_text_u32(), ui_accent_text_u32(), 0.10f);
+                        for (const TextRow &row : trans_lay.rows)
+                        {
+                            const float rw = measure(g_ui_fonts.medium,
+                                                     trans_lay.size, row.text);
+                            dl->AddText(g_ui_fonts.medium, trans_lay.size,
+                                        ImVec2(focal.x - rw * 0.5f, ty),
+                                        ui_with_alpha(text_col, 0.92f * ga),
+                                        row.text.c_str());
+                            ty += trans_lay.line_h;
+                        }
                     }
                 }
             }
@@ -2968,50 +3595,123 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
         if (chrome_a > 0.003f)
         {
             const float ca = chrome_a * view_a;
-            const float top_h = std::max(ui_px(96.0f), h * 0.16f);
-            const float bot_h = std::max(ui_px(128.0f), h * 0.20f);
+            const float top_h = std::max(ui_px(88.0f), h * 0.14f);
             dl->AddRectFilledMultiColor(
                 wp, ImVec2(wp.x + w, wp.y + top_h),
-                ui_with_alpha(ui_col(ui_c().bg), 0.62f * ca),
-                ui_with_alpha(ui_col(ui_c().bg), 0.62f * ca),
+                ui_with_alpha(ui_col(ui_c().bg), 0.48f * ca),
+                ui_with_alpha(ui_col(ui_c().bg), 0.48f * ca),
                 ui_with_alpha(ui_col(ui_c().bg), 0.0f),
                 ui_with_alpha(ui_col(ui_c().bg), 0.0f));
-            dl->AddRectFilledMultiColor(
-                ImVec2(wp.x, wp.y + h - bot_h), ImVec2(wp.x + w, wp.y + h),
-                ui_with_alpha(ui_col(ui_c().bg), 0.0f),
-                ui_with_alpha(ui_col(ui_c().bg), 0.0f),
-                ui_with_alpha(ui_col(ui_c().bg), 0.72f * ca),
-                ui_with_alpha(ui_col(ui_c().bg), 0.72f * ca));
 
-            // Top-left now-playing block.
-            const float title_base = 20.0f;
-            const float artist_base = 14.0f;
-            const float meta_base = 11.0f;
-            const float text_x = pad;
-            const float max_title_w = std::max(80.0f, w - pad * 2.0f);
-            const std::string title =
-                ui_ellipsize(g_ui_fonts.medium, title_base,
-                             display.title.empty() ? "Nothing playing" : display.title,
-                             max_title_w);
-            const std::string artist =
-                ui_ellipsize(g_ui_fonts.body, artist_base, display.artist, max_title_w);
-            const float meta_y = pad * 0.62f;
-            const float dot_r = ui_px(2.4f);
-            dl->AddCircleFilled(ImVec2(text_x + dot_r, meta_y + meta_base * m.text_scale * 0.55f),
-                                dot_r, ui_with_alpha(ui_accent_text_u32(), 0.85f * ca), 10);
-            dl->AddText(g_ui_fonts.medium, meta_base * m.text_scale,
-                        ImVec2(text_x + dot_r * 3.0f, meta_y),
-                        ui_with_alpha(ui_accent_text_u32(), 0.75f * ca), "NOW PLAYING");
-            dl->AddText(g_ui_fonts.medium, title_base * m.text_scale,
-                        ImVec2(text_x, meta_y + meta_base * m.text_scale * 1.7f),
-                        ui_with_alpha(ui_text_u32(), ca), title.c_str());
-            if (!artist.empty())
-                dl->AddText(g_ui_fonts.body, artist_base * m.text_scale,
-                            ImVec2(text_x, meta_y + meta_base * m.text_scale * 1.7f +
-                                              title_base * m.text_scale * 1.38f),
-                            ui_with_alpha(ui_text_dim_u32(), ca), artist.c_str());
+            // Top-left status pill (+ title/artist on narrow layouts where the
+            // left artwork column is hidden).
+            const float meta_y = wp.y + pad * 0.62f;
+            const float text_x = wp.x + pad;
+            const float meta_s = 11.0f * m.text_scale;
+            const bool any_word_sync =
+                lx && lx->synced &&
+                std::any_of(lx->rich.begin(), lx->rich.end(),
+                            [](const RichLyricLine &r) { return !r.words.empty(); });
+            const char *mode_tag = nullptr;
+            if (lx && lx->ok && !lx->none && !lx->lines.empty())
+                mode_tag = any_word_sync ? "WORD SYNC"
+                                         : (lx->synced ? "SYNCED" : "LYRICS");
+            const std::string np_label = "NOW PLAYING";
+            const float dot_base_r = ui_px(2.6f);
+            const float dot_r = dot_base_r * (1.0f + (reactive ? 0.42f * au.beat : 0.0f));
+            const float pill_pad_x = ui_px(12.0f);
+            const float pill_h = ui_px(26.0f);
+            const float np_w = measure(g_ui_fonts.medium, meta_s, np_label);
+            float tag_w = 0.0f;
+            if (mode_tag)
+                tag_w = ui_px(16.0f) + measure(g_ui_fonts.medium, meta_s * 0.92f, mode_tag);
+            const float np_text_x = text_x + pill_pad_x + dot_base_r * 2.0f + ui_px(8.0f);
+            const float status_w =
+                (np_text_x - text_x) + np_w + tag_w + pill_pad_x;
+            const ImVec2 sp0(text_x, meta_y);
+            const ImVec2 sp1(text_x + status_w, meta_y + pill_h);
+            draw_glass_surface(dl, sp0, sp1, pill_h * 0.5f, ca, 0.05f, 0.14f, 0.15f);
+            const float mid_y = (sp0.y + sp1.y) * 0.5f;
+            const ImVec2 dot_c(sp0.x + pill_pad_x + dot_base_r, mid_y);
+            if (reactive && au.beat > 0.05f)
+                soft_glow(dl, dot_c, dot_base_r * 3.4f,
+                          ImGui::ColorConvertU32ToFloat4(ui_accent_text_u32()),
+                          0.26f * au.beat * ca, 3, 20);
+            dl->AddCircleFilled(dot_c, dot_r,
+                                ui_with_alpha(ui_accent_text_u32(), 0.92f * ca), 14);
+            dl->AddText(g_ui_fonts.medium, meta_s,
+                        ImVec2(np_text_x, mid_y - meta_s * 0.52f),
+                        ui_with_alpha(ui_accent_text_u32(), 0.88f * ca),
+                        np_label.c_str());
+            if (mode_tag)
+            {
+                const float sep_x = np_text_x + np_w + ui_px(8.0f);
+                dl->AddLine(ImVec2(sep_x, sp0.y + ui_px(6.0f)),
+                            ImVec2(sep_x, sp1.y - ui_px(6.0f)),
+                            ui_with_alpha(ui_overlay_u32(1.0f), 0.16f * ca), ui_px(1.0f));
+                dl->AddText(g_ui_fonts.medium, meta_s * 0.92f,
+                            ImVec2(sep_x + ui_px(8.0f), mid_y - meta_s * 0.48f),
+                            ui_with_alpha(ui_text_dim_u32(), 0.88f * ca), mode_tag);
+            }
 
-            // Progress + transport.
+            if (!split || draw_cover)
+            {
+                const float title_base = 18.0f * m.text_scale;
+                const float artist_base = 13.5f * m.text_scale;
+                const float max_title_w = std::max(80.0f, w - pad * 2.0f - ui_px(64.0f));
+                const std::string title = ui_ellipsize(
+                    g_ui_fonts.semibold, title_base,
+                    display.title.empty() ? "Nothing playing" : display.title,
+                    max_title_w);
+                const std::string artist =
+                    ui_ellipsize(g_ui_fonts.body, artist_base, display.artist, max_title_w);
+                const float ty0 = sp1.y + ui_px(10.0f);
+                dl->AddText(g_ui_fonts.semibold, title_base,
+                            ImVec2(text_x, ty0),
+                            ui_with_alpha(ui_text_u32(), 0.96f * ca), title.c_str());
+                if (!artist.empty())
+                    dl->AddText(g_ui_fonts.body, artist_base,
+                                ImVec2(text_x, ty0 + title_base * 1.32f),
+                                ui_with_alpha(ui_text_dim_u32(), 0.85f * ca),
+                                artist.c_str());
+            }
+
+            // Top-right frosted Close button.
+            {
+                const float close_sz = ui_px(36.0f);
+                const ImVec2 cp0(wp.x + w - pad - close_sz, meta_y);
+                const ImVec2 cp1(cp0.x + close_sz, cp0.y + close_sz);
+                bool close_hov = false;
+                bool close_clicked = false;
+                if (ca > 0.15f)
+                {
+                    ImGui::SetCursorScreenPos(cp0);
+                    ImGui::InvisibleButton("##imm_close", ImVec2(close_sz, close_sz));
+                    close_hov = ImGui::IsItemHovered();
+                    close_clicked = ImGui::IsItemClicked();
+                    if (close_hov)
+                    {
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        ImGui::SetTooltip("Exit fullscreen (Esc)");
+                    }
+                }
+                draw_glass_surface(dl, cp0, cp1, close_sz * 0.5f, ca,
+                                   close_hov ? 0.14f : 0.05f, 0.16f,
+                                   close_hov ? 0.65f : 0.20f);
+                ui_draw_icon(dl, UiIcon::Close,
+                             ImVec2((cp0.x + cp1.x) * 0.5f, (cp0.y + cp1.y) * 0.5f),
+                             close_sz * 0.42f,
+                             ui_with_alpha(close_hov ? ui_text_u32() : ui_text_dim_u32(),
+                                           ca),
+                             1.6f);
+                if (close_clicked)
+                {
+                    state.lyrics_immersive = false;
+                    state.repaint_requested = true;
+                }
+            }
+
+            // ---- Floating Liquid-Glass Control Dock ----
             const bool fading = state.crossfade_active;
             const bool show_incoming = fading && state.crossfade_progress >= 0.5f;
             float current = show_incoming ? (float)state.crossfade_position
@@ -3024,79 +3724,138 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 duration = 0.0f;
             const bool have_dur = duration > 0.0f;
 
-            const float bar_w = std::max(20.0f, w - pad * 2.0f);
-            const float bar_x = pad;
-            // Same dock safe band as the main bar: without this the immersive
-            // transport and seek bar land inside the shell's bottom hot zone
-            // and every click goes to the desktop instead of the app.
-            const float bar_y = h - pad - ui_px(12.0f) - l.bottom_safe;
-            const float ctrl_y = bar_y - ui_px(40.0f);
-            const float time_y = bar_y - ui_px(26.0f);
+            const float dock_w =
+                std::min(std::max(ui_px(120.0f), w - pad * 2.0f),
+                         ui_px(760.0f));
+            const float dock_h = ui_px(100.0f);
+            const ImVec2 dp0(wp.x + (w - dock_w) * 0.5f,
+                             wp.y + h - pad - l.bottom_safe - dock_h);
+            const ImVec2 dp1(dp0.x + dock_w, dp0.y + dock_h);
+            draw_glass_surface(dl, dp0, dp1, ui_px(22.0f), ca, 0.055f, 0.28f,
+                               0.25f);
 
-            // Times.
-            dl->AddText(g_ui_fonts.body, 13.0f * m.text_scale,
-                        ImVec2(bar_x, time_y),
-                        ui_with_alpha(ui_text_muted_u32(), ca), fmt_time((int)current).c_str());
-            const std::string dur_s = have_dur ? fmt_time((int)duration) : "--:--";
-            const float dur_w = measure(g_ui_fonts.body, 13.0f * m.text_scale, dur_s);
-            dl->AddText(g_ui_fonts.body, 13.0f * m.text_scale,
-                        ImVec2(bar_x + bar_w - dur_w, time_y),
-                        ui_with_alpha(ui_text_muted_u32(), ca), dur_s.c_str());
+            const float inner_pad = ui_px(22.0f);
+            const float bar_w = std::max(40.0f, dock_w - inner_pad * 2.0f);
+            const float bar_x = dp0.x + inner_pad;
+            const float time_s = 12.0f * m.text_scale;
+            const float bar_y = dp0.y + ui_px(22.0f);
+            const float time_y = bar_y + ui_px(10.0f);
+            const float ctrl_y = dp0.y + ui_px(64.0f);
 
-            // Seek bar (disabled while a crossfade owns both players).
-            const float bar_h = ui_px(4.0f);
+            // Seek bar with subtle hover thickening and luminous tip.
             const float frac = have_dur ? clampf(current / duration, 0.0f, 1.0f) : 0.0f;
-            dl->AddRectFilled(ImVec2(bar_x, bar_y), ImVec2(bar_x + bar_w, bar_y + bar_h),
-                              ui_with_alpha(ui_overlay_u32(0.16f), ca), bar_h * 0.5f);
-            if (frac > 0.0f)
-                dl->AddRectFilled(ImVec2(bar_x, bar_y),
-                                  ImVec2(bar_x + bar_w * frac, bar_y + bar_h),
-                                  ui_with_alpha(ui_accent_u32(1.0f), ca), bar_h * 0.5f);
-
+            bool seek_hov = false;
+            bool seek_act = false;
             if (ca > 0.15f && have_dur)
             {
-                ImGui::SetCursorScreenPos(ImVec2(bar_x, bar_y - ui_px(9.0f)));
+                ImGui::SetCursorScreenPos(ImVec2(bar_x, bar_y - ui_px(10.0f)));
                 ImGui::InvisibleButton("##lyrics_immersive_seek",
                                        ImVec2(bar_w, ui_px(22.0f)));
-                const bool hov = ImGui::IsItemHovered();
-                const bool act = ImGui::IsItemActive();
+                seek_hov = ImGui::IsItemHovered();
+                seek_act = ImGui::IsItemActive();
                 if (fading)
                 {
                     s_seek = -1.0f;
-                    if (hov)
+                    if (seek_hov)
                         ImGui::SetTooltip("Seeking is unavailable during a crossfade");
                 }
-                else if (act)
+                else if (seek_act)
                 {
-                    float t = clampf((io.MousePos.x - bar_x) / std::max(1.0f, bar_w), 0.0f, 1.0f);
+                    float t = clampf((io.MousePos.x - bar_x) / std::max(1.0f, bar_w),
+                                     0.0f, 1.0f);
                     s_seek = t * duration;
-                    if (hov || act)
-                        ImGui::SetTooltip("%s", fmt_time((int)s_seek).c_str());
+                    ImGui::SetTooltip("%s", fmt_time((int)s_seek).c_str());
                 }
                 else if (s_seek >= 0.0f)
                 {
                     player.seek(s_seek);
                     s_seek = -1.0f;
                 }
-                if (hov || act)
+                if (seek_hov || seek_act)
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                if (hov || act)
-                    dl->AddCircleFilled(ImVec2(bar_x + bar_w * frac, bar_y + bar_h * 0.5f),
-                                        act ? ui_px(6.5f) : ui_px(5.0f),
-                                        ui_with_alpha(ui_accent_u32(1.0f), ca), 16);
             }
             else if (s_seek >= 0.0f && !fading)
             {
-                // Chrome hid between press and release: don't strand the seek.
                 player.seek(s_seek);
                 s_seek = -1.0f;
             }
 
-            // Transport, centred.
-            const float transport = std::min(ui_px(44.0f), h * 0.07f);
-            const float side = transport * 0.72f;
-            const float gap = ui_px(28.0f);
-            const float cx = w * 0.5f;
+            const float display_frac =
+                (seek_act && s_seek >= 0.0f && have_dur)
+                    ? clampf(s_seek / duration, 0.0f, 1.0f)
+                    : frac;
+            const float bar_h = (seek_hov || seek_act) ? ui_px(5.5f) : ui_px(4.0f);
+            const float bar_cy = bar_y;
+            dl->AddRectFilled(
+                ImVec2(bar_x, bar_cy - bar_h * 0.5f),
+                ImVec2(bar_x + bar_w, bar_cy + bar_h * 0.5f),
+                ui_with_alpha(ui_overlay_u32(0.16f), ca), bar_h * 0.5f);
+            if (display_frac > 0.0f)
+            {
+                const float tip_x = bar_x + bar_w * display_frac;
+                dl->AddRectFilled(
+                    ImVec2(bar_x, bar_cy - bar_h * 0.5f),
+                    ImVec2(tip_x, bar_cy + bar_h * 0.5f),
+                    ui_with_alpha(ui_accent_u32(1.0f), ca), bar_h * 0.5f);
+                if (seek_hov || seek_act)
+                {
+                    soft_glow(dl, ImVec2(tip_x, bar_cy), ui_px(12.0f),
+                              ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f)),
+                              0.28f * ca, 3, 24);
+                    dl->AddCircleFilled(ImVec2(tip_x, bar_cy),
+                                        seek_act ? ui_px(6.5f) : ui_px(5.5f),
+                                        ui_with_alpha(ui_accent_text_u32(), ca), 18);
+                }
+            }
+
+            // Elapsed & total duration cleanly below the seek bar ends.
+            const std::string cur_s =
+                fmt_time((int)((seek_act && s_seek >= 0.0f) ? s_seek : current));
+            const std::string dur_s = have_dur ? fmt_time((int)duration) : "--:--";
+            const float dur_w = measure(g_ui_fonts.body, time_s, dur_s);
+            dl->AddText(g_ui_fonts.body, time_s, ImVec2(bar_x, time_y),
+                        ui_with_alpha(ui_text_muted_u32(), 0.90f * ca),
+                        cur_s.c_str());
+            dl->AddText(g_ui_fonts.body, time_s, ImVec2(bar_x + bar_w - dur_w, time_y),
+                        ui_with_alpha(ui_text_muted_u32(), 0.90f * ca),
+                        dur_s.c_str());
+
+            // Left dock action: Like (Heart) toggle.
+            if (!display.id.empty())
+            {
+                const bool liked = is_track_liked(state, display.id);
+                const float heart_sz = ui_px(32.0f);
+                const ImVec2 hc(bar_x + heart_sz * 0.5f, ctrl_y);
+                ImGui::SetCursorScreenPos(
+                    ImVec2(hc.x - heart_sz * 0.5f, hc.y - heart_sz * 0.5f));
+                ImGui::InvisibleButton("##imm_like", ImVec2(heart_sz, heart_sz));
+                const bool h_hov = ImGui::IsItemHovered();
+                const bool h_clk = ImGui::IsItemClicked();
+                if (h_hov)
+                {
+                    dl->AddCircleFilled(hc, heart_sz * 0.5f,
+                                        ui_with_alpha(ui_overlay_u32(0.10f), ca), 28);
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    ImGui::SetTooltip("%s", liked ? "Unlike" : "Like");
+                }
+                ui_draw_icon(dl, UiIcon::Heart, hc, heart_sz * 0.44f,
+                             ui_with_alpha(liked ? ui_accent_text_u32()
+                                                 : (h_hov ? ui_text_u32()
+                                                          : ui_text_dim_u32()),
+                                           ca),
+                             liked ? 1.9f : 1.5f);
+                if (h_clk)
+                    toggle_like(state, display);
+            }
+
+            // Transport, centred inside the floating dock.
+            const float transport = std::min(ui_px(42.0f), h * 0.065f);
+            const float side = transport * 0.74f;
+            const float gap = ui_px(24.0f);
+            const float cx = dp0.x + dock_w * 0.5f;
+            soft_glow(dl, ImVec2(cx, ctrl_y), transport * 0.95f,
+                      accent, (0.14f + (reactive ? 0.12f * au.beat : 0.0f)) * ca,
+                      4, 32);
             draw_transport_button(state, "##imm_prev", UiIcon::Prev,
                                   ImVec2(cx - transport * 0.5f - gap - side * 0.5f, ctrl_y),
                                   side, false, ca, "Previous");
@@ -3108,39 +3867,30 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                                   ImVec2(cx + transport * 0.5f + gap + side * 0.5f, ctrl_y),
                                   side, false, ca, "Next");
 
-            // Volume, bottom-right, when there is room.
-            const float vol_w = std::min(ui_px(150.0f), w * 0.18f);
-            if (w > ui_px(700.0f) && vol_w > ui_px(70.0f))
+            // Volume, tucked on the right side of the dock.
+            const float vol_w = std::min(ui_px(118.0f), dock_w * 0.19f);
+            if (dock_w > ui_px(440.0f) && vol_w > ui_px(56.0f))
             {
                 const int vol = state.crossfade_active
                                     ? state.crossfade_user_volume
                                     : (int)player.get_property_double("volume");
                 const float v01 = clampf((float)(vol < 0 ? 0 : vol) / 100.0f, 0.0f, 1.0f);
-                const float icon = ui_px(18.0f);
-                const float vx = w - pad - vol_w - icon - ui_px(8.0f);
+                const float icon = ui_px(17.0f);
+                const float slider_w = vol_w;
+                const float slider_x = bar_x + bar_w - slider_w;
+                const float vx = slider_x - icon - ui_px(8.0f);
                 const float vy = ctrl_y;
                 ui_draw_icon(dl, UiIcon::Volume, ImVec2(vx + icon * 0.5f, vy),
                              icon, ui_with_alpha(ui_text_dim_u32(), ca), 1.5f);
 
-                const float slider_x = vx + icon + ui_px(8.0f);
-                const float slider_w = vol_w;
-                const float track_h = ui_px(3.0f);
-                dl->AddRectFilled(ImVec2(slider_x, vy - track_h * 0.5f),
-                                  ImVec2(slider_x + slider_w, vy + track_h * 0.5f),
-                                  ui_with_alpha(ui_overlay_u32(0.16f), ca), track_h * 0.5f);
-                dl->AddRectFilled(ImVec2(slider_x, vy - track_h * 0.5f),
-                                  ImVec2(slider_x + slider_w * v01, vy + track_h * 0.5f),
-                                  ui_with_alpha(ui_accent_u32(1.0f), ca), track_h * 0.5f);
-                dl->AddCircleFilled(ImVec2(slider_x + slider_w * v01, vy),
-                                    ui_px(4.5f),
-                                    ui_with_alpha(ui_accent_u32(1.0f), ca), 14);
-
                 ImGui::SetCursorScreenPos(ImVec2(slider_x, vy - ui_px(10.0f)));
                 ImGui::InvisibleButton("##imm_volume", ImVec2(slider_w, ui_px(20.0f)));
-                if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+                const bool v_hov = ImGui::IsItemHovered();
+                const bool v_act = ImGui::IsItemActive();
+                if (v_hov || v_act)
                 {
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    if (ImGui::IsItemActive())
+                    if (v_act)
                     {
                         const float t = clampf((io.MousePos.x - slider_x) /
                                                    std::max(1.0f, slider_w),
@@ -3149,6 +3899,17 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     }
                     ImGui::SetTooltip("%d%%", (int)std::lround(v01 * 100.0f));
                 }
+
+                const float track_h = (v_hov || v_act) ? ui_px(4.0f) : ui_px(3.0f);
+                dl->AddRectFilled(ImVec2(slider_x, vy - track_h * 0.5f),
+                                  ImVec2(slider_x + slider_w, vy + track_h * 0.5f),
+                                  ui_with_alpha(ui_overlay_u32(0.16f), ca), track_h * 0.5f);
+                dl->AddRectFilled(ImVec2(slider_x, vy - track_h * 0.5f),
+                                  ImVec2(slider_x + slider_w * v01, vy + track_h * 0.5f),
+                                  ui_with_alpha(ui_accent_u32(1.0f), ca), track_h * 0.5f);
+                dl->AddCircleFilled(ImVec2(slider_x + slider_w * v01, vy),
+                                    (v_hov || v_act) ? ui_px(5.5f) : ui_px(4.2f),
+                                    ui_with_alpha(ui_accent_text_u32(), ca), 16);
             }
         }
 
@@ -3161,10 +3922,10 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 a = hint_age / 0.35f;
             else if (hint_age > 4.2f)
                 a = clampf((5.0f - hint_age) / 0.8f, 0.0f, 1.0f);
-            const float y = h - pad - ui_px(106.0f) - l.bottom_safe;
-            const std::string hint = "Esc to exit";
-            const float tw = measure(g_ui_fonts.body, 13.0f * m.text_scale, hint);
-            dl->AddText(g_ui_fonts.body, 13.0f * m.text_scale,
+            const float y = h - pad - ui_px(116.0f) - l.bottom_safe;
+            const std::string hint = "Esc to exit  \xC2\xB7  Click any line to jump";
+            const float tw = measure(g_ui_fonts.body, 12.5f * m.text_scale, hint);
+            dl->AddText(g_ui_fonts.body, 12.5f * m.text_scale,
                         ImVec2((w - tw) * 0.5f, y),
                         ui_with_alpha(ui_text_muted_u32(), a * 0.9f), hint.c_str());
             animating = true;
