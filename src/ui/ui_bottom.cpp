@@ -44,6 +44,8 @@ static bool draw_progress_bar(const char *id, float *value01, float width, float
 
     const float track_h = (hovered || active) ? ui_px(4.5f) : ui_px(3.0f);
     const float track_y = pos.y + (height - track_h) * 0.5f;
+    if (hovered || active)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(ImVec2(pos.x, track_y), ImVec2(pos.x + width, track_y + track_h), bg_color, track_h * 0.5f);
 
@@ -51,8 +53,14 @@ static bool draw_progress_bar(const char *id, float *value01, float width, float
     if (fill_w > 0.5f)
         dl->AddRectFilled(ImVec2(pos.x, track_y), ImVec2(pos.x + fill_w, track_y + track_h), fill_color, track_h * 0.5f);
     if (hovered || active)
-        dl->AddCircleFilled(ImVec2(pos.x + fill_w, track_y + track_h * 0.5f),
-                            active ? ui_px(6.0f) : ui_px(5.0f), fill_color, 16);
+    {
+        const float kr = active ? ui_px(6.0f) : ui_px(5.0f);
+        const ImVec2 kc(pos.x + fill_w, track_y + track_h * 0.5f);
+        dl->AddCircleFilled(ImVec2(kc.x, kc.y + ui_px(1.0f)), kr + 0.5f,
+                            IM_COL32(0, 0, 0, ui_theme_is_light() ? 40 : 90), 18);
+        dl->AddCircleFilled(kc, kr, IM_COL32(255, 255, 255, 255), 18);
+        dl->AddCircle(kc, kr, fill_color, 18, ui_px(1.6f));
+    }
 
     if ((hovered || active) && width > 0.0f)
     {
@@ -523,11 +531,23 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     // docked lyrics panel).
     ImGui::SetCursorScreenPos(art_min);
     ImGui::InvisibleButton("##bottom_cover", ImVec2(art, art));
-    if (ImGui::IsItemHovered())
+    const bool cover_hovered = ImGui::IsItemHovered() && !state.current_track_id.empty();
+    if (cover_hovered)
+    {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::SetTooltip("Open full-screen immersive lyrics");
+    }
     if (ImGui::IsItemClicked() && !state.current_track_id.empty())
         ui_toggle_immersive_lyrics(state);
 
+    // Subtle album-tinted micro-bloom behind the mini cover art
+    if (!s_cur_thumb.empty())
+    {
+        const ImVec2 mc((art_min.x + art_max.x) * 0.5f, (art_min.y + art_max.y) * 0.5f);
+        dl->AddCircleFilled(mc, art * 0.72f, ui_accent_u32(cover_hovered ? 0.16f : 0.09f), 28);
+    }
+
+    const float art_r = std::max(m.radius_sm, 8.0f * m.layout_scale);
     auto draw_cover = [&](const std::string &url, float alpha, float y_offset)
     {
         if (alpha <= 0.001f)
@@ -545,11 +565,16 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
             const float fade = ui_anim_texture_alpha(url);
             dl->AddImageRounded((ImTextureID)(intptr_t)ti.id, pmin, pmax,
                                 ImVec2(u0, v0), ImVec2(u1, v1),
-                                IM_COL32(255, 255, 255, (int)(255.0f * alpha * fade)), m.radius_sm);
+                                IM_COL32(255, 255, 255, (int)(255.0f * alpha * fade)), art_r);
+            // Crisp 1px specular glass rim so dark album art never melts into dark bar
+            dl->AddRect(pmin, pmax,
+                        ui_with_alpha(cover_hovered ? ui_accent_text_u32() : ui_overlay_u32(1.0f),
+                                      (cover_hovered ? 0.48f : 0.14f) * alpha * fade),
+                        art_r, 0, 1.0f);
         }
         else
         {
-            dl->AddRectFilled(pmin, pmax, ui_with_alpha(ui_col(ui_c().surface_hover), alpha), m.radius_sm);
+            dl->AddRectFilled(pmin, pmax, ui_with_alpha(ui_col(ui_c().surface_hover), alpha), art_r);
             ui_draw_icon(dl, UiIcon::Album,
                          ImVec2((pmin.x + pmax.x) * 0.5f, (pmin.y + pmax.y) * 0.5f),
                          art * 0.30f, ui_with_alpha(ui_text_muted_u32(), alpha), 1.4f);
@@ -558,6 +583,13 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
 
     draw_cover(s_old_thumb, out_t, -(1.0f - out_t) * ui_px(4.0f));
     draw_cover(s_cur_thumb, in_t, (1.0f - in_t) * ui_px(6.0f));
+    if (cover_hovered && !state.loading)
+    {
+        dl->AddRectFilled(art_min, art_max, IM_COL32(0, 0, 0, 118), art_r);
+        ui_draw_icon(dl, UiIcon::Expand,
+                     ImVec2((art_min.x + art_max.x) * 0.5f, (art_min.y + art_max.y) * 0.5f),
+                     art * 0.34f, IM_COL32(255, 255, 255, 240), 1.7f);
+    }
 
     if (state.loading)
     {
@@ -787,6 +819,12 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     ImGui::SetCursorScreenPos(ImVec2(prev_x, wp.y + block_y + (row_h - side_size) * 0.5f));
     draw_round_control(state, "##prev", UiIcon::Prev, side_size, false, false, "Previous");
     ImGui::SetCursorScreenPos(ImVec2(prev_x + side_size + gap, wp.y + block_y));
+    {
+        // Subtle ambient accent halo behind the primary Play/Pause button
+        const ImVec2 pc(prev_x + side_size + gap + transport_size * 0.5f,
+                        wp.y + block_y + transport_size * 0.5f);
+        dl->AddCircleFilled(pc, transport_size * 0.68f, ui_accent_u32(0.12f), 32);
+    }
     draw_round_control(state, state.playing ? "##pause" : "##play", state.playing ? UiIcon::Pause : UiIcon::Play,
                        transport_size, true, false, state.playing ? "Pause" : "Play");
     if (s_pulse > 0.0f)

@@ -94,29 +94,37 @@ static void sort_tracks_for_view(std::vector<Track> &tracks, int mode, const App
 static bool search_chip(const char *label, bool active, float width = 0.0f)
 {
     const UiMetrics &m = ui_m();
-    const float h = m.control_h * 0.86f;
+    const float h = m.control_h * 0.84f;
+    const float radius = h * 0.5f;
+    ImFont *font = g_ui_fonts.medium;
+    const float base_fs = 16.5f;
+    const float fs = base_fs * m.text_scale;
     if (width <= 0.0f)
-        width = ImGui::CalcTextSize(label).x + m.space_4 * 1.6f;
+        width = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label).x + m.space_4 * 1.9f;
 
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##search_chip", ImVec2(width, h));
-    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    const ui_kbd::ItemResult kb = ui_kbd::item(radius);
     const bool hovered = ImGui::IsItemHovered() || kb.focused;
     const bool clicked = ImGui::IsItemClicked() || kb.activated;
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 pmax(pos.x + width, pos.y + h);
+    const bool light = ui_theme_is_light();
     if (active)
-        dl->AddRectFilled(pos, pmax, ui_accent_u32(0.94f), m.radius_sm);
+    {
+        dl->AddRectFilled(pos, pmax, ui_accent_u32(0.95f), radius);
+        dl->AddRect(pos, pmax, IM_COL32(255, 255, 255, light ? 75 : 42), radius, 0, 1.0f);
+    }
     else
     {
-        dl->AddRectFilled(pos, pmax, ui_overlay_u32(hovered ? 0.065f : 0.022f), m.radius_sm);
-        dl->AddRect(pos, pmax, ui_border_u32(), m.radius_sm, 0, 1.0f);
+        dl->AddRectFilled(pos, pmax, ui_overlay_u32(hovered ? 0.075f : (light ? 0.035f : 0.030f)), radius);
+        dl->AddRect(pos, pmax,
+                    hovered ? ui_accent_u32(0.42f) : ui_with_alpha(ui_border_u32(), 0.72f),
+                    radius, 0, 1.0f);
     }
 
-    ImFont *font = g_ui_fonts.body;
-    const float fs = 18.0f * m.text_scale;
-    std::string text = ui_ellipsize(font, 18.0f, label, std::max(1.0f, width - m.space_3 * 2.0f));
+    std::string text = ui_ellipsize(font, base_fs, label, std::max(1.0f, width - m.space_3 * 2.0f));
     const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text.c_str());
     const ImU32 col = active ? ui_col(ui_c().on_accent)
                              : (hovered ? ui_text_u32() : ui_text_dim_u32());

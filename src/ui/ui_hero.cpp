@@ -149,26 +149,26 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
                 m.radius_lg, 0, 1.0f);
 
     const float elapsed = (float)(anim.now - anim.start);
-    if (ui_animations_enabled() && elapsed >= 0.0f && elapsed < 4.8f)
-    {
-        for (int k = 0; k < 2; ++k)
-        {
-            const float phase = std::fmod(elapsed * 0.55f + (float)k * 0.5f, 1.0f);
-            const float grow = (6.0f + 30.0f * phase) * m.layout_scale;
-            const float a = 0.16f * (1.0f - phase) * hero_t;
-            if (a > 0.005f)
-                dl->AddRect(ImVec2(art_min.x - grow, art_min.y - grow),
-                            ImVec2(art_max.x + grow, art_max.y + grow),
-                            ui_accent_u32(a), m.radius_lg + grow, 0, 1.5f);
-        }
-        ui_anim_request();
-    }
+    // Top specular glass highlight on hero container
+    dl->AddLine(ImVec2(card_min.x + m.radius_lg, card_min.y + 1.0f),
+                ImVec2(card_max.x - m.radius_lg, card_min.y + 1.0f),
+                day > 0.5f ? IM_COL32(255, 255, 255, (int)(175.0f * hero_t))
+                           : IM_COL32(255, 255, 255, (int)(26.0f * hero_t)),
+                1.0f);
 
-    dl->AddRectFilled(ImVec2(art_min.x + 3.0f * m.layout_scale, art_min.y + 4.0f * m.layout_scale),
-                      ImVec2(art_max.x + 3.0f * m.layout_scale, art_max.y + 4.0f * m.layout_scale),
-                      IM_COL32(0, 0, 0, (int)(120.0f * hero_t)), m.radius_lg);
+    // Multi-layered soft ambient shadow beneath hero artwork (no noisy ripple rings)
+    dl->AddRectFilled(ImVec2(art_min.x - 1.0f * m.layout_scale, art_min.y + 8.0f * m.layout_scale),
+                      ImVec2(art_max.x + 1.0f * m.layout_scale, art_max.y + 10.0f * m.layout_scale),
+                      IM_COL32(0, 0, 0, (int)((day > 0.5f ? 38.0f : 86.0f) * hero_t)), m.radius_lg + 2.0f);
+    dl->AddRectFilled(ImVec2(art_min.x + 1.0f * m.layout_scale, art_min.y + 3.0f * m.layout_scale),
+                      ImVec2(art_max.x + 1.0f * m.layout_scale, art_max.y + 4.0f * m.layout_scale),
+                      IM_COL32(0, 0, 0, (int)((day > 0.5f ? 44.0f : 112.0f) * hero_t)), m.radius_lg);
     ui_draw_cover(dl, art_url, art_min, art_max, m.radius_lg, 1.0f, fallback,
                   art_scope, true, true);
+    // Crisp 1px specular glass rim around hero cover artwork
+    dl->AddRect(art_min, art_max,
+                IM_COL32(255, 255, 255, (int)((day > 0.5f ? 70.0f : 38.0f) * hero_t)),
+                m.radius_lg, 0, 1.0f);
 
     const float text_right = origin.x + avail - pad;
     const float text_x = narrow ? origin.x + pad

@@ -1503,9 +1503,9 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     if (keyboard_focused)
         dl->AddRectFilled(row_min, row_max, ui_accent_u32(0.10f * appear), m.radius_md);
     if (current || opt.selected)
-        dl->AddRectFilled(ImVec2(row_x, draw_y + m.space_2),
-                          ImVec2(row_x + 2.0f * m.layout_scale, draw_y + row_h - m.space_2),
-                          ui_accent_u32(appear), 1.0f);
+        dl->AddRectFilled(ImVec2(row_x + 1.0f, draw_y + m.space_2 + 2.0f),
+                          ImVec2(row_x + 4.0f * m.layout_scale, draw_y + row_h - m.space_2 - 2.0f),
+                          ui_accent_u32(appear), 1.5f * m.layout_scale);
     if (opt.selected && !current)
         dl->AddRect(row_min, row_max, ui_accent_u32(0.22f * appear), m.radius_md, 0, 1.0f);
     if (keyboard_focused)
@@ -1526,12 +1526,45 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     const float art_y = draw_y + (row_h - art) * 0.5f;
     ImVec2 amin(art_x, art_y);
     ImVec2 amax(art_x + art, art_y + art);
-    draw_art(dl, track.thumbnail_url, amin, amax, m.radius_sm, false, appear);
+    const float art_r = std::max(m.radius_sm, 7.5f * m.layout_scale);
+    draw_art(dl, track.thumbnail_url, amin, amax, art_r, false, appear);
+    // Whisper specular glass rim so dark album art never disappears into dark bg
+    dl->AddRect(amin, amax,
+                ui_with_alpha(current ? ui_accent_text_u32() : ui_overlay_u32(1.0f),
+                              (current ? 0.36f : 0.11f) * appear),
+                art_r, 0, 1.0f);
+    if (current && state.playing && vis_hover < 0.35f)
+    {
+        // Live animated 3-bar mini equalizer on the currently playing track
+        const float eq_a = (1.0f - vis_hover / 0.35f) * appear;
+        dl->AddRectFilled(amin, amax, IM_COL32(0, 0, 0, (int)(128.0f * eq_a)), art_r);
+        const ImVec2 c((amin.x + amax.x) * 0.5f, (amin.y + amax.y) * 0.5f);
+        const float bw = std::max(2.5f, art * 0.075f);
+        const float bgap = bw * 1.15f;
+        const float max_bh = art * 0.42f;
+        const float t_eq = ui_animations_enabled() ? (float)ImGui::GetTime() : 0.0f;
+        const float speeds[3] = {5.4f, 7.1f, 6.2f};
+        const float phases[3] = {0.0f, 1.9f, 3.7f};
+        for (int b = 0; b < 3; ++b)
+        {
+            const float h01 = 0.28f + 0.72f * (0.5f + 0.5f * std::sin(t_eq * speeds[b] + phases[b]));
+            const float bh = max_bh * h01;
+            const float bx = c.x + ((float)b - 1.0f) * (bw + bgap);
+            dl->AddRectFilled(ImVec2(bx - bw * 0.5f, c.y + max_bh * 0.45f - bh),
+                              ImVec2(bx + bw * 0.5f, c.y + max_bh * 0.45f),
+                              ui_with_alpha(ui_accent_text_u32(), eq_a), bw * 0.5f);
+        }
+        if (ui_animations_enabled())
+            ui_anim_request();
+    }
     if (vis_hover > 0.001f && opt.show_art_play)
     {
-        dl->AddRectFilled(amin, amax, IM_COL32(0, 0, 0, (int)(115.0f * vis_hover)), m.radius_sm);
-        ui_draw_icon(dl, UiIcon::Play, ImVec2((amin.x + amax.x) * 0.5f, (amin.y + amax.y) * 0.5f),
-                     art * 0.34f, IM_COL32(255, 255, 255, (int)(255.0f * vis_hover)), 1.4f);
+        dl->AddRectFilled(amin, amax, IM_COL32(0, 0, 0, (int)(112.0f * vis_hover)), art_r);
+        const ImVec2 pc((amin.x + amax.x) * 0.5f, (amin.y + amax.y) * 0.5f);
+        const float badge_r = art * 0.28f;
+        dl->AddCircleFilled(pc, badge_r, ui_with_alpha(ui_accent_u32(1.0f), 0.92f * vis_hover), 24);
+        ui_draw_icon(dl, UiIcon::Play, ImVec2(pc.x + 1.0f * m.layout_scale, pc.y),
+                     art * 0.26f, ui_with_alpha(ui_col(ui_c().on_accent), vis_hover), 1.5f);
     }
 
     std::string title = track.title.empty() ? "Unknown Title" : track.title;
@@ -1752,19 +1785,17 @@ void ui_glow_separator(float width)
 
         // Day mode runs softer still: a saturated bloom over a light surface
         // reads heavier than the same alpha over black.
-        const float theme_scale = light ? 0.52f : 0.74f;
-        // Cumulative alpha at the core of the bloom, and on the crisp line.
-        const float glow_peak = clampf(0.55f * level, 0.0f, 0.90f) * theme_scale;
-        const float core_a = clampf(0.90f * level, 0.0f, 0.95f) * theme_scale;
+        const float theme_scale = light ? 0.34f : 0.42f;
+        // Architectural anti-slop divider: crisp 1px gradient rule with only a
+        // whisper of ambient softness instead of a heavy neon haze band.
+        const float glow_peak = clampf(0.16f * level, 0.0f, 0.24f) * theme_scale;
+        const float core_a = clampf(0.68f * level, 0.0f, 0.78f) * theme_scale;
 
         const float yc = p.y + band * 0.5f;
         const float th = std::max(1.0f, ui_px(1.0f));
-        // The bloom is taller than the reserved layout band: the overflow is
-        // low enough alpha to read as light spilling, not as an overlay.
-        const float half_h = std::max(band * 0.5f + ui_px(7.0f), th);
+        const float half_h = std::max(ui_px(2.5f), th * 2.0f);
 
-        // Hold most of the brightness for a short run, then taper to nothing.
-        const float hold = std::min(width * 0.45f, ui_px(280.0f));
+        const float hold = std::min(width * 0.22f, ui_px(160.0f));
         const float x0 = p.x;
         const float xm = p.x + hold;
         const float x1 = p.x + width;
@@ -1774,13 +1805,12 @@ void ui_glow_separator(float width)
             return ImGui::GetColorU32(ImVec4(tint.x, tint.y, tint.z, a));
         };
 
-        // Nested same-colour layers. Straight-alpha compositing accumulates
-        // toward the centre, which gives a soft vertical falloff without a
-        // shader or a blur pass. The per-layer alpha is the difference of a
-        // Gaussian between neighbouring radii, so the stacked result is a
-        // proper bloom (bright core, long faint tail) rather than a flat bar.
-        constexpr int kLayers = 16;
-        const float sigma = std::max(1.0f, half_h * 0.42f);
+        // Subtle baseline hairline across the full width for structural rhythm
+        dl->AddLine(ImVec2(x0, yc), ImVec2(x1, yc),
+                    ui_with_alpha(ui_border_u32(), light ? 0.45f : 0.42f), 1.0f);
+
+        constexpr int kLayers = 4;
+        const float sigma = std::max(1.0f, half_h * 0.55f);
         auto glow_at = [&](float d) {
             const float t = d / sigma;
             return glow_peak * std::exp(-t * t);
@@ -1796,15 +1826,12 @@ void ui_glow_separator(float width)
             if (a_j <= 0.0005f)
                 continue;
             const ImU32 a = col(a_j);
-            // Full width while holding, then a linear fade on the right.
             dl->AddRectFilledMultiColor(ImVec2(x0, yc - hh), ImVec2(xm, yc + hh),
                                         a, a, a, a);
-            // ul = a, ur = 0, br = 0, bl = a.
             dl->AddRectFilledMultiColor(ImVec2(xm, yc - hh), ImVec2(x1, yc + hh),
                                         a, off, off, a);
         }
 
-        // Crisp core line with the same hold-and-taper profile.
         const ImU32 core = col(core_a);
         dl->AddRectFilledMultiColor(ImVec2(x0, yc - th * 0.5f), ImVec2(xm, yc + th * 0.5f),
                                     core, core, core, core);
@@ -1861,9 +1888,10 @@ static void push_button_style(bool primary, bool ghost)
     }
     else
     {
-        ImGui::PushStyleColor(ImGuiCol_Button, ui_c().bg);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ui_overlay_vec4(0.06f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, accent_alpha(g_accent, 0.16f));
+        const bool light = ui_theme_is_light();
+        ImGui::PushStyleColor(ImGuiCol_Button, light ? c.surface : ui_overlay_vec4(0.048f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ui_overlay_vec4(light ? 0.065f : 0.095f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, accent_alpha(g_accent, 0.18f));
         ImGui::PushStyleColor(ImGuiCol_Text, c.text);
         ImGui::PushStyleColor(ImGuiCol_Border, c.border);
     }
@@ -1902,9 +1930,14 @@ bool ui_secondary_button(const char *label, const ImVec2 &size)
     if (sz.y <= 0.0f)
         sz.y = m.button_h;
     push_button_style(false, false);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, m.radius_md);
     bool clicked = ImGui::Button(label, sz);
+    if (ImGui::IsItemHovered())
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(5);
-    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_md);
     return clicked || kb.activated;
 }
 
@@ -1930,19 +1963,26 @@ void ui_empty_state(UiIcon icon, const char *title, const char *subtitle)
     const UiMetrics &m = ui_m();
     ImVec2 avail = ImGui::GetContentRegionAvail();
     ImVec2 start = ImGui::GetCursorScreenPos();
-    float cy = start.y + std::max(80.0f * m.layout_scale, avail.y * 0.30f);
+    float cy = start.y + std::max(84.0f * m.layout_scale, avail.y * 0.30f);
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    ui_draw_icon(dl, icon, ImVec2(start.x + avail.x * 0.5f, cy), 42.0f * m.layout_scale, ui_text_muted_u32(), 1.4f);
-    ui_push_medium(24.0f);
+    const ImVec2 ic(start.x + avail.x * 0.5f, cy);
+    const float badge_r = 32.0f * m.layout_scale;
+    const bool light = ui_theme_is_light();
+    dl->AddCircleFilled(ic, badge_r, ui_overlay_u32(light ? 0.045f : 0.040f), 40);
+    dl->AddCircleFilled(ic, badge_r, ui_accent_u32(0.055f), 40);
+    dl->AddCircle(ic, badge_r, ui_with_alpha(ui_border_u32(), 0.72f), 40, 1.0f);
+    ui_draw_icon(dl, icon, ic, 30.0f * m.layout_scale,
+                 ui_with_alpha(ui_accent_text_u32(), 0.78f), 1.5f);
+    ui_push_medium(22.0f);
     ImVec2 ts = ImGui::CalcTextSize(title);
-    ImGui::SetCursorScreenPos(ImVec2(start.x + (avail.x - ts.x) * 0.5f, cy + 34.0f * m.layout_scale));
-    ImGui::TextColored(ui_c().text_dim, "%s", title);
+    ImGui::SetCursorScreenPos(ImVec2(start.x + (avail.x - ts.x) * 0.5f, cy + badge_r + 16.0f * m.layout_scale));
+    ImGui::TextColored(ui_c().text, "%s", title);
     ImGui::PopFont();
     if (subtitle && *subtitle)
     {
         ui_push_small();
         ImVec2 ss = ImGui::CalcTextSize(subtitle);
-        ImGui::SetCursorScreenPos(ImVec2(start.x + (avail.x - ss.x) * 0.5f, cy + 64.0f * m.layout_scale));
+        ImGui::SetCursorScreenPos(ImVec2(start.x + (avail.x - ss.x) * 0.5f, cy + badge_r + 46.0f * m.layout_scale));
         ImGui::TextColored(ui_c().text_muted, "%s", subtitle);
         ImGui::PopFont();
     }
@@ -2098,27 +2138,57 @@ MediaCardResult ui_media_card(const char *id, const std::string &title, const st
     const float art_x = circular ? pos.x + (width - art_size) * 0.5f : pos.x;
     ImVec2 amin(art_x, pos.y);
     ImVec2 amax(art_x + art_size, pos.y + art_size);
+    if (r.hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (r.hovered || current)
-        dl->AddRectFilled(ImVec2(pos.x - m.space_1, pos.y - m.space_1),
-                          ImVec2(pos.x + width + m.space_1, pos.y + card_h + m.space_1),
+    {
+        dl->AddRectFilled(ImVec2(pos.x - m.space_2, pos.y - m.space_2),
+                          ImVec2(pos.x + width + m.space_2, pos.y + card_h + m.space_1),
                           current ? ui_accent_u32(0.13f * card_alpha)
                                   : (nav_focused ? ui_accent_u32(0.10f * card_alpha)
-                                                 : ui_overlay_u32(0.045f * card_alpha)),
-                          m.radius_md);
+                                                 : ui_overlay_u32(0.048f * card_alpha)),
+                          m.radius_lg);
+        dl->AddRect(ImVec2(pos.x - m.space_2, pos.y - m.space_2),
+                    ImVec2(pos.x + width + m.space_2, pos.y + card_h + m.space_1),
+                    ui_with_alpha(current ? ui_accent_u32(0.32f) : ui_border_u32(), 0.65f * card_alpha),
+                    m.radius_lg, 0, 1.0f);
+    }
     if (nav_focused)
-        ui_kbd::draw_ring(ImVec2(pos.x - m.space_1, pos.y - m.space_1),
-                          ImVec2(pos.x + width + m.space_1, pos.y + card_h + m.space_1),
-                          m.radius_md);
+        ui_kbd::draw_ring(ImVec2(pos.x - m.space_2, pos.y - m.space_2),
+                          ImVec2(pos.x + width + m.space_2, pos.y + card_h + m.space_1),
+                          m.radius_lg);
+    // Soft ambient shadow + crisp specular rim on media cover art
+    const ImVec2 ac((amin.x + amax.x) * 0.5f, (amin.y + amax.y) * 0.5f);
+    if (circular)
+        dl->AddCircleFilled(ImVec2(ac.x, ac.y + 4.0f * m.layout_scale), art_size * 0.49f,
+                            IM_COL32(0, 0, 0, (int)((ui_theme_is_light() ? 36.0f : 92.0f) * card_alpha)), 48);
+    else
+        dl->AddRectFilled(ImVec2(amin.x + 1.0f, amin.y + 5.0f * m.layout_scale),
+                          ImVec2(amax.x - 1.0f, amax.y + 6.0f * m.layout_scale),
+                          IM_COL32(0, 0, 0, (int)((ui_theme_is_light() ? 36.0f : 95.0f) * card_alpha)),
+                          m.radius_md + 1.0f);
     draw_art(dl, thumb_url, amin, amax, m.radius_md, circular, card_alpha);
+    if (circular)
+        dl->AddCircle(ac, art_size * 0.5f,
+                      IM_COL32(255, 255, 255, (int)((ui_theme_is_light() ? 75.0f : 34.0f) * card_alpha)),
+                      48, 1.0f);
+    else
+        dl->AddRect(amin, amax,
+                    IM_COL32(255, 255, 255, (int)((ui_theme_is_light() ? 75.0f : 34.0f) * card_alpha)),
+                    m.radius_md, 0, 1.0f);
     if (r.hovered)
     {
-        const ImU32 scrim = IM_COL32(0, 0, 0, (int)(110.0f * card_alpha));
+        const ImU32 scrim = IM_COL32(0, 0, 0, (int)(92.0f * card_alpha));
         if (circular)
-            dl->AddCircleFilled(ImVec2((amin.x + amax.x) * 0.5f, (amin.y + amax.y) * 0.5f), art_size * 0.5f, scrim, 48);
+            dl->AddCircleFilled(ac, art_size * 0.5f, scrim, 48);
         else
             dl->AddRectFilled(amin, amax, scrim, m.radius_md);
-        ui_draw_icon(dl, UiIcon::Play, ImVec2((amin.x + amax.x) * 0.5f, (amin.y + amax.y) * 0.5f),
-                     art_size * 0.24f, ui_with_alpha(IM_COL32_WHITE, card_alpha), 1.5f);
+        const float play_r = std::min(art_size * 0.21f, 24.0f * m.layout_scale);
+        dl->AddCircleFilled(ImVec2(ac.x, ac.y + 2.0f * m.layout_scale), play_r + 1.0f,
+                            IM_COL32(0, 0, 0, (int)(95.0f * card_alpha)), 32);
+        dl->AddCircleFilled(ac, play_r, ui_accent_u32(0.95f * card_alpha), 32);
+        ui_draw_icon(dl, UiIcon::Play, ImVec2(ac.x + 1.5f * m.layout_scale, ac.y),
+                     play_r * 0.92f, ui_with_alpha(ui_col(ui_c().on_accent), card_alpha), 1.6f);
     }
 
     const float tx = pos.x;

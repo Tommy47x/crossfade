@@ -187,6 +187,8 @@ static void nav_item(AppState &state, Tab tab, UiIcon icon, const char *label, b
     ImGui::InvisibleButton(label, ImVec2(w, h));
     const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
     const bool hovered = ImGui::IsItemHovered() || kb.focused;
+    if (hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (ImGui::IsItemClicked() || kb.activated)
     {
         activate_tab(state, tab);
@@ -199,10 +201,11 @@ static void nav_item(AppState &state, Tab tab, UiIcon icon, const char *label, b
         dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.13f), m.radius_sm);
     else if (hovered)
         dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h),
-                          ui_accent_u32(kb.focused ? 0.10f : 0.045f), m.radius_sm);
+                          ui_overlay_u32(kb.focused ? 0.09f : 0.055f), m.radius_sm);
 
     if (active)
-        dl->AddRectFilled(ImVec2(pos.x, pos.y + m.space_1), ImVec2(pos.x + 3.0f * m.layout_scale, pos.y + h - m.space_1),
+        dl->AddRectFilled(ImVec2(pos.x + 1.0f, pos.y + m.space_2),
+                          ImVec2(pos.x + 4.0f * m.layout_scale, pos.y + h - m.space_2),
                           ui_accent_u32(1.0f), 1.5f);
 
     const float icon_size = rail ? std::min(22.0f * m.layout_scale, h * 0.76f)
@@ -503,12 +506,12 @@ void draw_sidebar(AppState &state)
         state.sidebar_force_expanded = true;
     }
 
-    const float mark = 42.0f * m.layout_scale;
-    const float mark_x = rail ? logo_pos.x + (avail_w - mark) * 0.5f : logo_pos.x + m.space_1;
+    const float mark = 34.0f * m.layout_scale;
+    const float mark_x = rail ? logo_pos.x + (avail_w - mark) * 0.5f : logo_pos.x + m.space_1 * 0.5f;
     const ImVec2 m0(mark_x, logo_pos.y + (logo_h - mark) * 0.5f);
     const ImVec2 m1(m0.x + mark, m0.y + mark);
-    // The app mark, in the variant that reads on the current theme. Falls back
-    // to the accent chip while the asset is missing so the layout never jumps.
+    // The enhanced Infinity Blend app mark, framed with a subtle hover bloom
+    // and crisp rounded squircle silhouette.
     {
         const std::string dir = p100_asset_dir();
         const char *file =
@@ -516,13 +519,20 @@ void draw_sidebar(AppState &state)
         TextureInfo brand_tex = texture_local_file(dir + file);
         if (brand_tex.id == 0)
             brand_tex = texture_local_file(dir + "/fonts" + file);
+        if (brand_hover)
+        {
+            const ImVec2 mc((m0.x + m1.x) * 0.5f, (m0.y + m1.y) * 0.5f);
+            dl->AddCircleFilled(mc, mark * 0.64f, ui_accent_u32(0.14f), 28);
+        }
         if (brand_tex.id != 0)
         {
-            dl->AddImage((ImTextureID)(intptr_t)brand_tex.id, m0, m1);
+            dl->AddImageRounded((ImTextureID)(intptr_t)brand_tex.id, m0, m1,
+                                ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE,
+                                mark * 0.24f);
         }
         else
         {
-            dl->AddRectFilled(m0, m1, ui_accent_u32(1.0f), m.radius_sm);
+            dl->AddRectFilled(m0, m1, ui_accent_u32(1.0f), mark * 0.24f);
             ui_draw_icon(dl, UiIcon::Equalizer,
                          ImVec2((m0.x + m1.x) * 0.5f, (m0.y + m1.y) * 0.5f), mark * 0.48f,
                          ui_col(ui_c().on_accent), 1.6f);
@@ -530,11 +540,21 @@ void draw_sidebar(AppState &state)
     }
     if (!rail)
     {
-        const float tx = m1.x + m.space_3;
-        dl->AddText(g_ui_fonts.semibold, 27.0f * m.text_scale, ImVec2(tx, logo_pos.y + logo_h * 0.5f - 21.0f * m.text_scale),
-                    ui_text_u32(), "crossfade");
-        dl->AddText(g_ui_fonts.body, 15.0f * m.text_scale, ImVec2(tx, logo_pos.y + logo_h * 0.5f + 7.0f * m.text_scale),
-                    ui_text_muted_u32(), "music \xC2\xB7 made with love");
+        const float tx = m1.x + m.space_2 + 2.0f * m.layout_scale;
+        const float title_fs = 21.0f * m.text_scale;
+        const float sub_fs = 11.2f * m.text_scale;
+        const float max_brand_w =
+            std::max(40.0f, (logo_pos.x + avail_w - m.control_h - m.space_1) - tx);
+        const std::string brand_title =
+            ui_ellipsize(g_ui_fonts.semibold, 21.0f, "Crossfade", max_brand_w);
+        const std::string brand_sub =
+            ui_ellipsize(g_ui_fonts.body, 11.2f, "music \xC2\xB7 made with love", max_brand_w);
+        dl->AddText(g_ui_fonts.semibold, title_fs,
+                    ImVec2(tx, logo_pos.y + logo_h * 0.5f - title_fs * 0.80f),
+                    ui_text_u32(), brand_title.c_str());
+        dl->AddText(g_ui_fonts.body, sub_fs,
+                    ImVec2(tx, logo_pos.y + logo_h * 0.5f + sub_fs * 0.28f),
+                    ui_text_muted_u32(), brand_sub.c_str());
     }
     if (!rail)
     {
@@ -556,7 +576,8 @@ void draw_sidebar(AppState &state)
                                 ? m.control_h + m.space_2
                                 : 0.0f;
     const float bottom_reserve =
-        m.control_h * 2.0f + m.space_5 + m.space_2 + guest_row;
+        (rail ? (m.control_h * 2.0f + m.space_2) : (m.control_h + m.space_3)) +
+        m.space_4 + guest_row;
     const float body_h = std::max(0.0f, ImGui::GetContentRegionAvail().y - bottom_reserve);
     ImGui::BeginChild("##sidebar_scroll", ImVec2(0, body_h), ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoBackground);
@@ -637,11 +658,11 @@ void draw_sidebar(AppState &state)
     else
     {
         const float side_w = ImGui::GetWindowSize().x - m.space_3 * 2.0f;
+        const float foot_x = ImGui::GetWindowPos().x + m.space_3;
+        const float foot_y = bottom_y - m.control_h;
         if (backend_is_guest())
         {
-            ImGui::SetCursorScreenPos(
-                ImVec2(ImGui::GetWindowPos().x + m.space_3,
-                       bottom_y - m.control_h * 3.0f - m.space_2 * 2.0f));
+            ImGui::SetCursorScreenPos(ImVec2(foot_x, foot_y - m.control_h - m.space_2));
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.35f, 1.0f));
             const bool open = ui_ghost_button("Guest mode \xC2\xB7 Sign in",
                                               ImVec2(side_w, m.control_h));
@@ -653,15 +674,71 @@ void draw_sidebar(AppState &state)
                 state.repaint_requested = true;
             }
         }
-        // Theme toggle centered above the settings button.
-        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + (ImGui::GetWindowSize().x - m.control_h) * 0.5f,
-                                         bottom_y - m.control_h * 2.0f - m.space_2));
-        sidebar_theme_toggle(state, true);
-        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + m.space_3,
-                                         bottom_y - m.control_h));
-        const float settings_w = ImGui::GetContentRegionAvail().x;
-        if (ui_ghost_button("Settings", ImVec2(settings_w, m.control_h)))
+        // Subtle structural divider above the unified sidebar footer
+        dl->AddLine(ImVec2(foot_x, foot_y - m.space_2),
+                    ImVec2(foot_x + side_w, foot_y - m.space_2),
+                    ui_hairline_u32(), 1.0f);
+
+        // Unified footer row: Settings (icon + label) on left, compact circular
+        // Day/Night theme toggle cleanly aligned on right.
+        const float theme_w = m.control_h;
+        const float settings_w = std::max(60.0f, side_w - theme_w - m.space_2);
+        const bool set_active = state.current_tab == Tab::Settings;
+        ImGui::SetCursorScreenPos(ImVec2(foot_x, foot_y));
+        ImGui::InvisibleButton("##sidebar_settings_btn", ImVec2(settings_w, m.control_h));
+        const ui_kbd::ItemResult set_kb = ui_kbd::item(m.radius_sm);
+        const bool set_hov = ImGui::IsItemHovered() || set_kb.focused;
+        const bool set_clk = ImGui::IsItemClicked() || set_kb.activated;
+        if (set_hov)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const ImVec2 s0(foot_x, foot_y);
+        const ImVec2 s1(foot_x + settings_w, foot_y + m.control_h);
+        if (set_active)
+            dl->AddRectFilled(s0, s1, ui_accent_u32(0.13f), m.radius_sm);
+        else if (set_hov)
+            dl->AddRectFilled(s0, s1, ui_overlay_u32(0.055f), m.radius_sm);
+        const float s_ico = 18.0f * m.layout_scale;
+        const ImU32 scol = set_active ? ui_accent_text_u32()
+                                      : (set_hov ? ui_text_u32() : ui_text_dim_u32());
+        ui_draw_icon(dl, UiIcon::Settings,
+                     ImVec2(s0.x + m.space_3 + s_ico * 0.5f, s0.y + m.control_h * 0.5f),
+                     s_ico, scol, 1.6f);
+        const float sfs = 18.0f * m.text_scale;
+        const ImVec2 sts = g_ui_fonts.medium->CalcTextSizeA(sfs, FLT_MAX, 0.0f, "Settings");
+        dl->AddText(g_ui_fonts.medium, sfs,
+                    ImVec2(s0.x + m.space_3 + s_ico + m.space_2 + 2.0f * m.layout_scale,
+                           s0.y + (m.control_h - sts.y) * 0.5f),
+                    scol, "Settings");
+        if (set_clk)
             activate_tab(state, Tab::Settings);
+
+        // Compact circular theme toggle flush-right on the same footer row
+        const float tx = foot_x + settings_w + m.space_2;
+        const bool is_light = state.settings.day_mode;
+        ImGui::SetCursorScreenPos(ImVec2(tx, foot_y));
+        ImGui::InvisibleButton("##sidebar_theme_btn", ImVec2(theme_w, m.control_h));
+        const ui_kbd::ItemResult th_kb = ui_kbd::item(m.control_h * 0.5f);
+        const bool th_hov = ImGui::IsItemHovered() || th_kb.focused;
+        const bool th_clk = ImGui::IsItemClicked() || th_kb.activated;
+        if (th_hov)
+        {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("%s", is_light ? "Switch to dark mode" : "Switch to light mode");
+        }
+        const ImVec2 tc(tx + theme_w * 0.5f, foot_y + m.control_h * 0.5f);
+        dl->AddCircleFilled(tc, m.control_h * 0.48f,
+                            th_hov ? ui_accent_u32(0.14f) : ui_overlay_u32(0.045f), 28);
+        if (th_hov)
+            dl->AddCircle(tc, m.control_h * 0.48f, ui_accent_u32(0.40f), 28, 1.0f);
+        ui_draw_icon(dl, is_light ? UiIcon::Moon : UiIcon::Sun, tc,
+                     18.0f * m.layout_scale,
+                     th_hov ? ui_accent_text_u32() : ui_text_dim_u32(), 1.6f);
+        if (th_clk)
+        {
+            state.settings.day_mode = !state.settings.day_mode;
+            save_settings(state.settings);
+            ui_anim_request();
+        }
     }
 
     ImGui::End();
@@ -1633,16 +1710,13 @@ void draw_content_header(AppState &state)
     {
         const float marker_w = 3.0f * m.layout_scale;
         const float marker_x = wp.x + left - m.space_2 - marker_w;
-        const float marker_h = title_ts.y * 0.82f * title_t;
-        const float marker_y = wp.y + top + (title_ts.y - marker_h) * 0.5f;
+        const float marker_h = title_ts.y * 0.64f * title_t;
+        const float marker_y = wp.y + top + title_ts.y * 0.52f - marker_h * 0.5f;
         if (marker_h > 0.5f)
         {
-            dl->AddRectFilled(ImVec2(marker_x - 1.0f, marker_y - 1.0f),
-                              ImVec2(marker_x + marker_w + 1.0f, marker_y + marker_h + 1.0f),
-                              ui_accent_u32(0.10f * title_t), marker_w * 0.5f + 1.0f);
             dl->AddRectFilled(ImVec2(marker_x, marker_y),
                               ImVec2(marker_x + marker_w, marker_y + marker_h),
-                              ui_with_alpha(ui_accent_u32(0.95f), title_t),
+                              ui_with_alpha(ui_accent_u32(0.92f), title_t),
                               marker_w * 0.5f);
         }
     }
@@ -1665,10 +1739,11 @@ void draw_content_header(AppState &state)
     if (can_search)
     {
         const float field_h = m.control_h;
+        const float field_r = field_h * 0.5f;
         const float fy = (l.header_h - field_h) * 0.5f;
         ImGui::SetCursorPos(ImVec2(search_x, fy));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(34.0f * m.layout_scale, (field_h - ImGui::GetFontSize()) * 0.5f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, m.radius_sm);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(36.0f * m.layout_scale, (field_h - ImGui::GetFontSize()) * 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, field_r);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ui_c().frame_bg);
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui_c().frame_bg_hovered);
         ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui_c().frame_bg_active);
@@ -1686,12 +1761,12 @@ void draw_content_header(AppState &state)
             state.focus_search_requested = false;
         }
         const bool search_entered =
-            ImGui::InputTextWithHint("##global_search", "Search",
+            ImGui::InputTextWithHint("##global_search", "Search music, artists...",
                                      search_edit_buffer(state), 512,
                                      ImGuiInputTextFlags_EnterReturnsTrue);
         if (ImGui::IsItemEdited() && !search_entered)
             on_search_edit(state);
-        const ui_kbd::ItemResult search_kb = ui_kbd::item(m.radius_sm);
+        const ui_kbd::ItemResult search_kb = ui_kbd::item(field_r);
         if (search_kb.activated)
             state.focus_search_requested = true;
         ImGui::PopStyleColor(6);
@@ -1715,17 +1790,33 @@ void draw_content_header(AppState &state)
         {
             dl->AddRect(ImVec2(field_pos.x - 1.5f, field_pos.y - 1.5f),
                         ImVec2(field_max.x + 1.5f, field_max.y + 1.5f),
-                        ui_accent_u32(0.10f * s_search_glow), m.radius_sm + 1.5f, 0, 3.0f);
+                        ui_accent_u32(0.11f * s_search_glow), field_r + 1.5f, 0, 3.0f);
         }
+        const bool light_hdr = ui_theme_is_light();
         const ImU32 border = s_search_glow > 0.01f
-                                 ? ui_accent_u32(0.30f + 0.35f * s_search_glow)
-                                 : ui_border_u32();
-        dl->AddRect(field_pos, field_max, border, m.radius_sm, 0, 1.0f);
+                                 ? ui_accent_u32(0.32f + 0.36f * s_search_glow)
+                                 : ui_with_alpha(ui_border_u32(), light_hdr ? 0.82f : 0.78f);
+        dl->AddRect(field_pos, field_max, border, field_r, 0, 1.0f);
         ui_draw_icon(dl, UiIcon::Search,
-                     ImVec2(field_pos.x + 15.0f * m.layout_scale,
+                     ImVec2(field_pos.x + 17.0f * m.layout_scale,
                             (field_pos.y + field_max.y) * 0.5f),
-                     16.0f * m.layout_scale,
+                     15.5f * m.layout_scale,
                      s_search_glow > 0.01f ? ui_accent_text_u32() : ui_text_muted_u32(), 1.5f);
+        if (!search_active && !search_edit_buffer(state)[0] && search_w > 220.0f * m.layout_scale)
+        {
+            // Minimalist "/" shortcut keycap badge tucked cleanly at the right
+            const float ksz = 19.0f * m.layout_scale;
+            const ImVec2 k0(field_max.x - ksz - 10.0f * m.layout_scale,
+                            field_pos.y + (field_h - ksz) * 0.5f);
+            const ImVec2 k1(k0.x + ksz, k0.y + ksz);
+            dl->AddRectFilled(k0, k1, ui_overlay_u32(0.055f), 5.0f * m.layout_scale);
+            dl->AddRect(k0, k1, ui_hairline_u32(), 5.0f * m.layout_scale, 0, 1.0f);
+            const float kfs = 12.0f * m.text_scale;
+            const ImVec2 kts = g_ui_fonts.medium->CalcTextSizeA(kfs, FLT_MAX, 0.0f, "/");
+            dl->AddText(g_ui_fonts.medium, kfs,
+                        ImVec2((k0.x + k1.x - kts.x) * 0.5f, (k0.y + k1.y - kts.y) * 0.5f),
+                        ui_text_muted_u32(), "/");
+        }
         if (search_edit_buffer(state)[0])
         {
             const float cb_size = m.control_h * 0.82f;

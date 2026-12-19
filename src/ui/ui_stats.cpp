@@ -29,16 +29,6 @@ int64_t period_window_start(int period, int week_offset)
     return 0; // all time
 }
 
-const char *period_label(int period)
-{
-    switch (period)
-    {
-    case 1: return "This Month";
-    case 2: return "This Week";
-    default: return "All Time";
-    }
-}
-
 static float clamp01f(float v)
 {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
@@ -86,20 +76,30 @@ static void stats_card(const char *label, const std::string &value, float x, flo
                           ui_accent_u32(0.075f * hover * t), m.radius_md + ui_px(5.0f));
     }
 
+    const bool light = ui_theme_is_light();
     dl->AddRectFilled(P(x, y), P(x + w, y + h),
-                      ui_with_alpha(ui_col(ui_c().surface_hover), t),
+                      ui_with_alpha(light ? ui_col(ui_c().surface) : ui_col(ui_c().surface_hover),
+                                    (light ? 0.90f : 0.92f) * t),
                       m.radius_md);
+    // Subtle top specular highlight for architectural card depth
+    const ImVec2 hl0 = P(x + m.radius_md, y + 1.0f);
+    const ImVec2 hl1 = P(x + w - m.radius_md, y + 1.0f);
+    dl->AddLine(hl0, hl1,
+                light ? IM_COL32(255, 255, 255, (int)(175.0f * t))
+                      : IM_COL32(255, 255, 255, (int)(22.0f * t)),
+                1.0f);
     dl->AddRect(P(x, y), P(x + w, y + h),
-                ui_with_alpha(ui_border_u32(), (0.4f + 0.6f * t) * t * (0.75f + 0.25f * hover)),
+                hover > 0.05f ? ui_accent_u32((0.28f + 0.20f * hover) * t)
+                              : ui_with_alpha(ui_border_u32(), (0.45f + 0.45f * t) * t),
                 m.radius_md, 0, 1.0f);
 
     // Accent tick that grows in and extends on hover.
-    const float tick = (24.0f + 38.0f * hover) * m.layout_scale * t;
+    const float tick = (20.0f + 36.0f * hover) * m.layout_scale * t;
     dl->AddRectFilled(P(x + m.space_3, y + m.space_3),
-                      P(x + m.space_3 + tick, y + m.space_3 + 2.0f * m.layout_scale),
-                      ui_accent_u32(0.55f + 0.45f * hover), 1.0f);
+                      P(x + m.space_3 + tick, y + m.space_3 + 2.2f * m.layout_scale),
+                      ui_accent_u32((0.68f + 0.32f * hover) * t), 1.5f);
 
-    dl->AddText(g_ui_fonts.body, 16.0f * m.text_scale,
+    dl->AddText(g_ui_fonts.medium, 14.5f * m.text_scale,
                 P(x + m.space_3, y + m.space_3 + 9.0f * m.layout_scale),
                 ui_with_alpha(ui_text_muted_u32(), t), label);
 
@@ -316,22 +316,77 @@ void draw_stats_panel(AppState &state)
     };
 
     const float title_y = ImGui::GetCursorPosY();
-    const float combo_w = 190.0f * m.layout_scale;
-    header("Listening Stats", "Your play counts over time", 0.0f);
-    ImGui::SameLine();
-    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - m.content_pad - combo_w, title_y + m.space_1));
-    ImGui::SetNextItemWidth(combo_w);
-    if (ImGui::BeginCombo("##statsperiod", period_label(state.stats_period)))
+    const float seg_fs = 14.5f * m.text_scale;
+    const float seg_h = 30.0f * m.layout_scale;
+    const float seg_pad_x = 13.0f * m.layout_scale;
+    const float tray_pad = 3.0f * m.layout_scale;
+    static const char *kShortPeriods[] = {"All Time", "Month", "Week"};
+    float seg_w[3] = {0};
+    float total_seg_w = tray_pad * 2.0f;
+    for (int i = 0; i < 3; ++i)
     {
+        seg_w[i] = g_ui_fonts.medium->CalcTextSizeA(seg_fs, FLT_MAX, 0.0f, kShortPeriods[i]).x + seg_pad_x * 2.0f;
+        total_seg_w += seg_w[i];
+    }
+    const float header_end_y_before = ImGui::GetCursorPosY();
+    (void)header_end_y_before;
+    header("Listening Stats", "Your play counts over time", 0.0f);
+    const float after_header_y = ImGui::GetCursorPosY();
+    {
+        // Sleek capsule segmented control right-aligned on the section title row
+        const ImVec2 win_pos = ImGui::GetWindowPos();
+        const float scroll_y = ImGui::GetScrollY();
+        const float tray_w = total_seg_w;
+        const float tray_h = seg_h + tray_pad * 2.0f;
+        const float tray_x = ImGui::GetWindowWidth() - m.content_pad - tray_w;
+        const float tray_y = title_y - 2.0f * m.layout_scale;
+        const ImVec2 tp0(win_pos.x + tray_x, win_pos.y + tray_y - scroll_y);
+        const ImVec2 tp1(tp0.x + tray_w, tp0.y + tray_h);
+        ImDrawList *hdl = ImGui::GetWindowDrawList();
+        const bool light = ui_theme_is_light();
+        hdl->AddRectFilled(tp0, tp1,
+                           light ? ui_overlay_u32(0.055f) : ui_overlay_u32(0.045f),
+                           tray_h * 0.5f);
+        hdl->AddRect(tp0, tp1, ui_with_alpha(ui_border_u32(), 0.75f), tray_h * 0.5f, 0, 1.0f);
+
+        float cx = tray_x + tray_pad;
         for (int i = 0; i < 3; ++i)
         {
-            if (ImGui::Selectable(periods[i], state.stats_period == i))
+            ImGui::SetCursorPos(ImVec2(cx, tray_y + tray_pad));
+            ImGui::PushID(9050 + i);
+            ImGui::InvisibleButton("##period_seg", ImVec2(seg_w[i], seg_h));
+            const bool hov = ImGui::IsItemHovered();
+            const bool active = (state.stats_period == i);
+            if (hov)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsItemClicked() && !active)
             {
                 state.stats_period = i;
                 state.stats_dirty = true;
             }
+            const ImVec2 sp0 = ImGui::GetItemRectMin();
+            const ImVec2 sp1 = ImGui::GetItemRectMax();
+            if (active)
+            {
+                hdl->AddRectFilled(sp0, sp1, ui_accent_u32(0.95f), seg_h * 0.5f);
+                hdl->AddRect(sp0, sp1, IM_COL32(255, 255, 255, light ? 75 : 42),
+                             seg_h * 0.5f, 0, 1.0f);
+            }
+            else if (hov)
+            {
+                hdl->AddRectFilled(sp0, sp1, ui_overlay_u32(0.07f), seg_h * 0.5f);
+            }
+            const ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(seg_fs, FLT_MAX, 0.0f, kShortPeriods[i]);
+            hdl->AddText(g_ui_fonts.medium, seg_fs,
+                         ImVec2((sp0.x + sp1.x - ts.x) * 0.5f, (sp0.y + sp1.y - ts.y) * 0.5f),
+                         active ? ui_col(ui_c().on_accent)
+                                : (hov ? ui_text_u32() : ui_text_dim_u32()),
+                         kShortPeriods[i]);
+            ImGui::PopID();
+            cx += seg_w[i];
         }
-        ImGui::EndCombo();
+        (void)periods;
+        ImGui::SetCursorPos(ImVec2(m.content_pad, after_header_y));
     }
 
     if (state.stats_period == 2)
@@ -443,6 +498,8 @@ void draw_stats_panel(AppState &state)
         ImGui::Dummy(ImVec2(card_w, card_h));
         const bool hov = ImGui::IsItemHovered();
         const bool clicked = ImGui::IsItemClicked();
+        if (hov && opens_artist && !st.top_artist.empty())
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         ImGui::PopID();
 
         float &hv = s_card_hover[idx];
@@ -519,6 +576,8 @@ void draw_stats_panel(AppState &state)
             ImGui::Dummy(ImVec2(avail, bar_h + row_gap));
             const bool hov = ImGui::IsItemHovered();
             const bool clicked = ImGui::IsItemClicked();
+            if (hov)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             ImGui::PopID();
 
             const float t = anim.pop(0.40f + (float)i * 0.045f, 0.5f) * anim.in_view(pos.y, 110.0f);
@@ -545,17 +604,14 @@ void draw_stats_panel(AppState &state)
                         ui_with_alpha(hov ? ui_text_u32() : ui_text_dim_u32(), t), ell.c_str());
 
             const float bx = pos.x + label_w + m.space_2 + slide;
-            const float bw = std::max(ui_px(3.0f), std::min(bar_area, bar_area * frac * t));
-            dl->AddRectFilled(ImVec2(bx, y + ui_px(3.0f)), ImVec2(bx + bar_area, y + bar_h - ui_px(3.0f)),
-                              ui_overlay_u32(0.05f * t), ui_px(4.0f));
-            const ImU32 fill_col = ui_accent_u32((0.62f + 0.38f * hover) * t);
-            dl->AddRectFilled(ImVec2(bx, y + ui_px(3.0f)), ImVec2(bx + bw, y + bar_h - ui_px(3.0f)),
-                              fill_col, ui_px(4.0f));
-            // Bright cap on the bar tip.
-            if (bw > ui_px(6.0f))
-                dl->AddRectFilled(ImVec2(bx + bw - ui_px(3.0f), y + ui_px(3.0f)),
-                                  ImVec2(bx + bw, y + bar_h - ui_px(3.0f)),
-                                  ui_with_alpha(IM_COL32(255, 255, 255, 255), 0.35f * t), ui_px(2.0f));
+            const float bar_pad_y = ui_px(4.5f);
+            const float bar_r = std::max(ui_px(4.0f), (bar_h - bar_pad_y * 2.0f) * 0.5f);
+            const float bw = std::max(bar_r * 2.0f, std::min(bar_area, bar_area * frac * t));
+            dl->AddRectFilled(ImVec2(bx, y + bar_pad_y), ImVec2(bx + bar_area, y + bar_h - bar_pad_y),
+                              ui_overlay_u32(ui_theme_is_light() ? 0.075f * t : 0.055f * t), bar_r);
+            const ImU32 fill_col = ui_accent_u32((0.72f + 0.28f * hover) * t);
+            dl->AddRectFilled(ImVec2(bx, y + bar_pad_y), ImVec2(bx + bw, y + bar_h - bar_pad_y),
+                              fill_col, bar_r);
 
             std::string cnt = std::to_string(p);
             ImVec2 cs = g_ui_fonts.body->CalcTextSizeA(font_s, FLT_MAX, 0.0f, cnt.c_str());
