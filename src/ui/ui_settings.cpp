@@ -23,6 +23,7 @@
 #include "power.h"
 #include "updater.h"
 #include "misc/cpp/imgui_stdlib.h"
+#include "imgui_internal.h"
 #include <fstream>
 #include <filesystem>
 #include <cctype>
@@ -193,6 +194,12 @@ void save_settings(const Settings &settings)
         << "\"lyrics_panel_width\":" << settings.lyrics_panel_width << ","
         << "\"lyrics_immersive_translations\":"
         << (settings.lyrics_immersive_translations ? "true" : "false") << ","
+        << "\"lyrics_immersive_align\":"
+        << std::max(0, std::min(1, settings.lyrics_immersive_align)) << ","
+        << "\"lyrics_immersive_scale\":"
+        << std::max(0.75f, std::min(1.35f, settings.lyrics_immersive_scale)) << ","
+        << "\"lyrics_immersive_zen\":"
+        << (settings.lyrics_immersive_zen ? "true" : "false") << ","
         << "\"lyrics_translation_language\":\""
         << json_escape(settings.lyrics_translation_language) << "\","
         << "\"ui_scale\":" << settings.ui_scale << ","
@@ -557,6 +564,17 @@ Settings load_settings()
         if (json.find("\"lyrics_immersive_translations\"") != std::string::npos)
             s.lyrics_immersive_translations =
                 get_bool("lyrics_immersive_translations");
+        if (json.find("\"lyrics_immersive_align\"") != std::string::npos)
+            s.lyrics_immersive_align =
+                std::max(0, std::min(1, (int)std::lround(get_float("lyrics_immersive_align"))));
+        if (json.find("\"lyrics_immersive_scale\"") != std::string::npos)
+        {
+            const float sc = get_float("lyrics_immersive_scale");
+            if (sc >= 0.5f && sc <= 2.0f)
+                s.lyrics_immersive_scale = std::max(0.75f, std::min(1.35f, sc));
+        }
+        if (json.find("\"lyrics_immersive_zen\"") != std::string::npos)
+            s.lyrics_immersive_zen = get_bool("lyrics_immersive_zen");
         if (json.find("\"lyrics_translation_language\"") != std::string::npos)
         {
             const std::string lang = get_str("lyrics_translation_language");
@@ -1389,14 +1407,16 @@ static int settings_category_rail()
             ui_anim_request();
 
         const ImVec2 p1(pos.x + avail, pos.y + h);
+        if (hovered)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (at > 0.01f)
-            dl->AddRectFilled(pos, p1, ui_accent_u32(0.11f * at + 0.035f * ht), m.radius_md);
+            dl->AddRectFilled(pos, p1, ui_accent_u32(0.12f * at + 0.035f * ht), m.radius_md);
         else if (ht > 0.01f)
-            dl->AddRectFilled(pos, p1, ui_overlay_u32(0.045f * ht), m.radius_md);
+            dl->AddRectFilled(pos, p1, ui_overlay_u32(0.05f * ht), m.radius_md);
         if (at > 0.01f)
-            dl->AddRectFilled(ImVec2(pos.x, pos.y + h * 0.24f),
-                              ImVec2(pos.x + 2.5f * m.layout_scale, pos.y + h * 0.76f),
-                              ui_accent_u32(0.85f * at), 1.5f);
+            dl->AddRectFilled(ImVec2(pos.x + 1.0f, pos.y + h * 0.22f),
+                              ImVec2(pos.x + 3.5f * m.layout_scale, pos.y + h * 0.78f),
+                              ui_accent_u32(0.92f * at), 2.0f * m.layout_scale);
 
         const ImU32 icon_col = active ? ui_accent_text_u32()
                                       : ui_with_alpha(ui_text_muted_u32(), 0.85f);
@@ -1432,6 +1452,21 @@ public:
         m_dl->ChannelsSetCurrent(1);
         m_start = ImGui::GetCursorScreenPos();
         m_width = ImGui::GetContentRegionAvail().x;
+        // Reserve matching right inner padding inside the card so every child
+        // widget (labels, right-aligned values, sliders, preview cards, action
+        // buttons) stays balanced and never touches the card's right border.
+        if (ImGuiWindow *win = ImGui::GetCurrentWindow())
+        {
+            m_win = win;
+            m_prev_work_max_x = win->WorkRect.Max.x;
+            m_prev_content_max_x = win->ContentRegionRect.Max.x;
+            const float right_edge = m_start.x + m_width - m.space_4;
+            if (right_edge > m_start.x + m.space_4 * 2.0f)
+            {
+                win->WorkRect.Max.x = std::min(win->WorkRect.Max.x, right_edge);
+                win->ContentRegionRect.Max.x = std::min(win->ContentRegionRect.Max.x, right_edge);
+            }
+        }
         ImGui::Indent(m.space_4);
         ImGui::Dummy(ImVec2(0.0f, m.space_4));
 
@@ -1439,9 +1474,9 @@ public:
         const ImVec2 ip = ImGui::GetCursorScreenPos();
         ImGui::Dummy(ImVec2(icon_box, icon_box));
         m_dl->AddRectFilled(ip, ImVec2(ip.x + icon_box, ip.y + icon_box),
-                            ui_accent_u32(0.12f), m.radius_md);
+                            ui_accent_u32(0.13f), m.radius_md);
         m_dl->AddRect(ip, ImVec2(ip.x + icon_box, ip.y + icon_box),
-                      ui_accent_u32(0.22f), m.radius_md, 0, 1.0f);
+                      ui_accent_u32(0.26f), m.radius_md, 0, 1.0f);
         ui_draw_icon(m_dl, icon, ImVec2(ip.x + icon_box * 0.5f, ip.y + icon_box * 0.5f),
                      icon_box * 0.52f, ui_accent_text_u32(), 1.6f);
         ImGui::SameLine(0.0f, m.space_3);
@@ -1471,17 +1506,36 @@ public:
         ImGui::Dummy(ImVec2(0.0f, m.space_3));
         const ImVec2 end = ImGui::GetCursorScreenPos();
         ImGui::Unindent(m.space_4);
+        if (m_win)
+        {
+            m_win->WorkRect.Max.x = m_prev_work_max_x;
+            m_win->ContentRegionRect.Max.x = m_prev_content_max_x;
+            m_win = nullptr;
+        }
         m_dl->ChannelsSetCurrent(0);
         const ImVec2 p0(m_start.x, m_start.y);
         const ImVec2 p1(m_start.x + m_width, end.y + m.space_3);
-        m_dl->AddRectFilled(p0, p1, ui_overlay_u32(0.028f), m.radius_lg);
-        m_dl->AddRect(p0, p1, ui_with_alpha(ui_border_u32(), 0.70f), m.radius_lg, 0, 1.0f);
+        const bool light = ui_theme_is_light();
+        m_dl->AddRectFilled(p0, p1,
+                            light ? ui_with_alpha(ui_col(ui_c().surface), 0.72f)
+                                  : ui_overlay_u32(0.032f),
+                            m.radius_lg);
+        // Subtle architectural top specular hairline
+        m_dl->AddLine(ImVec2(p0.x + m.radius_lg, p0.y + 1.0f),
+                      ImVec2(p1.x - m.radius_lg, p0.y + 1.0f),
+                      light ? IM_COL32(255, 255, 255, 160) : IM_COL32(255, 255, 255, 18),
+                      1.0f);
+        m_dl->AddRect(p0, p1, ui_with_alpha(ui_border_u32(), light ? 0.65f : 0.75f),
+                      m.radius_lg, 0, 1.0f);
         m_dl->ChannelsMerge();
         m_dl = nullptr;
     }
 
 private:
     ImDrawList *m_dl = nullptr;
+    ImGuiWindow *m_win = nullptr;
+    float m_prev_work_max_x = 0.0f;
+    float m_prev_content_max_x = 0.0f;
     ImVec2 m_start{};
     float m_width = 0.0f;
 };
@@ -1670,24 +1724,28 @@ static bool settings_slider_row(const char *id, const char *label, float *value,
     hover_t = ui_anim_approach(hover_t, (hovered || active) ? 1.0f : 0.0f, 20.0f);
     const float t = std::max(0.0f, std::min(1.0f, (*value - lo) / (hi - lo)));
     const float cy = p.y + track_h * 0.5f;
-    const float knob_r = (4.8f + 1.2f * hover_t) * m.layout_scale;
+    const float knob_r = (5.4f + 1.2f * hover_t) * m.layout_scale;
+    const float track_half = 2.0f * m.layout_scale;
+    const bool light = ui_theme_is_light();
+    if (hovered || active)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    const ImVec2 t0(p.x, cy - 1.6f * m.layout_scale);
-    const ImVec2 t1(p.x + w, cy + 1.6f * m.layout_scale);
-    dl->AddRectFilled(t0, t1, ui_overlay_u32(0.075f), 2.0f);
-    const ImVec2 f1(p.x + w * t, cy + 1.6f * m.layout_scale);
+    const ImVec2 t0(p.x, cy - track_half);
+    const ImVec2 t1(p.x + w, cy + track_half);
+    dl->AddRectFilled(t0, t1, ui_overlay_u32(light ? 0.11f : 0.09f), track_half);
+    const float kx = p.x + w * t;
     if (t > 0.001f)
     {
-        dl->AddRectFilledMultiColor(t0, f1,
-                                    ui_accent_u32(0.55f), ui_accent_u32(0.95f),
-                                    ui_accent_u32(0.95f), ui_accent_u32(0.55f));
-        dl->AddCircleFilled(ImVec2(p.x + w * t, cy), knob_r * 3.4f,
-                            ui_accent_u32(0.10f + 0.06f * hover_t), 24);
-        dl->AddCircleFilled(ImVec2(p.x + w * t, cy), knob_r,
-                            ui_text_u32(), 18);
-        dl->AddCircle(ImVec2(p.x + w * t, cy), knob_r + 1.2f,
-                      ui_accent_u32(0.75f), 18, 1.4f);
+        const ImVec2 f1(kx, cy + track_half);
+        dl->AddRectFilled(t0, f1, ui_accent_u32(0.92f), track_half);
     }
+    if (hover_t > 0.01f)
+        dl->AddCircleFilled(ImVec2(kx, cy), knob_r * (2.2f + 0.5f * hover_t),
+                            ui_accent_u32(0.14f * hover_t), 24);
+    dl->AddCircleFilled(ImVec2(kx, cy + 1.0f * m.layout_scale), knob_r + 0.8f,
+                        IM_COL32(0, 0, 0, light ? 42 : 95), 20);
+    dl->AddCircleFilled(ImVec2(kx, cy), knob_r, IM_COL32(255, 255, 255, 255), 20);
+    dl->AddCircle(ImVec2(kx, cy), knob_r, ui_accent_u32(light ? 0.88f : 0.72f), 20, 1.6f);
     static std::unordered_map<ImGuiID, bool> active_map;
     bool &was_active = active_map[ImGui::GetItemID()];
     const bool released = was_active && !active;
@@ -1735,22 +1793,28 @@ static bool settings_slider_int_row(const char *id, const char *label, int *valu
                                                      (float)(*value - lo) / (float)(hi - lo)))
                             : 0.0f;
     const float cy = p.y + track_h * 0.5f;
-    const float knob_r = (4.8f + 1.2f * hover_t) * m.layout_scale;
+    const float knob_r = (5.4f + 1.2f * hover_t) * m.layout_scale;
+    const float track_half = 2.0f * m.layout_scale;
+    const bool light = ui_theme_is_light();
+    if (hovered || active)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    const ImVec2 t0(p.x, cy - 1.6f * m.layout_scale);
-    const ImVec2 t1(p.x + w, cy + 1.6f * m.layout_scale);
-    dl->AddRectFilled(t0, t1, ui_overlay_u32(0.075f), 2.0f);
+    const ImVec2 t0(p.x, cy - track_half);
+    const ImVec2 t1(p.x + w, cy + track_half);
+    dl->AddRectFilled(t0, t1, ui_overlay_u32(light ? 0.11f : 0.09f), track_half);
+    const float kx = p.x + w * t;
     if (t > 0.001f)
     {
-        const ImVec2 f1(p.x + w * t, cy + 1.6f * m.layout_scale);
-        dl->AddRectFilledMultiColor(t0, f1,
-                                    ui_accent_u32(0.55f), ui_accent_u32(0.95f),
-                                    ui_accent_u32(0.95f), ui_accent_u32(0.55f));
-        dl->AddCircleFilled(ImVec2(p.x + w * t, cy), knob_r * 3.4f,
-                            ui_accent_u32(0.10f + 0.06f * hover_t), 24);
-        dl->AddCircleFilled(ImVec2(p.x + w * t, cy), knob_r, ui_text_u32(), 18);
-        dl->AddCircle(ImVec2(p.x + w * t, cy), knob_r + 1.2f, ui_accent_u32(0.75f), 18, 1.4f);
+        const ImVec2 f1(kx, cy + track_half);
+        dl->AddRectFilled(t0, f1, ui_accent_u32(0.92f), track_half);
     }
+    if (hover_t > 0.01f)
+        dl->AddCircleFilled(ImVec2(kx, cy), knob_r * (2.2f + 0.5f * hover_t),
+                            ui_accent_u32(0.14f * hover_t), 24);
+    dl->AddCircleFilled(ImVec2(kx, cy + 1.0f * m.layout_scale), knob_r + 0.8f,
+                        IM_COL32(0, 0, 0, light ? 42 : 95), 20);
+    dl->AddCircleFilled(ImVec2(kx, cy), knob_r, IM_COL32(255, 255, 255, 255), 20);
+    dl->AddCircle(ImVec2(kx, cy), knob_r, ui_accent_u32(light ? 0.88f : 0.72f), 20, 1.6f);
     static std::unordered_map<ImGuiID, bool> active_map;
     bool &was_active = active_map[ImGui::GetItemID()];
     const bool released = was_active && !active;
@@ -1808,14 +1872,21 @@ static bool settings_toggle_row(const char *id, const char *label, bool *value, 
     const ImVec2 sp(pos.x + avail - switch_w - pad,
                     pos.y + pad + (title_fs * 1.3f - switch_h) * 0.5f);
     const ImVec2 sp1(sp.x + switch_w, sp.y + switch_h);
+    const bool light = ui_theme_is_light();
+    if (hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     dl->AddRectFilled(sp, sp1,
-                      settings_lerp_col(ui_overlay_u32(0.12f), ui_accent_u32(0.92f), on_t),
+                      settings_lerp_col(ui_overlay_u32(light ? 0.16f : 0.14f), ui_accent_u32(0.95f), on_t),
                       switch_h * 0.5f);
-    dl->AddRect(sp, sp1, ui_with_alpha(ui_border_u32(), 0.8f), switch_h * 0.5f, 0, 1.0f);
+    dl->AddRect(sp, sp1,
+                settings_lerp_col(ui_with_alpha(ui_border_u32(), 0.75f), ui_accent_u32(0.35f), on_t),
+                switch_h * 0.5f, 0, 1.0f);
     const float knob_x = sp.x + switch_h * 0.5f + on_t * (switch_w - switch_h);
+    const float knob_rad = switch_h * 0.5f - 3.0f * m.layout_scale;
+    dl->AddCircleFilled(ImVec2(knob_x, sp.y + switch_h * 0.5f + 0.8f * m.layout_scale),
+                        knob_rad + 0.4f, IM_COL32(0, 0, 0, light ? 36 : 80), 20);
     dl->AddCircleFilled(ImVec2(knob_x, sp.y + switch_h * 0.5f),
-                        (switch_h * 0.5f - 3.0f * m.layout_scale),
-                        on_t > 0.5f ? ui_col(ui_c().on_accent) : ui_text_u32(), 20);
+                        knob_rad, IM_COL32(255, 255, 255, 250), 20);
     ImGui::PopID();
     ImGui::Dummy(ImVec2(0.0f, m.space_1));
     return changed;
@@ -1826,7 +1897,8 @@ static bool settings_button_row(const char *label, const char *desc, const char 
 {
     const UiMetrics &m = ui_m();
     const float avail = ImGui::GetContentRegionAvail().x;
-    const float bw = width * m.layout_scale;
+    const float text_fit = ImGui::CalcTextSize(button).x + m.space_5 * 1.6f;
+    const float bw = std::min(avail * 0.48f, std::max(width * m.layout_scale, text_fit));
     const bool stacked = avail < 520.0f * m.layout_scale;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const float title_fs = 18.0f * m.text_scale;
@@ -1834,22 +1906,22 @@ static bool settings_button_row(const char *label, const char *desc, const char 
                                  : std::max(80.0f, avail - bw - m.space_4);
     const float desc_h = desc ? ImGui::CalcTextSize(desc, nullptr, false, text_w).y : 0.0f;
     const float text_h = m.space_2 * 2.0f + title_fs * 1.3f + (desc ? m.space_1 + desc_h : 0.0f);
-    const float row_h = text_h + (stacked ? m.button_h + m.space_2 : 0.0f);
+    const float row_h = std::max(text_h, m.button_h + m.space_2) + (stacked ? m.button_h + m.space_2 : 0.0f);
     ImGui::Dummy(ImVec2(0.0f, row_h));
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(pos.x + m.space_2, pos.y + m.space_2),
+    dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(pos.x, pos.y + m.space_2),
                 ui_text_u32(), label);
     if (desc)
         dl->AddText(g_ui_fonts.body, 14.5f * m.text_scale,
-                    ImVec2(pos.x + m.space_2, pos.y + m.space_2 + title_fs * 1.3f + m.space_1),
+                    ImVec2(pos.x, pos.y + m.space_2 + title_fs * 1.3f + m.space_1),
                     ui_text_muted_u32(), desc, nullptr, text_w);
     if (stacked)
-        ImGui::SetCursorScreenPos(ImVec2(pos.x + m.space_2, pos.y + text_h));
+        ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + text_h));
     else
         ImGui::SetCursorScreenPos(ImVec2(pos.x + avail - bw,
                                          pos.y + (row_h - m.button_h) * 0.5f));
     const bool clicked = primary ? ui_primary_button(button, ImVec2(stacked ? text_w : bw, m.button_h))
-                                 : ui_ghost_button(button, ImVec2(stacked ? text_w : bw, m.button_h));
+                                 : ui_secondary_button(button, ImVec2(stacked ? text_w : bw, m.button_h));
     ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + row_h));
     ImGui::Dummy(ImVec2(0.0f, 1.0f));
     return clicked;
@@ -1862,24 +1934,24 @@ static void settings_preview_card(const UiMetrics &m, float width)
     const ImVec2 p1(p0.x + width, p0.y + h);
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const float r = m.radius_lg;
-    dl->AddRectFilled(p0, p1, ui_overlay_u32(0.035f), r);
-    dl->AddRect(p0, p1, ui_with_alpha(ui_border_u32(), 0.85f), r, 0, 1.0f);
-    // A faint accent wash in the corner so the card feels part of the app.
-    dl->AddRectFilledMultiColor(p0, ImVec2(p0.x + width * 0.55f, p1.y),
-                                ui_accent_u32(0.055f), ui_accent_u32(0.0f),
-                                ui_accent_u32(0.0f), ui_accent_u32(0.0f));
+    const bool light = ui_theme_is_light();
+    dl->AddRectFilled(p0, p1, light ? ui_overlay_u32(0.032f) : ui_overlay_u32(0.042f), r);
+    dl->AddRect(p0, p1, ui_with_alpha(ui_border_u32(), light ? 0.70f : 0.85f), r, 0, 1.0f);
+    dl->AddLine(ImVec2(p0.x + r, p0.y + 1.0f), ImVec2(p1.x - r, p0.y + 1.0f),
+                light ? IM_COL32(255, 255, 255, 175) : IM_COL32(255, 255, 255, 20), 1.0f);
     ImGui::Dummy(ImVec2(width, h));
 
     const float pad = m.space_4;
     const float art = std::min(62.0f * m.layout_scale, h - pad * 2.0f);
     const ImVec2 a0(p0.x + pad, p0.y + (h - art) * 0.5f);
     const ImVec2 a1(a0.x + art, a0.y + art);
-    dl->AddRectFilled(a0, a1, ui_accent_u32(0.20f), m.radius_md);
-    dl->AddRectFilledMultiColor(a0, a1, ui_accent_u32(0.55f), ui_accent_u32(0.18f),
-                                ui_accent_u32(0.30f), ui_accent_u32(0.08f));
-    dl->AddRect(a0, a1, ui_accent_u32(0.45f), m.radius_md, 0, 1.0f);
-    ui_draw_icon(dl, UiIcon::Play, ImVec2((a0.x + a1.x) * 0.5f, (a0.y + a1.y) * 0.5f),
-                 22.0f * m.layout_scale, ui_text_u32(), 1.8f);
+    dl->AddRectFilled(ImVec2(a0.x, a0.y + 2.0f * m.layout_scale),
+                      ImVec2(a1.x, a1.y + 2.0f * m.layout_scale),
+                      ui_accent_u32(0.22f), m.radius_md);
+    dl->AddRectFilled(a0, a1, ui_accent_u32(light ? 0.86f : 0.72f), m.radius_md);
+    dl->AddRect(a0, a1, IM_COL32(255, 255, 255, light ? 90 : 52), m.radius_md, 0, 1.0f);
+    ui_draw_icon(dl, UiIcon::Play, ImVec2((a0.x + a1.x) * 0.5f + 1.5f * m.layout_scale, (a0.y + a1.y) * 0.5f),
+                 22.0f * m.layout_scale, ui_col(ui_c().on_accent), 1.8f);
 
     const float text_x = a1.x + m.space_4;
     const float text_right = p1.x - pad;
@@ -3023,6 +3095,23 @@ void draw_settings_panel(AppState &state)
         if (settings_toggle_row("##lyrics_translations", "Line translations",
                                 &state.settings.lyrics_immersive_translations,
                                 "Show the translated (or romanized) meaning of the active line in a card under it. Turn off to keep only the original lyric."))
+            save = true;
+        settings_gap();
+        {
+            static const char *align_modes[] = {"Centered stage", "Editorial left"};
+            const int am = std::max(0, std::min(1, state.settings.lyrics_immersive_align));
+            settings_row_label("Lyrics alignment", align_modes[am],
+                               "Alignment for solo tracks in immersive mode. Multi-singer duets automatically split left and right.");
+            ImGui::SetNextItemWidth(field_w);
+            if (ImGui::Combo("##lyrics_immersive_align",
+                             &state.settings.lyrics_immersive_align,
+                             align_modes, 2))
+                save = true;
+        }
+        settings_gap();
+        if (settings_slider_row("##lyrics_immersive_scale", "Immersive text size",
+                                &state.settings.lyrics_immersive_scale, 0.75f, 1.35f, "%.2fx",
+                                "Scale the typography in full-screen immersive lyrics. Also adjustable live from the top-right immersive toolbar."))
             save = true;
         settings_gap();
         {

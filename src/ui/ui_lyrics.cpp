@@ -196,7 +196,7 @@ void draw_lyrics_loading()
 // Centring and AddText stay on the drawn size, and drawn is never wider than
 // the measured one, so nothing overflows.
 void centered_wrapped_text(const char *text, ImU32 col, float wrap_size = 0.0f,
-                           float max_width = 0.0f)
+                           float max_width = 0.0f, int align = 0)
 {
     ImFont *font = ImGui::GetFont();
     const float font_size = ImGui::GetFontSize();
@@ -206,6 +206,8 @@ void centered_wrapped_text(const char *text, ImU32 col, float wrap_size = 0.0f,
         wrap_w = std::min(wrap_w, max_width);
     if (wrap_w < 1.0f)
         wrap_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float side_pad = (align != 0) ? ui_px(14.0f) : 0.0f;
+    const float inner_w = std::max(1.0f, wrap_w - side_pad * 2.0f);
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImDrawList *dl = ImGui::GetWindowDrawList();
 
@@ -238,7 +240,7 @@ void centered_wrapped_text(const char *text, ImU32 col, float wrap_size = 0.0f,
                 last_space = q;
             const char *cand = q + 1;
             float w = font->CalcTextSizeA(wrap_size, FLT_MAX, 0.0f, line_start, cand).x;
-            if (w > wrap_w)
+            if (w > inner_w)
             {
                 if (last_space && last_space > line_start)
                     line_end = last_space; // break on the last word boundary
@@ -255,7 +257,13 @@ void centered_wrapped_text(const char *text, ImU32 col, float wrap_size = 0.0f,
             line_end = q;
 
         float w = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, line_start, line_end).x;
-        float x = origin.x + (wrap_w - w) * 0.5f;
+        float x = origin.x;
+        if (align < 0)
+            x = origin.x + side_pad;
+        else if (align > 0)
+            x = origin.x + wrap_w - side_pad - w;
+        else
+            x = origin.x + (wrap_w - w) * 0.5f;
         if (x < origin.x)
             x = origin.x;
         dl->AddText(font, font_size, ImVec2(x, y), col, line_start, line_end);
@@ -274,6 +282,188 @@ void centered_wrapped_text(const char *text, ImU32 col, float wrap_size = 0.0f,
     if (h <= 0.0f)
         h = line_h;
     ImGui::Dummy(ImVec2(wrap_w, h));
+}
+
+// Word-by-word renderer for the docked sidebar lyrics panel. Wraps cleanly into
+// rows at `wrap_size` (matching centered_wrapped_text so active lines never
+// re-wrap mid-morph), aligns left/center/right for duets, and sweeps each word
+// from dim to crisp accent with a subtle vocal cadence lift.
+bool draw_sidebar_word_line(const std::vector<LyricWord> &words,
+                            const std::string &full_text,
+                            double tplay, ImVec4 lit_col, ImVec4 dim_col,
+                            float wrap_size, float max_width, int align,
+                            bool motion)
+{
+    if (words.empty())
+        return false;
+    ImFont *font = ImGui::GetFont();
+    const float font_size = ImGui::GetFontSize();
+    const float line_h = ImGui::GetTextLineHeight();
+    float wrap_w = ImGui::GetContentRegionAvail().x;
+    if (max_width > 0.0f)
+        wrap_w = std::min(wrap_w, max_width);
+    if (wrap_w < 1.0f)
+        wrap_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float side_pad = (align != 0) ? ui_px(14.0f) : 0.0f;
+    const float inner_w = std::max(1.0f, wrap_w - side_pad * 2.0f);
+    if (wrap_size <= 0.0f)
+        wrap_size = font_size;
+
+    const bool has_spaces = full_text.find(' ') != std::string::npos;
+    bool provider_encodes_spaces = false;
+    for (const LyricWord &w : words)
+    {
+        if (!w.text.empty() && (w.text.back() == ' ' || w.text.back() == '\t'))
+        {
+            provider_encodes_spaces = true;
+            break;
+        }
+    }
+    const float sp_wrap = font->CalcTextSizeA(wrap_size, FLT_MAX, 0.0f, " ").x;
+    const float sp_draw = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, " ").x;
+
+    std::vector<float> w_wrap(words.size()), adv_wrap(words.size());
+    std::vector<float> w_draw(words.size()), adv_draw(words.size());
+    for (std::size_t i = 0; i < words.size(); ++i)
+    {
+        const std::string &wt = words[i].text;
+        const bool trail_sp = !wt.empty() && (wt.back() == ' ' || wt.back() == '\t');
+        const bool need_sp = !provider_encodes_spaces && !trail_sp &&
+                             i + 1 < words.size() && has_spaces;
+        w_wrap[i] = font->CalcTextSizeA(wrap_size, FLT_MAX, 0.0f, wt.c_str()).x;
+        adv_wrap[i] = w_wrap[i] + (need_sp ? sp_wrap : 0.0f);
+        w_draw[i] = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, wt.c_str()).x;
+        adv_draw[i] = w_draw[i] + (need_sp ? sp_draw : 0.0f);
+    }
+
+    struct Row { std::size_t b, e; float draw_w; };
+    std::vector<Row> rows;
+    std::size_t rb = 0;
+    float rw = 0.0f;
+    for (std::size_t i = 0; i < words.size(); ++i)
+    {
+        if (i > rb && rw + w_wrap[i] > inner_w)
+        {
+            float dw = 0.0f;
+            for (std::size_t k = rb; k < i; ++k)
+                dw += (k + 1 < i) ? adv_draw[k] : w_draw[k];
+            rows.push_back({rb, i, dw});
+            rb = i;
+            rw = adv_wrap[i];
+        }
+        else
+        {
+            rw += adv_wrap[i];
+        }
+    }
+    if (rb < words.size())
+    {
+        float dw = 0.0f;
+        for (std::size_t k = rb; k < words.size(); ++k)
+            dw += (k + 1 < words.size()) ? adv_draw[k] : w_draw[k];
+        rows.push_back({rb, words.size(), dw});
+    }
+    if (rows.empty())
+        return false;
+
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(origin, ImVec2(origin.x + wrap_w, origin.y + 1.0e6f), true);
+
+    const ImU32 lit_u32 = ImGui::ColorConvertFloat4ToU32(lit_col);
+    const ImU32 dim_u32 = ImGui::ColorConvertFloat4ToU32(dim_col);
+    const float lift_max = motion ? ui_px(1.3f) : 0.0f;
+
+    float y = origin.y;
+    for (const Row &row : rows)
+    {
+        float x = origin.x;
+        if (align < 0)
+            x = origin.x + side_pad;
+        else if (align > 0)
+            x = origin.x + wrap_w - side_pad - row.draw_w;
+        else
+            x = origin.x + (wrap_w - row.draw_w) * 0.5f;
+        if (x < origin.x)
+            x = origin.x;
+
+        for (std::size_t wi = row.b; wi < row.e; ++wi)
+        {
+            const LyricWord &w = words[wi];
+            const double ws = w.start_ms / 1000.0;
+            const double we = w.end_ms > w.start_ms ? (w.end_ms / 1000.0) : (ws + 0.35);
+            const bool past = tplay >= we;
+            const bool cur = tplay >= ws && tplay < we;
+            float lift = 0.0f;
+            if (cur)
+            {
+                const float p = std::clamp((float)((tplay - ws) / std::max(0.05, we - ws)), 0.0f, 1.0f);
+                const float eo = 1.0f - (1.0f - p) * (1.0f - p);
+                lift = -lift_max * eo;
+                ImVec4 blend(
+                    dim_col.x + (lit_col.x - dim_col.x) * eo,
+                    dim_col.y + (lit_col.y - dim_col.y) * eo,
+                    dim_col.z + (lit_col.z - dim_col.z) * eo,
+                    dim_col.w + (lit_col.w - dim_col.w) * eo);
+                // Soft whisper halo on the word currently being sung
+                if (lit_col.w > 0.1f)
+                {
+                    const ImU32 halo = ImGui::ColorConvertFloat4ToU32(
+                        ImVec4(lit_col.x, lit_col.y, lit_col.z, lit_col.w * 0.14f));
+                    dl->AddText(font, font_size, ImVec2(x, y + lift - 0.8f), halo, w.text.c_str());
+                    dl->AddText(font, font_size, ImVec2(x, y + lift + 0.8f), halo, w.text.c_str());
+                }
+                dl->AddText(font, font_size, ImVec2(x, y + lift),
+                            ImGui::ColorConvertFloat4ToU32(blend), w.text.c_str());
+            }
+            else if (past)
+            {
+                const float settle = std::clamp((float)((tplay - we) / 0.22), 0.0f, 1.0f);
+                lift = -lift_max * (1.0f - settle * settle);
+                dl->AddText(font, font_size, ImVec2(x, y + lift), lit_u32, w.text.c_str());
+            }
+            else
+            {
+                dl->AddText(font, font_size, ImVec2(x, y), dim_u32, w.text.c_str());
+            }
+            x += adv_draw[wi];
+        }
+        y += line_h;
+    }
+
+    dl->PopClipRect();
+    ImGui::Dummy(ImVec2(wrap_w, std::max(line_h, y - origin.y)));
+    return true;
+}
+
+// Compact instrumental wait indicator (3-dot progress bar) for the sidebar.
+void draw_sidebar_wait_indicator(float progress, float alpha, float max_width)
+{
+    const float h = ui_px(18.0f);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const float cx = origin.x + max_width * 0.5f;
+    const float cy = origin.y + h * 0.5f;
+    const float p = std::clamp(progress, 0.0f, 1.0f);
+    const ImVec4 acc = ui_c().accent_text;
+    const ImVec4 dim = ui_c().text_muted;
+    const float spacing = ui_px(12.0f);
+    const float base_r = ui_px(3.0f);
+    for (int i = 0; i < 3; ++i)
+    {
+        const float seg_start = (float)i / 3.0f;
+        const float seg_fill = std::clamp((p - seg_start) * 3.0f, 0.0f, 1.0f);
+        const float r = base_r * (0.85f + 0.30f * seg_fill);
+        ImVec4 c(
+            dim.x + (acc.x - dim.x) * seg_fill,
+            dim.y + (acc.y - dim.y) * seg_fill,
+            dim.z + (acc.z - dim.z) * seg_fill,
+            (0.28f + 0.67f * seg_fill) * alpha);
+        const float dx = ((float)i - 1.0f) * spacing;
+        dl->AddCircleFilled(ImVec2(cx + dx, cy), r,
+                            ImGui::ColorConvertFloat4ToU32(c), 16);
+    }
+    ImGui::Dummy(ImVec2(max_width, h));
 }
 
 // Per-line eased state. A verse change morphs size/colour/glow from the old
@@ -452,18 +642,33 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             const bool cover_mouse_clicked = ImGui::IsItemClicked();
             ImDrawList *cover_dl = ImGui::GetWindowDrawList();
             const ImVec2 iq(ip.x + art, ip.y + art);
-            cover_dl->AddImage((void *)(intptr_t)ti.id, ip, iq, ImVec2(u0, v0),
-                               ImVec2(u1, v1),
-                               cover_mouse ? IM_COL32(255, 255, 255, 240)
-                                           : IM_COL32(255, 255, 255, 255));
+            const float cover_r = std::max(8.0f, art * 0.055f);
+            // Soft ambient elevation shadow behind the rounded album cover
+            cover_dl->AddRectFilled(
+                ImVec2(ip.x + ui_px(2.0f), ip.y + ui_px(6.0f)),
+                ImVec2(iq.x + ui_px(2.0f), iq.y + ui_px(8.0f)),
+                IM_COL32(0, 0, 0, ui_theme_is_light() ? 32 : 76), cover_r);
+            cover_dl->AddImageRounded((ImTextureID)(intptr_t)ti.id, ip, iq,
+                                      ImVec2(u0, v0), ImVec2(u1, v1),
+                                      cover_mouse ? IM_COL32(255, 255, 255, 238)
+                                                  : IM_COL32(255, 255, 255, 255),
+                                      cover_r);
             cover_dl->AddRect(ip, iq,
-                              cover_mouse ? IM_COL32(255, 255, 255, 70)
-                                          : IM_COL32(255, 255, 255, 28),
-                              4.0f);
+                              cover_mouse ? ui_accent_u32(0.55f)
+                                          : ui_overlay_u32(0.14f),
+                              cover_r, 0, 1.0f);
+            if (cover_mouse)
+            {
+                const ImVec2 cc((ip.x + iq.x) * 0.5f, (ip.y + iq.y) * 0.5f);
+                const float br = ui_px(20.0f);
+                cover_dl->AddCircleFilled(cc, br, IM_COL32(0, 0, 0, 145), 28);
+                ui_draw_icon(cover_dl, UiIcon::Expand, cc, ui_px(16.0f),
+                             IM_COL32(255, 255, 255, 240), 1.7f);
+            }
             // Register after the image so the keyboard focus ring is painted
             // on top of the cover instead of being hidden underneath it.
             const ui_kbd::ItemResult cover_kb =
-                ui_kbd::item_rect(cover_id, cover_min, cover_max, 4.0f);
+                ui_kbd::item_rect(cover_id, cover_min, cover_max, cover_r);
             if (cover_mouse || cover_kb.focused)
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             if (cover_mouse && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
@@ -623,8 +828,10 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         const char *bullet = "\xe2\x97\x8f "; // U+25CF black circle
         std::string stat = std::string(bullet) +
                            (snap->lyrics.synced ? "Synced" : "Not synced (plain text)");
-        ImVec4 stat_col = snap->lyrics.synced ? g_accent_active
-                                              : g_accent_hover;
+        const bool light_mode = ui_theme_is_light();
+        ImVec4 stat_col = snap->lyrics.synced
+                              ? (light_mode ? ui_c().accent_text : g_accent_active)
+                              : (light_mode ? ui_c().accent : g_accent_hover);
         std::string src;
         if (!snap->lyrics.source.empty())
             src = std::string("\xc2\xb7 ") + snap->lyrics.source;
@@ -781,6 +988,37 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             if (lx.synced)
             {
                 active = lyrics_active_line(lx, state, player);
+                const double tplay = lyrics_playback_time(state, player) -
+                                     state.settings.lyrics_offset;
+
+                // Detect multi-singer duet tracks so v1/v2 align cleanly to
+                // opposite edges while solo tracks remain centered.
+                bool has_duet = false;
+                {
+                    std::string first_ag;
+                    for (const auto &rl : lx.rich)
+                    {
+                        if (rl.agent.empty())
+                            continue;
+                        if (first_ag.empty())
+                            first_ag = rl.agent;
+                        else if (rl.agent != first_ag)
+                        {
+                            has_duet = true;
+                            break;
+                        }
+                    }
+                }
+
+                // Compact intro wait indicator before the first lyric line.
+                if (active < 0 && !lx.times.empty() && lx.times[0] >= 2.5 &&
+                    tplay >= 0.0 && tplay < lx.times[0])
+                {
+                    draw_sidebar_wait_indicator((float)(tplay / lx.times[0]),
+                                                alpha * panel_alpha, content_w);
+                    if (state.playing && ui_animations_enabled())
+                        morphing = true;
+                }
 
                 // (Re)size the per-line animation state. A fresh set is snapped
                 // straight to its target so a newly arrived payload never
@@ -806,23 +1044,59 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                 {
                     LineState &ls = g_anim.lines[i];
                     const bool is_active = (i == active);
+                    const bool is_past = (active >= 0 && i < active);
 
                     const float tgt_scale = is_active ? tunable("lyrics.active_scale") : 1.0f;
                     const float tgt_glow = is_active ? 1.0f : 0.0f;
+                    const bool light_mode = ui_theme_is_light();
                     ImVec4 tgt_col;
                     if (is_active)
                     {
-                        tgt_col = ui_c().accent_text;
+                        if (light_mode)
+                        {
+                            // Deepen accent slightly on light paper for crisp >= 5.5:1 legibility
+                            const ImVec4 acc = ui_c().accent_text;
+                            tgt_col = ImVec4(acc.x * 0.78f, acc.y * 0.74f, acc.z * 0.86f, 1.0f);
+                        }
+                        else
+                        {
+                            tgt_col = ui_c().accent_text;
+                        }
                     }
                     else
                     {
                         float dist = (active < 0) ? 0.0f : std::fabs((float)(i - active));
-                        float f = dist / 7.0f;
-                        if (f > 1.0f)
-                            f = 1.0f;
-                        float shade = 0.72f - 0.42f * f;
-                        tgt_col = ImVec4(shade, shade, shade + 0.03f,
-                                         0.30f + 0.70f * (1.0f - f * 0.6f));
+                        float f = std::min(1.0f, dist / 7.0f);
+                        if (light_mode)
+                        {
+                            const ImVec4 base = ui_c().text_dim;
+                            const ImVec4 acc = ui_c().accent_text;
+                            const float a = (is_past ? 0.68f : 0.76f) * (1.0f - f * 0.56f);
+                            if (is_past)
+                                tgt_col = ImVec4(base.x * 0.74f + acc.x * 0.26f,
+                                                 base.y * 0.74f + acc.y * 0.26f,
+                                                 base.z * 0.74f + acc.z * 0.26f, a);
+                            else
+                                tgt_col = ImVec4(base.x, base.y, base.z, a);
+                        }
+                        else if (is_past)
+                        {
+                            // Already-sung lines retain a whisper of accent tint
+                            // so the sidebar reads like a live transcript.
+                            const ImVec4 acc = ui_c().accent_text;
+                            const float shade = 0.68f - 0.36f * f;
+                            tgt_col = ImVec4(
+                                shade * 0.72f + acc.x * 0.28f,
+                                shade * 0.72f + acc.y * 0.28f,
+                                (shade + 0.03f) * 0.72f + acc.z * 0.28f,
+                                0.28f + 0.56f * (1.0f - f * 0.65f));
+                        }
+                        else
+                        {
+                            float shade = 0.74f - 0.40f * f;
+                            tgt_col = ImVec4(shade, shade, shade + 0.03f,
+                                             0.32f + 0.68f * (1.0f - f * 0.6f));
+                        }
                     }
 
                     ls.scale += (tgt_scale - ls.scale) * ease;
@@ -840,21 +1114,100 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                     ImVec4 col = ls.col;
                     col.w *= alpha * panel_alpha;
 
+                    int align = 0;
+                    if (has_duet && i < (int)lx.rich.size())
+                    {
+                        const std::string &ag = lx.rich[(std::size_t)i].agent;
+                        if (ag == "v1")
+                            align = -1;
+                        else if (ag == "v2" || ag == "v2000" || (!ag.empty() && ag[0] == 'o'))
+                            align = 1;
+                    }
+
+                    const ImVec2 block_screen_min = ImGui::GetCursorScreenPos();
                     float top_y = ImGui::GetCursorPosY();
                     std::string lyric_line = lx.lines[i];
-                    const std::vector<std::string> halves =
-                        split_lyric_display(lyric_line);
-                    if (halves.size() == 2)
-                        lyric_line = halves[0] + "\n" + halves[1];
-                    // ImGui rounds font sizes to whole pixels, so animating
-                    // the scale only ever walks the ~10 sizes between 28 and
-                    // 37 px (packed incrementally by the GL3 backend) while
-                    // colour, glow and the layout ease continuously.
+                    const bool has_words =
+                        i < (int)lx.rich.size() && !lx.rich[(std::size_t)i].words.empty();
+                    if (!has_words)
+                    {
+                        const std::vector<std::string> halves =
+                            split_lyric_display(lyric_line);
+                        if (halves.size() == 2)
+                            lyric_line = halves[0] + "\n" + halves[1];
+                    }
+
                     ImGui::PushFont(nullptr, font_base * ls.scale);
-                    centered_wrapped_text(lyric_line.c_str(),
-                                          ImGui::ColorConvertFloat4ToU32(col),
-                                          wrap_size, content_w);
+                    bool drew_word_sync = false;
+                    if (is_active && has_words)
+                    {
+                        ImVec4 dim_w = ui_c().text_dim;
+                        dim_w.w = col.w * 0.58f;
+                        drew_word_sync = draw_sidebar_word_line(
+                            lx.rich[(std::size_t)i].words, lx.lines[i], tplay,
+                            col, dim_w, wrap_size, content_w, align,
+                            ui_animations_enabled());
+                        if (drew_word_sync && state.playing && ui_animations_enabled())
+                            morphing = true;
+                    }
+                    if (!drew_word_sync)
+                    {
+                        centered_wrapped_text(lyric_line.c_str(),
+                                              ImGui::ColorConvertFloat4ToU32(col),
+                                              wrap_size, content_w, align);
+                    }
                     ImGui::PopFont();
+                    ImVec2 item_rmin = ImGui::GetItemRectMin();
+                    ImVec2 item_rmax = ImGui::GetItemRectMax();
+
+                    // Echo / background vocal directly below its parent line.
+                    if (i < (int)lx.rich.size() && !lx.rich[(std::size_t)i].bg_text.empty())
+                    {
+                        const RichLyricLine &rl = lx.rich[(std::size_t)i];
+                        const float bg_scale = ls.scale * 0.78f;
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - item_sp_y + ui_px(2.0f));
+                        ImGui::PushFont(nullptr, font_base * bg_scale);
+                        ImVec4 bg_col = col;
+                        bg_col.w *= is_active ? 0.86f : 0.62f;
+                        bool drew_bg_w = false;
+                        if (is_active && !rl.bg_words.empty())
+                        {
+                            ImVec4 bg_dim = ui_c().text_dim;
+                            bg_dim.w = bg_col.w * 0.55f;
+                            drew_bg_w = draw_sidebar_word_line(
+                                rl.bg_words, rl.bg_text, tplay, bg_col, bg_dim,
+                                wrap_size * 0.78f, content_w, align,
+                                ui_animations_enabled());
+                            if (drew_bg_w && state.playing && ui_animations_enabled())
+                                morphing = true;
+                        }
+                        if (!drew_bg_w)
+                        {
+                            centered_wrapped_text(rl.bg_text.c_str(),
+                                                  ImGui::ColorConvertFloat4ToU32(bg_col),
+                                                  wrap_size * 0.78f, content_w, align);
+                        }
+                        ImGui::PopFont();
+                        ImVec2 bg_rmax = ImGui::GetItemRectMax();
+                        item_rmax.y = std::max(item_rmax.y, bg_rmax.y);
+                    }
+
+                    // Architectural accent bar on the leading edge of the
+                    // active line (fades cleanly with ls.glow).
+                    if (ls.glow > 0.04f)
+                    {
+                        const float bar_w = ui_px(2.5f);
+                        const float bar_x = (align > 0)
+                                                ? (block_screen_min.x + content_w - bar_w - ui_px(1.0f))
+                                                : (block_screen_min.x + ui_px(1.0f));
+                        ImVec4 bar_c = ui_c().accent_text;
+                        bar_c.w = 0.75f * ls.glow * alpha * panel_alpha;
+                        ImGui::GetWindowDrawList()->AddRectFilled(
+                            ImVec2(bar_x, item_rmin.y + ui_px(3.0f)),
+                            ImVec2(bar_x + bar_w, item_rmax.y - ui_px(3.0f)),
+                            ImGui::ColorConvertFloat4ToU32(bar_c), bar_w * 0.5f);
+                    }
+
                     float centre = (top_y + ImGui::GetCursorPosY() - item_sp_y) * 0.5f;
 
                     centre_sum += ls.glow;
@@ -867,7 +1220,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                     const ImGuiID line_id = ImGui::GetID("##lyric_line");
                     ImGui::PopID();
                     const ui_kbd::ItemResult line_kb = ui_kbd::item_rect(
-                        line_id, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), 4.0f);
+                        line_id, item_rmin, item_rmax, 4.0f);
                     if (line_kb.scrolled)
                     {
                         lyric_focus_scrolled = true;
@@ -879,20 +1232,56 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                         seek_requested = true;
                     }
 
-                    // Click a line to seek to its timestamp; hover feedback + hand.
-                    if (lx.synced && i < (int)lx.times.size() && ImGui::IsItemHovered())
+                    // Click a line to seek to its timestamp; soft tonal hover +
+                    // compact timestamp tag.
+                    const ImVec2 mp_side = io.MousePos;
+                    const bool over_line =
+                        ImGui::IsWindowHovered() &&
+                        mp_side.x >= item_rmin.x && mp_side.x <= item_rmax.x &&
+                        mp_side.y >= item_rmin.y && mp_side.y <= item_rmax.y;
+                    if (lx.synced && i < (int)lx.times.size() && over_line)
                     {
-                        ImVec2 rmin = ImGui::GetItemRectMin();
-                        ImVec2 rmax = ImGui::GetItemRectMax();
-                        ImGui::GetWindowDrawList()->AddRectFilled(
-                            ImVec2(rmin.x - ui_px(4.0f), rmin.y - ui_px(2.0f)),
-                            ImVec2(rmax.x + ui_px(4.0f), rmax.y + ui_px(2.0f)),
-                            IM_COL32(255, 255, 255, 16), 4.0f);
+                        ImDrawList *sdl = ImGui::GetWindowDrawList();
+                        sdl->AddRectFilled(
+                            ImVec2(item_rmin.x + ui_px(2.0f), item_rmin.y - ui_px(3.0f)),
+                            ImVec2(item_rmax.x - ui_px(2.0f), item_rmax.y + ui_px(3.0f)),
+                            ui_overlay_u32(0.055f), ui_px(8.0f));
+                        const int tsec = std::max(0, lx.times[i]);
+                        char ts_buf[16];
+                        std::snprintf(ts_buf, sizeof(ts_buf), "%d:%02d", tsec / 60, tsec % 60);
+                        const std::string ts(ts_buf);
+                        const float ts_sz = ui_px(10.5f);
+                        const float ts_w = g_ui_fonts.medium->CalcTextSizeA(ts_sz, FLT_MAX, 0.0f, ts.c_str()).x;
+                        sdl->AddText(g_ui_fonts.medium, ts_sz,
+                                     ImVec2(item_rmax.x - ts_w - ui_px(6.0f),
+                                            item_rmin.y + ui_px(1.0f)),
+                                     ui_with_alpha(ui_accent_text_u32(), 0.72f * alpha * panel_alpha),
+                                     ts.c_str());
                         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                        if (ImGui::IsItemClicked())
+                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
                         {
                             seek_pos = (double)lx.times[i] + (double)state.settings.lyrics_offset;
                             seek_requested = true;
+                        }
+                    }
+
+                    // Compact instrumental wait indicator during >= 4.0 s gaps
+                    // between the active line's end and the next line's start.
+                    if (is_active && i + 1 < (int)lx.lines.size() &&
+                        i + 1 < (int)lx.times.size())
+                    {
+                        double end_s = -1.0;
+                        if (i < (int)lx.rich.size() && lx.rich[(std::size_t)i].end_ms > 0)
+                            end_s = lx.rich[(std::size_t)i].end_ms / 1000.0;
+                        const double next_s = lx.times[i + 1];
+                        if (end_s > 0.0 && next_s - end_s >= 4.0 &&
+                            tplay >= end_s + 0.35 && tplay < next_s)
+                        {
+                            const float gp = (float)((tplay - (end_s + 0.35)) /
+                                                     std::max(0.5, next_s - (end_s + 0.35)));
+                            draw_sidebar_wait_indicator(gp, alpha * panel_alpha, content_w);
+                            if (state.playing && ui_animations_enabled())
+                                morphing = true;
                         }
                     }
                 }
