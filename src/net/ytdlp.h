@@ -54,6 +54,9 @@ struct RichLyricLine
     std::vector<LyricWord> words;
     std::string translation;
     std::string romanization;
+    std::string agent;
+    std::string bg_text;
+    std::vector<LyricWord> bg_words;
 };
 
 struct Lyrics

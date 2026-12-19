@@ -247,6 +247,13 @@ struct Settings
     // immersive lyrics view. Off keeps only the original lyric; the docked
     // panel is unaffected.
     bool lyrics_immersive_translations = true;
+    // Immersive-lyrics solo alignment: 0 = Centered stage, 1 = Editorial left.
+    // Multi-singer duet tracks automatically use Left/Right split alignment.
+    int lyrics_immersive_align = 0;
+    // Immersive-lyrics font size multiplier (0.75 .. 1.35).
+    float lyrics_immersive_scale = 1.0f;
+    // Immersive-lyrics Zen/Focus mode (hides cover column, expands lyrics full-width).
+    bool lyrics_immersive_zen = false;
     // Target language code for lyric translations ("en", "ro", ...). Unison
     // auto-detects the source; this is what it translates *to*.
     std::string lyrics_translation_language = "en";
@@ -449,6 +456,9 @@ struct Settings
                lyrics_offset == o.lyrics_offset &&
                lyrics_effect_style == o.lyrics_effect_style &&
                lyrics_immersive_translations == o.lyrics_immersive_translations &&
+               lyrics_immersive_align == o.lyrics_immersive_align &&
+               lyrics_immersive_scale == o.lyrics_immersive_scale &&
+               lyrics_immersive_zen == o.lyrics_immersive_zen &&
                lyrics_translation_language == o.lyrics_translation_language &&
                lyrics_panel_width == o.lyrics_panel_width && ui_scale == o.ui_scale &&
                ui_text_scale == o.ui_text_scale &&

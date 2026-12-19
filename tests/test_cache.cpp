@@ -148,13 +148,13 @@ int main()
     check(cached.lines.size() == 1, "stale cache is still a fallback");
 
     write_file(lyrics / "english.json",
-               "{\"version\":6,\"synced\":true,\"translation_state\":\"not_needed\","
+               "{\"version\":7,\"synced\":true,\"translation_state\":\"not_needed\","
                "\"lines\":[{\"t\":1,\"text\":\"Hello\"}]}");
     check(load_lyrics_cache("english", cached), "English lyrics cache is fresh");
     check(cached.translation_state == "not_needed", "translation state parsed");
 
     write_file(lyrics / "failed.json",
-               "{\"version\":6,\"synced\":true,\"translation_state\":\"failed\","
+               "{\"version\":7,\"synced\":true,\"translation_state\":\"failed\","
                "\"lines\":[{\"t\":1,\"text\":\"Salut\"}]}");
     check(!load_lyrics_cache("failed", cached), "failed translation is refetched");
 

@@ -2400,15 +2400,239 @@ struct RawLyricLine
     std::vector<UWord> words;
     std::string translation;
     std::string romanization;
+    std::string agent;
+    std::string bg_text;
+    std::vector<UWord> bg_words;
 };
+
+static std::string lower_ascii_copy(const std::string &s)
+{
+    std::string out = s;
+    for (char &c : out)
+        c = (char)std::tolower((unsigned char)c);
+    return out;
+}
+
+static std::string primary_artist_name(const std::string &artist)
+{
+    std::string out = trim(artist);
+    for (const char *sep : {" feat.", " ft.", " featuring ", ",", "&", "•"})
+    {
+        const std::size_t p = lower_ascii_copy(out).find(sep);
+        if (p != std::string::npos)
+            out = trim(out.substr(0, p));
+    }
+    return out;
+}
+
+static double lyric_title_artist_score(const std::string &cand_title,
+                                       const std::string &cand_artist,
+                                       const std::string &want_title,
+                                       const std::string &want_artist)
+{
+    const std::string ct = lower_ascii_copy(trim(cand_title));
+    const std::string ca = lower_ascii_copy(trim(cand_artist));
+    const std::string wt = lower_ascii_copy(trim(want_title));
+    const std::string wa = lower_ascii_copy(primary_artist_name(want_artist));
+    double score = 0.0;
+    if (!wt.empty())
+    {
+        if (ct == wt)
+            score += 60.0;
+        else if (ct.find(wt) != std::string::npos || wt.find(ct) != std::string::npos)
+            score += 35.0;
+        else
+            score -= 50.0;
+    }
+    if (!wa.empty())
+    {
+        if (ca == wa || ca.find(wa) != std::string::npos || wa.find(ca) != std::string::npos)
+            score += 40.0;
+        else if (!ca.empty())
+            score -= 70.0;
+    }
+    return score;
+}
+
+static void strip_agent_prefix(RawLyricLine &line)
+{
+    const std::string low = lower_ascii_copy(trim(line.text));
+    if (low.rfind("v1:", 0) == 0 || low.rfind("v2:", 0) == 0)
+    {
+        if (line.agent.empty())
+            line.agent = low.substr(0, 2);
+        const std::size_t colon = line.text.find(':');
+        if (colon != std::string::npos)
+            line.text = trim(line.text.substr(colon + 1));
+    }
+}
+
+static void split_parenthesized_bg(RawLyricLine &line)
+{
+    if (!line.bg_text.empty() || line.text.empty())
+        return;
+    const std::size_t open = line.text.rfind('(');
+    const std::size_t close = line.text.rfind(')');
+    if (open == std::string::npos || close == std::string::npos || close <= open + 1)
+        return;
+    if (close + 1 < line.text.size() && !std::isspace((unsigned char)line.text[close + 1]))
+        return;
+    const std::string inside = trim(line.text.substr(open + 1, close - open - 1));
+    const std::string before = trim(line.text.substr(0, open));
+    if (inside.empty() || before.empty())
+        return;
+    line.bg_text = inside;
+    line.text = before;
+}
+
+static void normalize_single_agent(std::vector<RawLyricLine> &lines)
+{
+    std::vector<std::string> distinct;
+    for (const RawLyricLine &l : lines)
+    {
+        if (l.agent.empty())
+            continue;
+        if (std::find(distinct.begin(), distinct.end(), l.agent) == distinct.end())
+            distinct.push_back(l.agent);
+    }
+    if (distinct.size() <= 1)
+    {
+        for (RawLyricLine &l : lines)
+            l.agent.clear();
+    }
+}
+
+static void parse_ttml_spans(const std::string &body, std::size_t start, std::size_t end,
+                             std::vector<UWord> &main_words, std::vector<UWord> &bg_words,
+                             std::string &main_text, std::string &bg_text,
+                             bool in_bg, int depth)
+{
+    if (depth > 64 || start >= end)
+        return;
+    std::size_t pos = start;
+    while (pos < end)
+    {
+        const std::size_t sp = body.find("<span", pos);
+        if (sp == std::string::npos || sp >= end)
+        {
+            const std::string chunk = xml_unescape(strip_xml(body.substr(pos, end - pos)));
+            if (in_bg)
+                bg_text += chunk;
+            else
+                main_text += chunk;
+            break;
+        }
+        if (sp > pos)
+        {
+            const std::string chunk = xml_unescape(strip_xml(body.substr(pos, sp - pos)));
+            if (in_bg)
+                bg_text += chunk;
+            else
+                main_text += chunk;
+        }
+        const std::size_t se = body.find('>', sp);
+        if (se == std::string::npos || se >= end)
+            break;
+        const std::string stag = body.substr(sp, se - sp + 1);
+        // Find matching </span> accounting for nested <span>
+        int nest = 1;
+        std::size_t scan = se + 1;
+        std::size_t sclose = std::string::npos;
+        while (scan < end && nest > 0)
+        {
+            const std::size_t next_open = body.find("<span", scan);
+            const std::size_t next_close = body.find("</span>", scan);
+            if (next_close == std::string::npos || next_close >= end)
+                break;
+            if (next_open != std::string::npos && next_open < next_close)
+            {
+                ++nest;
+                scan = next_open + 5;
+            }
+            else
+            {
+                --nest;
+                if (nest == 0)
+                    sclose = next_close;
+                scan = next_close + 7;
+            }
+        }
+        if (sclose == std::string::npos)
+            break;
+        const std::string role = lower_ascii_copy(attr_value(stag, "ttm:role"));
+        const bool child_bg = in_bg || role == "x-bg";
+        const std::string begin_attr = attr_value(stag, "begin");
+        const std::string end_attr = attr_value(stag, "end");
+        if (!begin_attr.empty())
+        {
+            const std::string inner = xml_unescape(strip_xml(body.substr(se + 1, sclose - se - 1)));
+            if (!inner.empty())
+            {
+                UWord w;
+                w.start_ms = ttml_time_ms(begin_attr);
+                w.end_ms = ttml_time_ms(end_attr);
+                w.text = inner;
+                const std::size_t after = body.find('<', sclose + 7);
+                const std::size_t gap_end = (after == std::string::npos || after > end) ? end : after;
+                if (gap_end > sclose + 7 &&
+                    body.substr(sclose + 7, gap_end - (sclose + 7)).find_first_of(" \t\n\r") != std::string::npos)
+                    w.text += " ";
+                if (child_bg)
+                    bg_words.push_back(w);
+                else
+                    main_words.push_back(w);
+            }
+            const std::string raw_txt = xml_unescape(strip_xml(body.substr(se + 1, sclose - se - 1)));
+            if (child_bg)
+                bg_text += raw_txt;
+            else
+                main_text += raw_txt;
+        }
+        else
+        {
+            parse_ttml_spans(body, se + 1, sclose, main_words, bg_words, main_text, bg_text, child_bg, depth + 1);
+        }
+        pos = sclose + 7;
+    }
+}
 
 std::vector<RawLyricLine> parse_ttml(const std::string &xml)
 {
     std::vector<RawLyricLine> out;
+    // Map <ttm:agent xml:id="..." type="group|person"> -> normalized agent id
+    std::vector<std::pair<std::string, std::string>> agent_map;
+    std::size_t ap = 0;
+    while ((ap = xml.find("<ttm:agent", ap)) != std::string::npos)
+    {
+        const std::size_t ae = xml.find('>', ap);
+        if (ae == std::string::npos)
+            break;
+        const std::string atag = xml.substr(ap, ae - ap + 1);
+        const std::string aid = attr_value(atag, "xml:id");
+        const std::string atype = lower_ascii_copy(attr_value(atag, "type"));
+        if (!aid.empty())
+            agent_map.push_back({aid, atype == "group" ? "v1000" : aid});
+        ap = ae + 1;
+    }
+    auto map_agent = [&](const std::string &raw) -> std::string {
+        if (raw.empty())
+            return {};
+        for (const auto &kv : agent_map)
+            if (kv.first == raw)
+                return kv.second;
+        return raw;
+    };
+
+    std::string body_agent;
+    if (const std::size_t bp = xml.find("<body"); bp != std::string::npos)
+    {
+        if (const std::size_t be = xml.find('>', bp); be != std::string::npos)
+            body_agent = map_agent(attr_value(xml.substr(bp, be - bp + 1), "ttm:agent"));
+    }
+
     std::size_t pos = 0;
     while ((pos = xml.find("<p", pos)) != std::string::npos)
     {
-        // Do not mistake <parameter> or <person> for a lyric paragraph.
         if (pos + 2 < xml.size() && xml[pos + 2] != ' ' && xml[pos + 2] != '>' &&
             xml[pos + 2] != '\n' && xml[pos + 2] != '\r' && xml[pos + 2] != '\t')
         {
@@ -2426,53 +2650,41 @@ std::vector<RawLyricLine> parse_ttml(const std::string &xml)
         RawLyricLine line;
         line.start_ms = ttml_time_ms(attr_value(tag, "begin"));
         line.end_ms = ttml_time_ms(attr_value(tag, "end"));
-        std::size_t sp = 0;
-        while ((sp = body.find("<span", sp)) != std::string::npos)
-        {
-            const std::size_t se = body.find('>', sp);
-            if (se == std::string::npos)
-                break;
-            const std::string stag = body.substr(sp, se - sp + 1);
-            const std::size_t sclose = body.find("</span>", se + 1);
-            if (sclose == std::string::npos)
-                break;
-            const std::string inner = xml_unescape(body.substr(se + 1, sclose - se - 1));
-            UWord w;
-            w.start_ms = ttml_time_ms(attr_value(stag, "begin"));
-            w.end_ms = ttml_time_ms(attr_value(stag, "end"));
-            w.text = inner;
-            if (!w.text.empty())
-            {
-                // Preserve the inter-word space TTML leaves between spans.
-                const std::size_t after = body.find('<', sclose + 7);
-                const std::string gap = body.substr(sclose + 7,
-                                                    after == std::string::npos
-                                                        ? body.size() - (sclose + 7)
-                                                        : after - (sclose + 7));
-                if (gap.find_first_of(" \t\n\r") != std::string::npos)
-                    w.text += " ";
-                line.words.push_back(std::move(w));
-            }
-            sp = sclose + 7;
-        }
-        line.text = trim(strip_xml(body));
+        std::string p_agent = map_agent(attr_value(tag, "ttm:agent"));
+        if (p_agent.empty())
+            p_agent = body_agent;
+        line.agent = p_agent;
+
+        std::string main_text, bg_text;
+        parse_ttml_spans(body, 0, body.size(), line.words, line.bg_words, main_text, bg_text, false, 0);
+        line.text = trim(main_text);
+        line.bg_text = trim(bg_text);
         if (line.text.empty() && !line.words.empty())
         {
             for (const UWord &w : line.words)
                 line.text += w.text;
             line.text = trim(line.text);
         }
+        if (line.bg_text.empty() && !line.bg_words.empty())
+        {
+            for (const UWord &w : line.bg_words)
+                line.bg_text += w.text;
+            line.bg_text = trim(line.bg_text);
+        }
         if (line.start_ms == 0 && !line.words.empty())
             line.start_ms = line.words.front().start_ms;
         if (line.end_ms == 0 && !line.words.empty())
             line.end_ms = line.words.back().end_ms;
-        if (!line.text.empty() || !line.words.empty())
+        strip_agent_prefix(line);
+        split_parenthesized_bg(line);
+        if (!line.text.empty() || !line.words.empty() || !line.bg_text.empty())
             out.push_back(std::move(line));
         pos = close + 4;
     }
     for (std::size_t i = 0; i + 1 < out.size(); ++i)
         if (out[i].end_ms <= out[i].start_ms)
             out[i].end_ms = out[i + 1].start_ms;
+    normalize_single_agent(out);
     return out;
 }
 
@@ -2525,9 +2737,9 @@ std::vector<RawLyricLine> parse_rich_lrc(const std::string &lrc)
                                    .c_str());
             }
             const std::size_t next = text.find('<', wc + 1);
-            std::string word = text.substr(wc + 1, next == std::string::npos
-                                                     ? std::string::npos
-                                                     : next - wc - 1);
+            std::string word = xml_unescape(text.substr(wc + 1, next == std::string::npos
+                                                                     ? std::string::npos
+                                                                     : next - wc - 1));
             line.words.push_back({wm * 60000 + ws * 1000, 0, word});
             wp = wc + 1;
             if (next == std::string::npos)
@@ -2541,7 +2753,7 @@ std::vector<RawLyricLine> parse_rich_lrc(const std::string &lrc)
                                            : line.start_ms + 4000;
         }
         if (line.words.empty())
-            line.text = trim(text);
+            line.text = trim(xml_unescape(text));
         else
         {
             for (const UWord &w : line.words)
@@ -2549,12 +2761,15 @@ std::vector<RawLyricLine> parse_rich_lrc(const std::string &lrc)
             line.text = trim(line.text);
             line.start_ms = line.words.front().start_ms;
         }
-        if (!line.text.empty())
+        strip_agent_prefix(line);
+        split_parenthesized_bg(line);
+        if (!line.text.empty() || !line.bg_text.empty())
             out.push_back(std::move(line));
     }
     for (std::size_t i = 0; i + 1 < out.size(); ++i)
         if (out[i].end_ms <= out[i].start_ms)
             out[i].end_ms = out[i + 1].start_ms;
+    normalize_single_agent(out);
     return out;
 }
 
@@ -2817,7 +3032,7 @@ std::string translate_payload(const std::string &payload,
             translation_state = applied ? "done" : "not_needed";
     }
 
-    std::string out = "{\"version\":2,\"synced\":";
+    std::string out = "{\"version\":7,\"synced\":";
     out += root.boolean("synced") ? "true" : "false";
     out += ",\"source\":\"" + escape(root.str("source")) + "\",\"language\":\"" +
            escape(language) + "\",\"translation_state\":\"" +
@@ -2870,9 +3085,9 @@ std::string unison_lyrics(const std::string &video_id, const std::string &title,
         return {};
     const std::string language = data.str("language");
     std::vector<RawLyricLine> lines;
-    if (format == "ttml")
+    if (format == "ttml" || raw.find("<tt") != std::string::npos)
         lines = parse_ttml(raw);
-    else if (format == "lrc")
+    else if (format == "lrc" || raw.find('[') != std::string::npos)
         lines = parse_rich_lrc(raw);
     else
     {
@@ -2902,7 +3117,7 @@ std::string unison_lyrics(const std::string &video_id, const std::string &title,
         else
             translation_state = applied ? "done" : "not_needed";
     }
-    std::string out = "{\"version\":2,\"synced\":";
+    std::string out = "{\"version\":7,\"synced\":";
     out += synced ? "true" : "false";
     out += ",\"source\":\"Unison\",\"language\":\"" + escape(language) +
            "\",\"translation_state\":\"" + escape(translation_state) +
@@ -2916,6 +3131,10 @@ std::string unison_lyrics(const std::string &video_id, const std::string &title,
         if (l.end_ms > 0)
             out += ",\"end\":" + std::to_string(l.end_ms / 1000);
         out += ",\"text\":\"" + escape(l.text) + "\"";
+        if (!l.agent.empty())
+            out += ",\"agent\":\"" + escape(l.agent) + "\"";
+        if (!l.bg_text.empty())
+            out += ",\"bg_text\":\"" + escape(l.bg_text) + "\"";
         if (!l.translation.empty())
             out += ",\"translation\":\"" + escape(l.translation) + "\"";
         if (!l.romanization.empty())
@@ -2933,10 +3152,305 @@ std::string unison_lyrics(const std::string &video_id, const std::string &title,
             }
             out += "]";
         }
+        if (!l.bg_words.empty())
+        {
+            out += ",\"bg_words\":[";
+            for (std::size_t w = 0; w < l.bg_words.size(); ++w)
+            {
+                if (w)
+                    out += ",";
+                out += "{\"s\":" + std::to_string(l.bg_words[w].start_ms) + ",\"e\":" +
+                       std::to_string(l.bg_words[w].end_ms) + ",\"text\":\"" +
+                       escape(l.bg_words[w].text) + "\"}";
+            }
+            out += "]";
+        }
         out += "}";
     }
     out += "]}";
     return out;
+}
+
+static std::string serialize_raw_lyrics(const std::vector<RawLyricLine> &lines,
+                                      const std::string &source, bool synced)
+{
+    std::string out = "{\"version\":7,\"synced\":";
+    out += synced ? "true" : "false";
+    out += ",\"source\":\"" + escape(source) + "\",\"lines\":[";
+    for (std::size_t i = 0; i < lines.size(); ++i)
+    {
+        if (i)
+            out += ",";
+        const RawLyricLine &l = lines[i];
+        out += "{\"t\":" + std::to_string(l.start_ms / 1000);
+        if (l.end_ms > 0)
+            out += ",\"end\":" + std::to_string(l.end_ms / 1000);
+        out += ",\"text\":\"" + escape(l.text) + "\"";
+        if (!l.agent.empty())
+            out += ",\"agent\":\"" + escape(l.agent) + "\"";
+        if (!l.bg_text.empty())
+            out += ",\"bg_text\":\"" + escape(l.bg_text) + "\"";
+        if (!l.words.empty())
+        {
+            out += ",\"words\":[";
+            for (std::size_t w = 0; w < l.words.size(); ++w)
+            {
+                if (w)
+                    out += ",";
+                out += "{\"s\":" + std::to_string(l.words[w].start_ms) + ",\"e\":" +
+                       std::to_string(l.words[w].end_ms) + ",\"text\":\"" +
+                       escape(l.words[w].text) + "\"}";
+            }
+            out += "]";
+        }
+        if (!l.bg_words.empty())
+        {
+            out += ",\"bg_words\":[";
+            for (std::size_t w = 0; w < l.bg_words.size(); ++w)
+            {
+                if (w)
+                    out += ",";
+                out += "{\"s\":" + std::to_string(l.bg_words[w].start_ms) + ",\"e\":" +
+                       std::to_string(l.bg_words[w].end_ms) + ",\"text\":\"" +
+                       escape(l.bg_words[w].text) + "\"}";
+            }
+            out += "]";
+        }
+        out += "}";
+    }
+    out += "]}";
+    return out;
+}
+
+static bool is_valid_lrc_red_url(const std::string &u)
+{
+    if (u.empty())
+        return false;
+    for (unsigned char c : u)
+        if (c < 0x20 || c == 0x7f)
+            return false;
+    if (u[0] == '/' && (u.size() == 1 || u[1] != '/'))
+        return true;
+    if (u.rfind("https://", 0) != 0)
+        return false;
+    const std::size_t host_start = 8;
+    const std::size_t slash = u.find('/', host_start);
+    const std::string auth = u.substr(host_start, slash == std::string::npos ? std::string::npos : slash - host_start);
+    if (auth.empty() || auth.find('@') != std::string::npos)
+        return false;
+    const std::size_t colon = auth.find(':');
+    const std::string host = lower_ascii_copy(auth.substr(0, colon));
+    return host == "lrc.red" || (host.size() > 8 && host.rfind(".lrc.red") == host.size() - 8);
+}
+
+static std::string lrc_red_lyrics(const std::string &title, const std::string &artist, int duration)
+{
+    const std::string ct = clean_song_title(title);
+    if (ct.empty() || artist.empty())
+        return {};
+    std::string url = "https://lrc.red/api/lyrics?title=" + url_encode(ct) +
+                      "&artist=" + url_encode(primary_artist_name(artist));
+    if (duration > 0)
+        url += "&duration=" + std::to_string(duration);
+    const std::string body = get_text(url);
+    if (body.empty())
+        return {};
+    jsonv::Value root;
+    std::string parse_error;
+    if (!jsonv::Value::parse(body, root, parse_error) || !root.is_object())
+        return {};
+    const std::string lrc_url = root.str("lyricsUrl");
+    if (!is_valid_lrc_red_url(lrc_url))
+        return {};
+    const std::string full = lrc_url[0] == '/' ? ("https://lrc.red" + lrc_url) : lrc_url;
+    const std::string raw = get_text(full);
+    if (raw.empty())
+        return {};
+    if (raw.find("<tt") != std::string::npos)
+    {
+        auto lines = parse_ttml(raw);
+        if (!lines.empty())
+        {
+            bool has_sync = std::any_of(lines.begin(), lines.end(), [](const RawLyricLine &l) { return l.start_ms > 0; });
+            return serialize_raw_lyrics(lines, "lrc.red", has_sync);
+        }
+    }
+    auto lines = parse_rich_lrc(raw);
+    if (!lines.empty())
+    {
+        bool has_sync = std::any_of(lines.begin(), lines.end(), [](const RawLyricLine &l) { return l.start_ms > 0; });
+        return serialize_raw_lyrics(lines, "lrc.red", has_sync);
+    }
+    return {};
+}
+
+static std::string lrclib_strict(const std::string &title, const std::string &artist, int duration)
+{
+    const std::string ct = clean_song_title(title);
+    const std::string pa = primary_artist_name(artist);
+    if (ct.empty())
+        return {};
+
+    auto eval_hit = [&](const jsonv::Value &hit, double &score_out) -> std::string {
+        if (!hit.is_object() || hit.boolean("instrumental"))
+            return {};
+        const int hdur = (int)hit["duration"].as_int();
+        if (duration > 0 && hdur > 0 && std::abs(hdur - duration) > 12)
+            return {};
+        const double ta = lyric_title_artist_score(hit.str("trackName"), hit.str("artistName"), ct, pa);
+        if (ta < 0.0)
+            return {};
+        score_out = ta + (duration > 0 && hdur > 0 ? std::max(0.0, 20.0 - std::abs(hdur - duration)) : 0.0);
+        const std::string synced = hit.str("syncedLyrics");
+        if (!synced.empty())
+        {
+            auto lines = parse_rich_lrc(synced);
+            if (!lines.empty())
+                return serialize_raw_lyrics(lines, "LRCLIB", true);
+        }
+        const std::string plain = hit.str("plainLyrics");
+        if (!plain.empty())
+            return lrc_payload(plain, "LRCLIB");
+        return {};
+    };
+
+    if (!pa.empty())
+    {
+        std::string get_url = "https://lrclib.net/api/get?artist_name=" + url_encode(pa) +
+                              "&track_name=" + url_encode(ct);
+        if (duration > 0)
+            get_url += "&duration=" + std::to_string(duration);
+        const std::string body = get_text(get_url);
+        jsonv::Value root;
+        std::string err;
+        double sc = 0;
+        if (!body.empty() && jsonv::Value::parse(body, root, err))
+        {
+            std::string p = eval_hit(root, sc);
+            if (!p.empty())
+                return p;
+        }
+    }
+
+    const std::string search_url = !pa.empty()
+        ? ("https://lrclib.net/api/search?artist_name=" + url_encode(pa) + "&track_name=" + url_encode(ct))
+        : ("https://lrclib.net/api/search?q=" + url_encode(ct));
+    const std::string body = get_text(search_url);
+    jsonv::Value root;
+    std::string err;
+    if (body.empty() || !jsonv::Value::parse(body, root, err) || !root.is_array())
+        return {};
+
+    double best_score = -1e9;
+    std::string best_payload;
+    bool best_synced = false;
+    for (std::size_t i = 0; i < root.size(); ++i)
+    {
+        double sc = 0;
+        std::string p = eval_hit(root.at(i), sc);
+        if (p.empty())
+            continue;
+        const bool is_sync = p.find("\"synced\":true") != std::string::npos;
+        if (is_sync)
+            sc += 50.0;
+        if (best_payload.empty() || sc > best_score || (is_sync && !best_synced))
+        {
+            best_score = sc;
+            best_payload = std::move(p);
+            best_synced = is_sync;
+        }
+    }
+    return best_payload;
+}
+
+static std::string simpmusic_lyrics(const std::string &video_id, const std::string &title,
+                                    const std::string &artist, int duration, bool &low_confidence)
+{
+    low_confidence = false;
+    if (video_id.size() != 11)
+        return {};
+    const std::string body = get_text("https://api-lyrics.simpmusic.org/v1/" + url_encode(video_id));
+    if (body.empty())
+        return {};
+    jsonv::Value root;
+    std::string err;
+    if (!jsonv::Value::parse(body, root, err) || !root.is_object())
+        return {};
+    const jsonv::Value &data = root["data"];
+    if (!data.is_array() || data.size() == 0)
+        return {};
+
+    const std::string ct = clean_song_title(title);
+    double best_score = -1e9;
+    std::string best_payload;
+    bool best_low = false;
+    for (std::size_t i = 0; i < data.size(); ++i)
+    {
+        const jsonv::Value &item = data.at(i);
+        const int idur = (int)item["durationSeconds"].as_int();
+        if (duration > 0 && idur > 0 && std::abs(idur - duration) > 10)
+            continue;
+        const long long vote = item["vote"].as_int();
+        if (vote < 0)
+            continue;
+        const std::string ititle = item.str("songTitle");
+        const std::string iartist = item.str("artistName");
+        double ta = 0.0;
+        if (!ct.empty())
+        {
+            if (ititle.empty() && iartist.empty())
+            {
+                if (vote <= 0)
+                    continue;
+            }
+            else
+            {
+                ta = lyric_title_artist_score(ititle, iartist, ct, artist);
+                if (ta < (vote <= 0 ? 30.0 : 0.0))
+                    continue;
+            }
+        }
+        const std::string rich = item.str("richSyncLyrics");
+        const std::string synced = item.str("syncedLyrics");
+        const std::string plain = item.str("plainLyric");
+        std::string payload;
+        double sc = ta + (vote > 0 ? std::min<double>((double)vote * 5.0, 25.0) : 0.0);
+        if (!rich.empty())
+        {
+            auto lines = parse_rich_lrc(rich);
+            if (!lines.empty())
+            {
+                bool hs = std::any_of(lines.begin(), lines.end(), [](const RawLyricLine &l) { return l.start_ms > 0; });
+                payload = serialize_raw_lyrics(lines, "SimpMusic", hs);
+                sc += 100.0;
+            }
+        }
+        if (payload.empty() && !synced.empty())
+        {
+            auto lines = parse_rich_lrc(synced);
+            if (!lines.empty())
+            {
+                bool hs = std::any_of(lines.begin(), lines.end(), [](const RawLyricLine &l) { return l.start_ms > 0; });
+                payload = serialize_raw_lyrics(lines, "SimpMusic", hs);
+                sc += 50.0;
+            }
+        }
+        if (payload.empty() && !plain.empty())
+        {
+            payload = lrc_payload(plain, "SimpMusic");
+            sc += 5.0;
+        }
+        if (payload.empty())
+            continue;
+        if (best_payload.empty() || sc > best_score)
+        {
+            best_score = sc;
+            best_payload = std::move(payload);
+            best_low = (vote <= 0);
+        }
+    }
+    low_confidence = best_low;
+    return best_payload;
 }
 
 } // namespace
@@ -2949,12 +3463,30 @@ bool lyrics(const std::string &video_id, const std::string &target_lang,
         error = "Missing video_id";
         return false;
     }
+    auto synced = [](const std::string &payload) {
+        return payload.find("\"synced\":true") != std::string::npos;
+    };
+    // 1. Try Unison by video_id first (fast, word-synced TTML with duet agents & x-bg,
+    //    and works even when YouTube's NEXT seed metadata is slow or incomplete).
+    std::string result = unison_lyrics(video_id, "", "", 0, target_lang);
+    if (synced(result))
+    {
+        json = result;
+        return true;
+    }
+    std::string plain = result;
+
     // One next call gives the seed metadata and the lyrics browse id.
     Row seed;
     WebReply reply;
     std::string next_error;
     if (!next_seed(video_id, seed, reply, next_error))
     {
+        if (!plain.empty())
+        {
+            json = translate_payload(plain, target_lang);
+            return true;
+        }
         error = next_error;
         return false;
     }
@@ -2980,17 +3512,44 @@ bool lyrics(const std::string &video_id, const std::string &target_lang,
     walk(reply.root);
     finish_trace(reply, "NEXT", 1);
 
-    auto synced = [](const std::string &payload) {
-        return payload.find("\"synced\":true") != std::string::npos;
-    };
-    std::string result = unison_lyrics(video_id, seed.title, seed.artist,
-                                       seed.duration, target_lang);
+    if (!seed.title.empty())
+    {
+        result = unison_lyrics(video_id, seed.title, seed.artist,
+                               seed.duration, target_lang);
+        if (synced(result))
+        {
+            json = result;
+            return true;
+        }
+        if (plain.empty())
+            plain = result;
+    }
+    result = lrc_red_lyrics(seed.title, seed.artist, seed.duration);
     if (synced(result))
     {
-        json = result;
+        json = translate_payload(result, target_lang);
         return true;
     }
-    std::string plain = result;
+    if (plain.empty())
+        plain = result;
+
+    result = lrclib_strict(seed.title, seed.artist, seed.duration);
+    if (synced(result))
+    {
+        json = translate_payload(result, target_lang);
+        return true;
+    }
+    if (plain.empty())
+        plain = result;
+
+    bool simp_low = false;
+    std::string simp_result = simpmusic_lyrics(video_id, seed.title, seed.artist, seed.duration, simp_low);
+    if (!simp_low && synced(simp_result))
+    {
+        json = translate_payload(simp_result, target_lang);
+        return true;
+    }
+
     result = ytm_timed(lyrics_browse_id);
     if (synced(result))
     {
@@ -2999,14 +3558,15 @@ bool lyrics(const std::string &video_id, const std::string &target_lang,
     }
     if (plain.empty())
         plain = result;
-    result = lrclib(seed.title, seed.artist);
-    if (synced(result))
+
+    if (plain.empty() && synced(simp_result))
     {
-        json = translate_payload(result, target_lang);
+        json = translate_payload(simp_result, target_lang);
         return true;
     }
     if (plain.empty())
-        plain = result;
+        plain = simp_result;
+
     result = lyrics_ovh(seed.title, seed.artist);
     if (synced(result))
     {

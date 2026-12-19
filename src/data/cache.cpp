@@ -52,7 +52,7 @@ bool load_lyrics_cache(const std::string &video_id, Lyrics &out)
     // records that status, so a failed pass is retried while English/symbol-
     // only lyrics stay cached. The caller keeps this payload as a fallback if
     // the refetch fails.
-    if (out.version < 6)
+    if (out.version < 7)
         return false;
     return out.translation_state != "failed";
 }
@@ -72,12 +72,12 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
                                   : lyrics.translation_state;
     if (lyrics.none)
     {
-        out << "{\"version\":6,\"none\":true,\"translation_state\":\""
+        out << "{\"version\":7,\"none\":true,\"translation_state\":\""
             << json_escape(state) << "\"}";
         out.close();
         return;
     }
-    out << "{\"version\":6,\"synced\":" << (lyrics.synced ? "true" : "false")
+    out << "{\"version\":7,\"synced\":" << (lyrics.synced ? "true" : "false")
         << ",\"source\":\"" << json_escape(lyrics.source) << "\",\"language\":\""
         << json_escape(lyrics.language) << "\",\"translation_state\":\""
         << json_escape(state) << "\",\"translation_lang\":\""
@@ -94,6 +94,10 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
             if (l.end_ms > 0)
                 out << ",\"end\":" << (l.end_ms / 1000);
             out << ",\"text\":\"" << json_escape(l.text) << "\"";
+            if (!l.agent.empty())
+                out << ",\"agent\":\"" << json_escape(l.agent) << "\"";
+            if (!l.bg_text.empty())
+                out << ",\"bg_text\":\"" << json_escape(l.bg_text) << "\"";
             if (!l.translation.empty())
                 out << ",\"translation\":\"" << json_escape(l.translation) << "\"";
             if (!l.romanization.empty())
@@ -108,6 +112,19 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
                     out << "{\"s\":" << l.words[w].start_ms << ",\"e\":"
                         << l.words[w].end_ms << ",\"text\":\""
                         << json_escape(l.words[w].text) << "\"}";
+                }
+                out << "]";
+            }
+            if (!l.bg_words.empty())
+            {
+                out << ",\"bg_words\":[";
+                for (size_t w = 0; w < l.bg_words.size(); ++w)
+                {
+                    if (w)
+                        out << ",";
+                    out << "{\"s\":" << l.bg_words[w].start_ms << ",\"e\":"
+                        << l.bg_words[w].end_ms << ",\"text\":\""
+                        << json_escape(l.bg_words[w].text) << "\"}";
                 }
                 out << "]";
             }

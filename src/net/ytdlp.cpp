@@ -1815,6 +1815,15 @@ static void replace_all_utf8(std::string &s, const char *from, const char *to)
 static void normalize_lyric_text(std::string &s)
 {
     static const char *const pairs[][2] = {
+        {"&#x27;", "'"},
+        {"&#39;", "'"},
+        {"&apos;", "'"},
+        {"&quot;", "\""},
+        {"&#34;", "\""},
+        {"&amp;", "&"},
+        {"&lt;", "<"},
+        {"&gt;", ">"},
+        {"&nbsp;", " "},
         {"\xEF\xBC\x9A", ": "},  // full-width colon
         {"\xEF\xBC\x8C", ", "},  // full-width comma
         {"\xEF\xBC\x9B", "; "},  // full-width semicolon
@@ -1890,10 +1899,14 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
         normalize_lyric_text(rich.text);
         rich.translation = json_get_string(obj, "translation");
         rich.romanization = json_get_string(obj, "roman");
-        const size_t words_key = obj.find("\"words\":[");
-        if (words_key != std::string::npos)
-        {
-            size_t wpos = obj.find('[', words_key) + 1;
+        rich.agent = json_get_string(obj, "agent");
+        rich.bg_text = json_get_string(obj, "bg_text");
+        normalize_lyric_text(rich.bg_text);
+        auto parse_words_array = [&](const char *key, std::vector<LyricWord> &dest) {
+            const size_t kpos = obj.find(key);
+            if (kpos == std::string::npos)
+                return;
+            size_t wpos = obj.find('[', kpos) + 1;
             while (wpos < obj.size() && wpos != 0)
             {
                 while (wpos < obj.size() &&
@@ -1909,14 +1922,14 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
                 word.start_ms = json_get_int(wobj, "s");
                 word.end_ms = json_get_int(wobj, "e");
                 word.text = json_get_string(wobj, "text");
-                // Only provider-timed words count. Old caches synthesized
-                // words with 0/0 times; treating those as timed made the
-                // per-word renderer run on line-only lyrics.
+                normalize_lyric_text(word.text);
                 if (!word.text.empty() && (word.start_ms > 0 || word.end_ms > 0))
-                    rich.words.push_back(std::move(word));
+                    dest.push_back(std::move(word));
                 wpos = wend + 1;
             }
-        }
+        };
+        parse_words_array("\"words\":[", rich.words);
+        parse_words_array("\"bg_words\":[", rich.bg_words);
         out.times.push_back(rich.start_ms / 1000);
         out.lines.push_back(rich.text);
         out.rich.push_back(std::move(rich));
