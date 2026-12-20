@@ -143,6 +143,61 @@ int main()
     }
 
     {
+        // Trailing parenthetical echoes become background vocals while mid-line,
+        // standalone, word-glued, and repeat-marker parentheticals stay intact.
+        Lyrics lx;
+        const std::string json =
+            "{\"version\":7,\"synced\":true,\"source\":\"Musixmatch\",\"lines\":["
+            "{\"t\":17,\"text\":\"And you still won't hear me (going under)\"},"
+            "{\"t\":20,\"text\":\"Don't go (please)!\"},"
+            "{\"t\":22,\"text\":\"Don't go (again)…\"},"
+            "{\"t\":25,\"text\":\"Running away (oh (yeah))\"},"
+            "{\"t\":28,\"text\":\"I love you (so much) tonight\"},"
+            "{\"t\":31,\"text\":\"(So I don't know what's real)\"},"
+            "{\"t\":34,\"text\":\"Hold on (x2)\"},"
+            "{\"t\":37,\"text\":\"We know(s) it\"},"
+            "{\"t\":40,\"text\":\"Explicit (keep)\",\"bg_text\":\"backing\"},"
+            "{\"t\":43,\"text\":\"I'm going under (going under)\","
+            "\"words\":["
+            "{\"s\":43000,\"e\":43300,\"text\":\"I'm \"},"
+            "{\"s\":43300,\"e\":43600,\"text\":\"going \"},"
+            "{\"s\":43600,\"e\":44000,\"text\":\"under \"},"
+            "{\"s\":44000,\"e\":44400,\"text\":\"(going \"},"
+            "{\"s\":44400,\"e\":44900,\"text\":\"under)\"}]}]}";
+        check(parse_lyrics_json(json, lx), "bg vocal lyrics parse");
+        check(lx.rich.size() == 10, "bg vocal line count");
+        check(lx.lines[0] == "And you still won't hear me" &&
+                  lx.rich[0].bg_text == "going under",
+              "trailing parenthetical split into bg_text");
+        check(lx.lines[1] == "Don't go" && lx.rich[1].bg_text == "please",
+              "trailing punctuation after paren allowed");
+        check(lx.lines[2] == "Don't go" && lx.rich[2].bg_text == "again",
+              "trailing UTF-8 ellipsis after paren allowed");
+        check(lx.lines[3] == "Running away" && lx.rich[3].bg_text == "oh (yeah)",
+              "nested trailing parenthetical balanced");
+        check(lx.lines[4] == "I love you (so much) tonight" &&
+                  lx.rich[4].bg_text.empty(),
+              "mid-line parenthetical stays inline");
+        check(lx.lines[5] == "(So I don't know what's real)" &&
+                  lx.rich[5].bg_text.empty(),
+              "standalone parenthetical line stays main");
+        check(lx.lines[6] == "Hold on (x2)" && lx.rich[6].bg_text.empty(),
+              "repeat marker stays inline");
+        check(lx.lines[7] == "We know(s) it" && lx.rich[7].bg_text.empty(),
+              "word-glued paren stays inline");
+        check(lx.lines[8] == "Explicit (keep)" && lx.rich[8].bg_text == "backing",
+              "explicit bg_text preserved");
+        check(lx.lines[9] == "I'm going under" &&
+                  lx.rich[9].bg_text == "going under" &&
+                  lx.rich[9].words.size() == 3 &&
+                  lx.rich[9].words.back().text == "under" &&
+                  lx.rich[9].bg_words.size() == 2 &&
+                  lx.rich[9].bg_words.front().text == "going " &&
+                  lx.rich[9].bg_words.back().text == "under",
+              "word-synced trailing parenthetical splits words and bg_words");
+    }
+
+    {
         // Liked Music ("LM") replies have "id": null at the top level and a
         // nested author id; the parser must still find every track.
         const std::string lm =

@@ -2042,15 +2042,232 @@ std::string get_text(const std::string &url, long long *ms = nullptr)
     return res.ok ? res.body : std::string();
 }
 
-// "[mm:ss.xx] text" lines -> {"synced":bool,"source":...,"lines":[...]}.
+struct UWord
+{
+    int start_ms = 0;
+    int end_ms = 0;
+    std::string text;
+};
+
+struct RawLyricLine
+{
+    int start_ms = 0;
+    int end_ms = 0;
+    std::string text;
+    std::vector<UWord> words;
+    std::string translation;
+    std::string romanization;
+    std::string agent;
+    std::string bg_text;
+    std::vector<UWord> bg_words;
+};
+
+static std::string lower_ascii_copy(const std::string &s)
+{
+    std::string out = s;
+    for (char &c : out)
+        c = (char)std::tolower((unsigned char)c);
+    return out;
+}
+
+static bool is_bg_trailing_punct(unsigned char c)
+{
+    return std::isspace(c) || c == '.' || c == ',' || c == '!' || c == '?' ||
+           c == ';' || c == ':' || c == '\'' || c == '"' || c == '-';
+}
+
+static bool is_lyric_repeat_marker(const std::string &inside)
+{
+    std::string low;
+    low.reserve(inside.size());
+    for (unsigned char c : inside)
+        if (!std::isspace(c))
+            low.push_back((char)std::tolower(c));
+    if (low.empty())
+        return true;
+    if (low == "repeat" || low == "instrumental" || low == "music" || low == "solo")
+        return true;
+    if (low.size() >= 2 && low.size() <= 4)
+    {
+        if (low.front() == 'x' &&
+            std::all_of(low.begin() + 1, low.end(),
+                        [](unsigned char c) { return std::isdigit(c); }))
+            return true;
+        if (low.back() == 'x' &&
+            std::all_of(low.begin(), low.end() - 1,
+                        [](unsigned char c) { return std::isdigit(c); }))
+            return true;
+    }
+    return false;
+}
+
+static bool find_trailing_bg_span(const std::string &text,
+                                  std::size_t &open_pos,
+                                  std::size_t &close_pos,
+                                  std::string &before_out,
+                                  std::string &inside_out)
+{
+    std::size_t close = text.size();
+    while (close > 0)
+    {
+        const unsigned char c = (unsigned char)text[close - 1];
+        if (is_bg_trailing_punct(c))
+        {
+            --close;
+            continue;
+        }
+        if (close >= 3 &&
+            (unsigned char)text[close - 3] == 0xE2 &&
+            (unsigned char)text[close - 2] == 0x80 &&
+            (unsigned char)text[close - 1] == 0xA6)
+        {
+            close -= 3;
+            continue;
+        }
+        break;
+    }
+    if (close == 0 || text[close - 1] != ')')
+        return false;
+    close_pos = close - 1;
+    int depth = 0;
+    open_pos = std::string::npos;
+    for (std::size_t i = close_pos + 1; i-- > 0;)
+    {
+        if (text[i] == ')')
+            ++depth;
+        else if (text[i] == '(')
+        {
+            --depth;
+            if (depth == 0)
+            {
+                open_pos = i;
+                break;
+            }
+        }
+    }
+    if (open_pos == std::string::npos || open_pos == 0 || close_pos <= open_pos + 1)
+        return false;
+    if (std::isalnum((unsigned char)text[open_pos - 1]))
+        return false;
+    const std::string before = trim(text.substr(0, open_pos));
+    const std::string inside = trim(text.substr(open_pos + 1, close_pos - open_pos - 1));
+    if (before.empty() || inside.empty() || is_lyric_repeat_marker(inside))
+        return false;
+    before_out = before;
+    inside_out = inside;
+    return true;
+}
+
+static void strip_agent_prefix(RawLyricLine &line)
+{
+    const std::string low = lower_ascii_copy(trim(line.text));
+    if (low.rfind("v1:", 0) == 0 || low.rfind("v2:", 0) == 0)
+    {
+        if (line.agent.empty())
+            line.agent = low.substr(0, 2);
+        const std::size_t colon = line.text.find(':');
+        if (colon != std::string::npos)
+            line.text = trim(line.text.substr(colon + 1));
+    }
+}
+
+static void split_parenthesized_bg(RawLyricLine &line)
+{
+    if (!line.bg_text.empty() || line.text.empty())
+        return;
+    std::size_t open_pos = 0, close_pos = 0;
+    std::string before, inside;
+    if (!find_trailing_bg_span(line.text, open_pos, close_pos, before, inside))
+        return;
+    if (!line.words.empty())
+    {
+        if (!line.bg_words.empty())
+            return;
+        std::string joined;
+        for (const UWord &w : line.words)
+            joined += w.text;
+        std::size_t w_open = 0, w_close = 0;
+        std::string w_before, w_inside;
+        if (!find_trailing_bg_span(joined, w_open, w_close, w_before, w_inside))
+            return;
+        std::vector<UWord> main_words;
+        std::vector<UWord> bg_words;
+        std::size_t off = 0;
+        for (const UWord &w : line.words)
+        {
+            const std::size_t ws = off;
+            const std::size_t we = off + w.text.size();
+            off = we;
+            if (ws < w_open)
+            {
+                const std::size_t take_end = std::min(we, w_open);
+                std::string part = w.text.substr(0, take_end - ws);
+                if (!part.empty())
+                {
+                    UWord mw = w;
+                    mw.text = std::move(part);
+                    main_words.push_back(std::move(mw));
+                }
+            }
+            const std::size_t bg_s = std::max(ws, w_open + 1);
+            const std::size_t bg_e = std::min(we, w_close);
+            if (bg_s < bg_e)
+            {
+                std::string part = w.text.substr(bg_s - ws, bg_e - bg_s);
+                if (!part.empty())
+                {
+                    UWord bw = w;
+                    bw.text = std::move(part);
+                    bg_words.push_back(std::move(bw));
+                }
+            }
+        }
+        auto trim_right_words = [](std::vector<UWord> &vec) {
+            while (!vec.empty())
+            {
+                std::string &s = vec.back().text;
+                while (!s.empty() && std::isspace((unsigned char)s.back()))
+                    s.pop_back();
+                if (s.empty())
+                    vec.pop_back();
+                else
+                    break;
+            }
+        };
+        auto trim_left_words = [](std::vector<UWord> &vec) {
+            while (!vec.empty())
+            {
+                std::string &s = vec.front().text;
+                std::size_t k = 0;
+                while (k < s.size() && std::isspace((unsigned char)s[k]))
+                    ++k;
+                if (k > 0)
+                    s.erase(0, k);
+                if (s.empty())
+                    vec.erase(vec.begin());
+                else
+                    break;
+            }
+        };
+        trim_right_words(main_words);
+        trim_left_words(bg_words);
+        trim_right_words(bg_words);
+        if (main_words.empty() || bg_words.empty())
+            return;
+        line.words = std::move(main_words);
+        line.bg_words = std::move(bg_words);
+    }
+    line.text = std::move(before);
+    line.bg_text = std::move(inside);
+}
+
+static std::string serialize_raw_lyrics(const std::vector<RawLyricLine> &lines,
+                                        const std::string &source, bool synced);
+
+// "[mm:ss.xx] text" lines -> {"version":7,"synced":bool,"source":...,"lines":[...]}.
 std::string lrc_payload(const std::string &lrc, const std::string &source)
 {
-    struct Line
-    {
-        int t;
-        std::string text;
-    };
-    std::vector<Line> lines;
+    std::vector<RawLyricLine> lines;
     std::size_t pos = 0;
     while (pos < lrc.size())
     {
@@ -2075,19 +2292,23 @@ std::string lrc_payload(const std::string &lrc, const std::string &source)
                 int seconds = std::atoi(rest.substr(0, dot).c_str());
                 const std::string text = trim(raw.substr(close + 1));
                 if (!text.empty() && (minutes > 0 || seconds > 0))
-                    lines.push_back({minutes * 60 + seconds, text});
+                {
+                    RawLyricLine line;
+                    line.start_ms = (minutes * 60 + seconds) * 1000;
+                    line.text = text;
+                    strip_agent_prefix(line);
+                    split_parenthesized_bg(line);
+                    if (!line.text.empty() || !line.bg_text.empty())
+                        lines.push_back(std::move(line));
+                }
             }
         }
         pos = end + 1;
     }
-    bool synced = !lines.empty();
-    std::string out = "{\"synced\":";
-    out += synced ? "true" : "false";
-    out += ",\"source\":\"" + escape(source) + "\",\"lines\":[";
+    const bool synced = !lines.empty();
     if (lines.empty())
     {
         // Plain text: one entry per non-empty line.
-        bool first = true;
         std::size_t p = 0;
         while (p < lrc.size())
         {
@@ -2097,10 +2318,12 @@ std::string lrc_payload(const std::string &lrc, const std::string &source)
             std::string text = trim(lrc.substr(p, e - p));
             if (!text.empty())
             {
-                if (!first)
-                    out += ",";
-                first = false;
-                out += "{\"t\":0,\"text\":\"" + escape(text) + "\"}";
+                RawLyricLine line;
+                line.text = std::move(text);
+                strip_agent_prefix(line);
+                split_parenthesized_bg(line);
+                if (!line.text.empty() || !line.bg_text.empty())
+                    lines.push_back(std::move(line));
             }
             p = e + 1;
         }
@@ -2108,17 +2331,13 @@ std::string lrc_payload(const std::string &lrc, const std::string &source)
     else
     {
         std::stable_sort(lines.begin(), lines.end(),
-                         [](const Line &a, const Line &b) { return a.t < b.t; });
-        for (std::size_t i = 0; i < lines.size(); ++i)
-        {
-            if (i)
-                out += ",";
-            out += "{\"t\":" + std::to_string(lines[i].t) + ",\"text\":\"" +
-                   escape(lines[i].text) + "\"}";
-        }
+                         [](const RawLyricLine &a, const RawLyricLine &b) {
+                             return a.start_ms < b.start_ms;
+                         });
     }
-    out += "]}";
-    return out;
+    if (lines.empty())
+        return {};
+    return serialize_raw_lyrics(lines, source, synced);
 }
 
 // YouTube Music's timed lyrics, served by the public ANDROID_MUSIC browse.
@@ -2172,39 +2391,31 @@ std::string ytm_timed(const std::string &browse_id)
     if (source.empty())
         source = "YouTube";
 
-    struct Line
-    {
-        long long ms;
-        std::string text;
-    };
-    std::vector<Line> lines;
+    std::vector<RawLyricLine> lines;
     for (std::size_t i = 0; i < timed->size(); ++i)
     {
         const jsonv::Value &item = timed->at(i);
         const std::string text = trim(item.str("lyricLine"));
         if (text.empty())
             continue;
-        lines.push_back({item["cueRange"]["startTimeMilliseconds"].as_int(), text});
+        RawLyricLine line;
+        line.start_ms = (int)item["cueRange"]["startTimeMilliseconds"].as_int();
+        line.text = text;
+        strip_agent_prefix(line);
+        split_parenthesized_bg(line);
+        if (!line.text.empty() || !line.bg_text.empty())
+            lines.push_back(std::move(line));
     }
     if (lines.empty())
         return {};
     const bool synced = std::any_of(lines.begin(), lines.end(),
-                                    [](const Line &l) { return l.ms > 0; });
+                                    [](const RawLyricLine &l) { return l.start_ms > 0; });
     if (synced)
         std::stable_sort(lines.begin(), lines.end(),
-                         [](const Line &a, const Line &b) { return a.ms < b.ms; });
-    std::string out = "{\"synced\":";
-    out += synced ? "true" : "false";
-    out += ",\"source\":\"" + escape(source) + "\",\"lines\":[";
-    for (std::size_t i = 0; i < lines.size(); ++i)
-    {
-        if (i)
-            out += ",";
-        out += "{\"t\":" + std::to_string(lines[i].ms / 1000) + ",\"text\":\"" +
-               escape(lines[i].text) + "\"}";
-    }
-    out += "]}";
-    return out;
+                         [](const RawLyricLine &a, const RawLyricLine &b) {
+                             return a.start_ms < b.start_ms;
+                         });
+    return serialize_raw_lyrics(lines, source, synced);
 }
 
 std::string lrclib(const std::string &title, const std::string &artist)
@@ -2385,34 +2596,6 @@ std::string strip_xml(const std::string &text)
     return xml_unescape(out);
 }
 
-struct UWord
-{
-    int start_ms = 0;
-    int end_ms = 0;
-    std::string text;
-};
-
-struct RawLyricLine
-{
-    int start_ms = 0;
-    int end_ms = 0;
-    std::string text;
-    std::vector<UWord> words;
-    std::string translation;
-    std::string romanization;
-    std::string agent;
-    std::string bg_text;
-    std::vector<UWord> bg_words;
-};
-
-static std::string lower_ascii_copy(const std::string &s)
-{
-    std::string out = s;
-    for (char &c : out)
-        c = (char)std::tolower((unsigned char)c);
-    return out;
-}
-
 static std::string primary_artist_name(const std::string &artist)
 {
     std::string out = trim(artist);
@@ -2452,37 +2635,6 @@ static double lyric_title_artist_score(const std::string &cand_title,
             score -= 70.0;
     }
     return score;
-}
-
-static void strip_agent_prefix(RawLyricLine &line)
-{
-    const std::string low = lower_ascii_copy(trim(line.text));
-    if (low.rfind("v1:", 0) == 0 || low.rfind("v2:", 0) == 0)
-    {
-        if (line.agent.empty())
-            line.agent = low.substr(0, 2);
-        const std::size_t colon = line.text.find(':');
-        if (colon != std::string::npos)
-            line.text = trim(line.text.substr(colon + 1));
-    }
-}
-
-static void split_parenthesized_bg(RawLyricLine &line)
-{
-    if (!line.bg_text.empty() || line.text.empty())
-        return;
-    const std::size_t open = line.text.rfind('(');
-    const std::size_t close = line.text.rfind(')');
-    if (open == std::string::npos || close == std::string::npos || close <= open + 1)
-        return;
-    if (close + 1 < line.text.size() && !std::isspace((unsigned char)line.text[close + 1]))
-        return;
-    const std::string inside = trim(line.text.substr(open + 1, close - open - 1));
-    const std::string before = trim(line.text.substr(0, open));
-    if (inside.empty() || before.empty())
-        return;
-    line.bg_text = inside;
-    line.text = before;
 }
 
 static void normalize_single_agent(std::vector<RawLyricLine> &lines)
@@ -3007,10 +3159,30 @@ std::string translate_payload(const std::string &payload,
     std::vector<RawLyricLine> lines;
     for (std::size_t i = 0; i < src.size(); ++i)
     {
+        const jsonv::Value &row = src.at(i);
         RawLyricLine l;
-        l.start_ms = (int)src.at(i)["t"].as_int() * 1000;
-        l.end_ms = (int)src.at(i)["end"].as_int() * 1000;
-        l.text = src.at(i).str("text");
+        l.start_ms = (int)row["t"].as_int() * 1000;
+        l.end_ms = (int)row["end"].as_int() * 1000;
+        l.text = row.str("text");
+        l.agent = row.str("agent");
+        l.bg_text = row.str("bg_text");
+        auto load_words = [](const jsonv::Value &arr, std::vector<UWord> &dest) {
+            if (!arr.is_array())
+                return;
+            for (std::size_t w = 0; w < arr.size(); ++w)
+            {
+                const jsonv::Value &item = arr.at(w);
+                UWord uw;
+                uw.start_ms = (int)item["s"].as_int();
+                uw.end_ms = (int)item["e"].as_int();
+                uw.text = item.str("text");
+                if (!uw.text.empty() && (uw.start_ms > 0 || uw.end_ms > 0))
+                    dest.push_back(std::move(uw));
+            }
+        };
+        load_words(row["words"], l.words);
+        load_words(row["bg_words"], l.bg_words);
+        split_parenthesized_bg(l);
         lines.push_back(std::move(l));
     }
     const std::string language = root.str("language");
@@ -3047,10 +3219,40 @@ std::string translate_payload(const std::string &payload,
         if (l.end_ms > 0)
             out += ",\"end\":" + std::to_string(l.end_ms / 1000);
         out += ",\"text\":\"" + escape(l.text) + "\"";
+        if (!l.agent.empty())
+            out += ",\"agent\":\"" + escape(l.agent) + "\"";
+        if (!l.bg_text.empty())
+            out += ",\"bg_text\":\"" + escape(l.bg_text) + "\"";
         if (!l.translation.empty())
             out += ",\"translation\":\"" + escape(l.translation) + "\"";
         if (!l.romanization.empty())
             out += ",\"roman\":\"" + escape(l.romanization) + "\"";
+        if (!l.words.empty())
+        {
+            out += ",\"words\":[";
+            for (std::size_t w = 0; w < l.words.size(); ++w)
+            {
+                if (w)
+                    out += ",";
+                out += "{\"s\":" + std::to_string(l.words[w].start_ms) + ",\"e\":" +
+                       std::to_string(l.words[w].end_ms) + ",\"text\":\"" +
+                       escape(l.words[w].text) + "\"}";
+            }
+            out += "]";
+        }
+        if (!l.bg_words.empty())
+        {
+            out += ",\"bg_words\":[";
+            for (std::size_t w = 0; w < l.bg_words.size(); ++w)
+            {
+                if (w)
+                    out += ",";
+                out += "{\"s\":" + std::to_string(l.bg_words[w].start_ms) + ",\"e\":" +
+                       std::to_string(l.bg_words[w].end_ms) + ",\"text\":\"" +
+                       escape(l.bg_words[w].text) + "\"}";
+            }
+            out += "]";
+        }
         out += "}";
     }
     out += "]}";

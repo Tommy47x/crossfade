@@ -1840,6 +1840,195 @@ static void normalize_lyric_text(std::string &s)
         replace_all_utf8(s, p[0], p[1]);
 }
 
+static std::string trim_lyric_ascii(const std::string &s)
+{
+    size_t a = 0;
+    while (a < s.size() && std::isspace((unsigned char)s[a]))
+        ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace((unsigned char)s[b - 1]))
+        --b;
+    return s.substr(a, b - a);
+}
+
+static bool is_bg_trailing_punct(unsigned char c)
+{
+    return std::isspace(c) || c == '.' || c == ',' || c == '!' || c == '?' ||
+           c == ';' || c == ':' || c == '\'' || c == '"' || c == '-';
+}
+
+static bool is_lyric_repeat_marker(const std::string &inside)
+{
+    std::string low;
+    low.reserve(inside.size());
+    for (unsigned char c : inside)
+        if (!std::isspace(c))
+            low.push_back((char)std::tolower(c));
+    if (low.empty())
+        return true;
+    if (low == "repeat" || low == "instrumental" || low == "music" || low == "solo")
+        return true;
+    if (low.size() >= 2 && low.size() <= 4)
+    {
+        if (low.front() == 'x' &&
+            std::all_of(low.begin() + 1, low.end(),
+                        [](unsigned char c) { return std::isdigit(c); }))
+            return true;
+        if (low.back() == 'x' &&
+            std::all_of(low.begin(), low.end() - 1,
+                        [](unsigned char c) { return std::isdigit(c); }))
+            return true;
+    }
+    return false;
+}
+
+static bool find_trailing_bg_span(const std::string &text,
+                                  size_t &open_pos,
+                                  size_t &close_pos,
+                                  std::string &before_out,
+                                  std::string &inside_out)
+{
+    size_t close = text.size();
+    while (close > 0)
+    {
+        const unsigned char c = (unsigned char)text[close - 1];
+        if (is_bg_trailing_punct(c))
+        {
+            --close;
+            continue;
+        }
+        if (close >= 3 &&
+            (unsigned char)text[close - 3] == 0xE2 &&
+            (unsigned char)text[close - 2] == 0x80 &&
+            (unsigned char)text[close - 1] == 0xA6)
+        {
+            close -= 3;
+            continue;
+        }
+        break;
+    }
+    if (close == 0 || text[close - 1] != ')')
+        return false;
+    close_pos = close - 1;
+    int depth = 0;
+    open_pos = std::string::npos;
+    for (size_t i = close_pos + 1; i-- > 0;)
+    {
+        if (text[i] == ')')
+            ++depth;
+        else if (text[i] == '(')
+        {
+            --depth;
+            if (depth == 0)
+            {
+                open_pos = i;
+                break;
+            }
+        }
+    }
+    if (open_pos == std::string::npos || open_pos == 0 || close_pos <= open_pos + 1)
+        return false;
+    if (std::isalnum((unsigned char)text[open_pos - 1]))
+        return false;
+    const std::string before = trim_lyric_ascii(text.substr(0, open_pos));
+    const std::string inside = trim_lyric_ascii(text.substr(open_pos + 1, close_pos - open_pos - 1));
+    if (before.empty() || inside.empty() || is_lyric_repeat_marker(inside))
+        return false;
+    before_out = before;
+    inside_out = inside;
+    return true;
+}
+
+static void split_trailing_parenthetical_bg(RichLyricLine &rich)
+{
+    if (!rich.bg_text.empty() || rich.text.empty())
+        return;
+    size_t open_pos = 0, close_pos = 0;
+    std::string before, inside;
+    if (!find_trailing_bg_span(rich.text, open_pos, close_pos, before, inside))
+        return;
+    if (!rich.words.empty())
+    {
+        if (!rich.bg_words.empty())
+            return;
+        std::string joined;
+        for (const LyricWord &w : rich.words)
+            joined += w.text;
+        size_t w_open = 0, w_close = 0;
+        std::string w_before, w_inside;
+        if (!find_trailing_bg_span(joined, w_open, w_close, w_before, w_inside))
+            return;
+        std::vector<LyricWord> main_words;
+        std::vector<LyricWord> bg_words;
+        size_t off = 0;
+        for (const LyricWord &w : rich.words)
+        {
+            const size_t ws = off;
+            const size_t we = off + w.text.size();
+            off = we;
+            if (ws < w_open)
+            {
+                const size_t take_end = std::min(we, w_open);
+                std::string part = w.text.substr(0, take_end - ws);
+                if (!part.empty())
+                {
+                    LyricWord mw = w;
+                    mw.text = std::move(part);
+                    main_words.push_back(std::move(mw));
+                }
+            }
+            const size_t bg_s = std::max(ws, w_open + 1);
+            const size_t bg_e = std::min(we, w_close);
+            if (bg_s < bg_e)
+            {
+                std::string part = w.text.substr(bg_s - ws, bg_e - bg_s);
+                if (!part.empty())
+                {
+                    LyricWord bw = w;
+                    bw.text = std::move(part);
+                    bg_words.push_back(std::move(bw));
+                }
+            }
+        }
+        auto trim_right_words = [](std::vector<LyricWord> &vec) {
+            while (!vec.empty())
+            {
+                std::string &s = vec.back().text;
+                while (!s.empty() && std::isspace((unsigned char)s.back()))
+                    s.pop_back();
+                if (s.empty())
+                    vec.pop_back();
+                else
+                    break;
+            }
+        };
+        auto trim_left_words = [](std::vector<LyricWord> &vec) {
+            while (!vec.empty())
+            {
+                std::string &s = vec.front().text;
+                size_t k = 0;
+                while (k < s.size() && std::isspace((unsigned char)s[k]))
+                    ++k;
+                if (k > 0)
+                    s.erase(0, k);
+                if (s.empty())
+                    vec.erase(vec.begin());
+                else
+                    break;
+            }
+        };
+        trim_right_words(main_words);
+        trim_left_words(bg_words);
+        trim_right_words(bg_words);
+        if (main_words.empty() || bg_words.empty())
+            return;
+        rich.words = std::move(main_words);
+        rich.bg_words = std::move(bg_words);
+    }
+    rich.text = std::move(before);
+    rich.bg_text = std::move(inside);
+}
+
 bool parse_lyrics_json(const std::string &json, Lyrics &out)
 {
     if (json.size() > (size_t)tunable_int("backend.json_max_input_kb") * 1024u)
@@ -1930,6 +2119,7 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
         };
         parse_words_array("\"words\":[", rich.words);
         parse_words_array("\"bg_words\":[", rich.bg_words);
+        split_trailing_parenthetical_bg(rich);
         out.times.push_back(rich.start_ms / 1000);
         out.lines.push_back(rich.text);
         out.rich.push_back(std::move(rich));
