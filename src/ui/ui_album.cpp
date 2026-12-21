@@ -152,10 +152,9 @@ void open_album_view(AppState &state, const std::string &browse_id)
 {
     if (browse_id.empty())
         return;
-    if (state.current_tab == Tab::Album)
+    if (state.current_tab == Tab::Album && state.album_browse_id == browse_id)
         return;
     std::lock_guard<std::recursive_mutex> lock(state.album_mutex);
-    ui_invalidate_forward(state);
     state.album_return_tab = state.current_tab;
     state.album_return_source = state.current_playlist_source;
     if (state.album_return_source == PlaylistSource::PLAYLIST)
@@ -194,6 +193,7 @@ void open_album_view(AppState &state, const std::string &browse_id)
     state.album_error_msg.clear();
     state.current_tab = Tab::Album;
     state.current_playlist_source = PlaylistSource::ALBUM;
+    ui_history_navigate_current(state);
 
     tasks::spawn("album-fetch", [&state, browse_id]() {
         fetch_album_into(state, browse_id);
@@ -213,7 +213,6 @@ void open_album_from_track(AppState &state, const Track &track)
     if (track.id.empty())
         return;
 
-    ui_invalidate_forward(state);
     state.album_return_tab = state.current_tab;
     state.album_return_source = state.current_playlist_source;
     if (state.album_return_source == PlaylistSource::PLAYLIST)
@@ -232,6 +231,7 @@ void open_album_from_track(AppState &state, const Track &track)
     state.album_loading = true;
     state.current_tab = Tab::Album;
     state.current_playlist_source = PlaylistSource::ALBUM;
+    ui_history_navigate_current(state);
 
     tasks::spawn("album-open", [&state, track]() {
         std::string bid, bname;
@@ -308,6 +308,7 @@ void close_album_view(AppState &state)
         state.current_playlist_source = state.album_return_source;
     else
         state.current_playlist_source = playlist_source_for_tab(ret);
+    ui_history_navigate_current(state);
 }
 
 static void save_current_album(AppState &state)

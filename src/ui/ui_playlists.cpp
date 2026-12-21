@@ -126,6 +126,7 @@ static void finish_spotify_import(AppState &state)
     state.selected_playlist_index = (int)state.playlists.size() - 1;
     state.playlists_youtube_id.clear();
     state.current_playlist_source = PlaylistSource::PLAYLIST;
+    ui_history_navigate_current(state);
     s_spotify_unmatched = result->unmatched;
     std::string detail =
         std::to_string(result->tracks.size()) + " of " +
@@ -893,6 +894,7 @@ void ui_youtube_playlist_context_menu(AppState &state, const std::string &id,
             state.selected_playlist_index = -1;
             state.current_playlist_source = PlaylistSource::YOUTUBE_PLAYLIST;
             ensure_youtube_playlist_tracks(state, id);
+            ui_history_navigate_current(state);
             state.repaint_requested = true;
         };
         auto request = [&](int kind) {
@@ -993,6 +995,7 @@ void draw_playlists_panel(AppState &state)
                 state.selected_playlist_index = (int)state.playlists.size() - 1;
                 state.playlists_youtube_id.clear();
                 state.current_playlist_source = PlaylistSource::PLAYLIST;
+                ui_history_navigate_current(state);
                 new_name[0] = '\0';
             }
         }
@@ -1016,6 +1019,7 @@ void draw_playlists_panel(AppState &state)
             state.selected_playlist_index = (int)state.playlists.size() - 1;
             state.playlists_youtube_id.clear();
             state.current_playlist_source = PlaylistSource::PLAYLIST;
+            ui_history_navigate_current(state);
             new_name[0] = '\0';
         }
     }
@@ -1261,6 +1265,7 @@ void draw_playlists_panel(AppState &state)
             state.selected_track_ids.clear();
             state.selection_context.clear();
             state.selection_anchor.clear();
+            ui_history_navigate_current(state);
         }
         if ((hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ||
             ui_kbd::row_menu_requested(i))
@@ -1353,6 +1358,7 @@ void draw_playlists_panel(AppState &state)
                 state.selection_context.clear();
                 state.selection_anchor.clear();
                 ensure_youtube_playlist_tracks(state, pl.id);
+                ui_history_navigate_current(state);
                 state.repaint_requested = true;
             }
             const UiEntrance in =

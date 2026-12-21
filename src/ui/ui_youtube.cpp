@@ -39,7 +39,7 @@ void draw_youtube_panel(AppState &state)
                              "Search, albums, artists and radio work without one.") == 1)
         {
             state.settings_focus_auth = true;
-            state.current_tab = Tab::Settings;
+            ui_activate_tab(state, Tab::Settings);
             state.repaint_requested = true;
         }
         return;

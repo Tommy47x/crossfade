@@ -58,6 +58,77 @@ static bool is_local_search_list(const AppState &state)
            (state.current_tab == Tab::Downloads || state.current_tab == Tab::Liked);
 }
 
+static bool page_heading_for_state(const AppState &state, std::string &title,
+                                   std::string &subtitle)
+{
+    title.clear();
+    subtitle.clear();
+    switch (state.current_tab)
+    {
+    case Tab::Home:
+        if (!state.search_buffer[0])
+            return false; // Home's section header carries the page identity.
+        title = "Search";
+        subtitle = "Your library + YouTube Music";
+        return true;
+    case Tab::Downloads:
+        title = "Downloads";
+        subtitle = "Your offline library";
+        return true;
+    case Tab::Radio:
+        title = "Radio";
+        subtitle = "Endless stations";
+        return true;
+    case Tab::Liked:
+        title = "Liked";
+        subtitle = "Songs you love";
+        return true;
+    case Tab::Playlists:
+        title = "Playlists";
+        subtitle = "Your playlists";
+        return true;
+    case Tab::YouTube:
+        title = "YouTube Library";
+        subtitle = "Your YouTube account";
+        return true;
+    case Tab::Albums:
+        title = "Albums";
+        return true;
+    case Tab::Artists:
+        title = "Artists";
+        return true;
+    case Tab::History:
+        title = "History";
+        subtitle = "Recently played";
+        return true;
+    case Tab::Stats:
+        title = "Stats";
+        subtitle = "Your listening, at a glance";
+        return true;
+    case Tab::Queue:
+        title = "Up Next";
+        subtitle = "Playback queue";
+        return true;
+    case Tab::Party:
+        title = "Party";
+        return true;
+    case Tab::Podcasts:
+        title = "Podcasts";
+        subtitle = "Shows and episodes";
+        return true;
+    case Tab::Settings:
+        title = "Settings";
+        subtitle = "Make crossfade yours";
+        return true;
+    case Tab::Studio:
+        title = "Studio";
+        subtitle = "Songwriting";
+        return true;
+    default:
+        return false;
+    }
+}
+
 static std::string lower_copy(std::string text)
 {
     std::transform(text.begin(), text.end(), text.begin(),
@@ -542,12 +613,9 @@ static void draw_search_playlist_grid(AppState &state)
                                           false, false, 1.0f, n);
         if (r.clicked && !r.double_clicked)
         {
-            ui_invalidate_forward(state);
-            state.current_tab = Tab::Playlists;
             state.playlists_youtube_id.clear();
-            state.current_playlist_source = PlaylistSource::PLAYLIST;
             state.selected_playlist_index = pi;
-            ui_reset_search(state);
+            ui_activate_tab(state, Tab::Playlists);
         }
         ImGui::PopID();
     }
@@ -801,7 +869,7 @@ static void draw_guest_home_landing(AppState &state)
     if (ui_ghost_button(sign_in, sign_btn))
     {
         state.settings_focus_auth = true;
-        state.current_tab = Tab::Settings;
+        ui_activate_tab(state, Tab::Settings);
         state.repaint_requested = true;
     }
 }
@@ -1297,7 +1365,7 @@ static void draw_downloads_page(AppState &state)
                            true))
             folder_clicked = true;
         ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + pill_h));
-        ImGui::Dummy(ImVec2(avail, m.space_2));
+        ImGui::Dummy(ImVec2(avail, m.space_1));
 
         if (play_clicked && !work.empty())
             ui_play_track(state, work.front(), 0);
@@ -1321,7 +1389,9 @@ static void draw_downloads_page(AppState &state)
     // ---- Compact local filter + sort control ----
     {
         const float field_h = 32.0f * m.layout_scale;
+        const float pill_r = field_h * 0.5f;
         const ImVec2 row_origin = ImGui::GetCursorScreenPos();
+
         std::string sort_label = std::string("Sort: ") + kSortItems[sort_mode];
         float sort_w = 0.0f;
         for (int i = 0; i < 5; ++i)
@@ -1329,27 +1399,55 @@ static void draw_downloads_page(AppState &state)
             const std::string candidate = std::string("Sort: ") + kSortItems[i];
             sort_w = std::max(sort_w, downloads_pill_width(candidate.c_str(), field_h, m));
         }
-        const float filter_w =
-            std::max(120.0f * m.layout_scale,
-                     std::min(340.0f * m.layout_scale, avail - sort_w - m.space_2));
         const float sort_x = row_origin.x + avail - sort_w;
 
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                            ImVec2(m.space_3, std::max(2.0f,
-                                                       (field_h - ImGui::GetFontSize()) * 0.5f)));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, m.radius_sm);
+        // Optional live match count beside the filter pill.
+        const bool query_active = s_downloads_filter[0] != '\0';
+        std::string match_txt;
+        float match_w = 0.0f;
+        const float match_fs = 14.5f * m.text_scale;
+        if (query_active)
+        {
+            match_txt = std::to_string(count) + (count == 1 ? " match" : " matches");
+            const ImVec2 msz = g_ui_fonts.body->CalcTextSizeA(
+                match_fs, FLT_MAX, 0.0f, match_txt.c_str());
+            match_w = msz.x + m.space_2;
+        }
+
+        const float desired_filter =
+            std::clamp(avail * 0.38f, 240.0f * m.layout_scale,
+                       300.0f * m.layout_scale);
+        const float max_filter =
+            std::max(120.0f * m.layout_scale,
+                     avail - sort_w - m.space_3 - match_w - m.space_2);
+        const float filter_w = std::min(desired_filter, max_filter);
+
+        // Filter pill styled like the global header search field.
+        ui_push_regular(16.5f);
+        const float text_pad_x = 32.0f * m.layout_scale;
+        const float pad_y = std::max(1.0f, (field_h - ImGui::GetFontSize()) * 0.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(text_pad_x, pad_y));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, pill_r);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ui_c().frame_bg);
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui_c().frame_bg_hovered);
         ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui_c().frame_bg_active);
-        ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_Text, ui_c().text);
         ImGui::PushStyleColor(ImGuiCol_TextDisabled, ui_c().text_muted);
         ImGui::SetNextItemWidth(filter_w);
+        ImGui::SetNextItemAllowOverlap();
         const bool filter_edited = ImGui::InputTextWithHint(
             "##downloads_filter", "Filter downloads\xE2\x80\xA6", s_downloads_filter,
             sizeof(s_downloads_filter));
+        const ui_kbd::ItemResult filter_kb = ui_kbd::item(pill_r);
+        const ImVec2 filter_pos = ImGui::GetItemRectMin();
+        const ImVec2 filter_max = ImGui::GetItemRectMax();
+        const bool filter_active = ImGui::IsItemActive();
+        const bool filter_hovered = ImGui::IsItemHovered();
         ImGui::PopStyleColor(6);
         ImGui::PopStyleVar(2);
+        ImGui::PopFont();
+
         if (filter_edited)
         {
             s_filter_applied = std::string(s_downloads_filter);
@@ -1357,22 +1455,154 @@ static void draw_downloads_page(AppState &state)
             state.repaint_requested = true;
         }
 
-        if (ui_pill_button("downloads_sort_btn", sort_label.c_str(),
-                           UiIcon::ChevronDown, ImVec2(sort_x, row_origin.y),
-                           ImVec2(sort_w, field_h), false, 1.0f, true))
+        static float s_filter_glow = 0.0f;
+        const float glow_target =
+            filter_active ? 1.0f : ((filter_hovered || filter_kb.focused) ? 0.35f : 0.0f);
+        s_filter_glow = ui_anim_approach(s_filter_glow, glow_target, 18.0f);
+        if (std::fabs(s_filter_glow - glow_target) < 0.002f)
+            s_filter_glow = glow_target;
+        else
+            ui_anim_request();
+
+        ImDrawList *fdl = ImGui::GetWindowDrawList();
+        if (s_filter_glow > 0.01f)
+        {
+            fdl->AddRect(ImVec2(filter_pos.x - 1.5f, filter_pos.y - 1.5f),
+                         ImVec2(filter_max.x + 1.5f, filter_max.y + 1.5f),
+                         ui_accent_u32(0.11f * s_filter_glow), pill_r + 1.5f, 0,
+                         3.0f);
+        }
+        const ImVec4 base_border = ui_c().border;
+        const ImVec4 accent_border = ui_c().accent;
+        const float glow_t = std::clamp(s_filter_glow, 0.0f, 1.0f);
+        const ImVec4 border_mix(
+            base_border.x + (accent_border.x - base_border.x) * glow_t,
+            base_border.y + (accent_border.y - base_border.y) * glow_t,
+            base_border.z + (accent_border.z - base_border.z) * glow_t,
+            base_border.w + (0.55f - base_border.w) * glow_t);
+        fdl->AddRect(filter_pos, filter_max, ui_col(border_mix), pill_r, 0, 1.0f);
+        ui_draw_icon(fdl, UiIcon::Search,
+                     ImVec2(filter_pos.x + 17.0f * m.layout_scale,
+                            (filter_pos.y + filter_max.y) * 0.5f),
+                     14.5f * m.layout_scale,
+                     s_filter_glow > 0.01f ? ui_accent_text_u32()
+                                           : ui_text_muted_u32(),
+                     1.5f);
+
+        if (s_downloads_filter[0] != '\0')
+        {
+            const float cb_size = field_h * 0.78f;
+            ImGui::SetCursorScreenPos(
+                ImVec2(filter_max.x - cb_size - 4.0f * m.layout_scale,
+                       filter_pos.y + (field_h - cb_size) * 0.5f));
+            if (ui_icon_button("##downloads_filter_clear", UiIcon::Close, cb_size,
+                               false, 0, "Clear filter"))
+            {
+                s_downloads_filter[0] = '\0';
+                s_filter_applied.clear();
+                ui_scroll_to_top();
+                state.repaint_requested = true;
+            }
+        }
+
+        if (!match_txt.empty())
+        {
+            const ImVec2 msz = g_ui_fonts.body->CalcTextSizeA(
+                match_fs, FLT_MAX, 0.0f, match_txt.c_str());
+            fdl->AddText(g_ui_fonts.body, match_fs,
+                         ImVec2(filter_pos.x + filter_w + m.space_2,
+                                row_origin.y + (field_h - msz.y) * 0.5f),
+                         ui_with_alpha(ui_text_dim_u32(), 0.78f), match_txt.c_str());
+        }
+
+        // Sort pill: matching ghost pill with a right-aligned chevron.
+        ImGui::SetCursorScreenPos(ImVec2(sort_x, row_origin.y));
+        ImGui::PushID("downloads_sort_pill");
+        const ImGuiID sort_uid = ImGui::GetID("##downloads_sort_click");
+        ImGui::InvisibleButton("##downloads_sort_click", ImVec2(sort_w, field_h));
+        const bool sort_hovered = ImGui::IsItemHovered();
+        const bool sort_clicked = ImGui::IsItemClicked();
+        const ui_kbd::ItemResult sort_kb = ui_kbd::item(pill_r);
+        const bool sort_clicked_all = sort_clicked || sort_kb.activated;
+        const bool sort_lit = sort_hovered || sort_kb.focused;
+        const float sort_hv = ui_pill_hover_value(sort_uid, sort_lit);
+        (void)ui_pill_pulse_value(sort_uid, ImGui::GetTime(), sort_clicked_all);
+        if (sort_lit)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+        ImDrawList *sdl = ImGui::GetWindowDrawList();
+        const ImVec2 sort_pos(sort_x, row_origin.y);
+        const ImVec2 sort_max(sort_x + sort_w, row_origin.y + field_h);
+        const ImVec2 sort_centre((sort_pos.x + sort_max.x) * 0.5f,
+                                 (sort_pos.y + sort_max.y) * 0.5f);
+        sdl->AddRectFilled(sort_pos, sort_max,
+                           ImGui::GetColorU32(ImVec4(1, 1, 1, 0.035f + 0.045f * sort_hv)),
+                           pill_r);
+        sdl->AddRect(sort_pos, sort_max,
+                     ui_with_alpha(ui_border_u32(), 0.7f + 0.3f * sort_hv), pill_r,
+                     0, 1.0f);
+        const float sort_fs = 16.0f * m.text_scale;
+        const ImVec2 label_sz = g_ui_fonts.medium->CalcTextSizeA(
+            sort_fs, FLT_MAX, 0.0f, sort_label.c_str());
+        const float pad_l = 15.0f * m.layout_scale;
+        const float chev_sz = 13.0f * m.layout_scale;
+        const ImU32 text_col = ui_with_alpha(
+            sort_lit ? ui_text_u32() : ui_text_dim_u32(), 1.0f);
+        const ImU32 chev_col = ui_with_alpha(
+            sort_lit ? ui_accent_text_u32() : ui_text_muted_u32(), 1.0f);
+        sdl->AddText(g_ui_fonts.medium, sort_fs,
+                     ImVec2(sort_pos.x + pad_l, sort_centre.y - label_sz.y * 0.5f),
+                     text_col, sort_label.c_str());
+        ui_draw_icon(sdl, UiIcon::ChevronDown,
+                     ImVec2(sort_max.x - pad_l - chev_sz * 0.5f, sort_centre.y),
+                     chev_sz, chev_col, 1.7f);
+        ImGui::PopID();
+
+        if (sort_clicked_all)
             ImGui::OpenPopup("##downloads_sort_popup");
 
-        ImGui::SetNextWindowPos(
-            ImVec2(sort_x, row_origin.y + field_h + m.space_1));
-        ImGui::SetNextWindowSizeConstraints(ImVec2(220.0f * m.layout_scale, 0.0f),
-                                            ImVec2(340.0f * m.layout_scale, FLT_MAX));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(m.space_2, m.space_2));
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ui_popup_bg());
-        ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
-        if (ImGui::BeginPopup("##downloads_sort_popup"))
+        const float bottom_safe =
+            std::min(std::max(m.bottom_h, 80.0f * m.layout_scale),
+                     ImGui::GetIO().DisplaySize.y * 0.28f) +
+            8.0f * m.layout_scale;
+        const float popup_y = row_origin.y + field_h + m.space_1;
+        const float max_pop_h =
+            std::max(100.0f * m.layout_scale,
+                     ImGui::GetIO().DisplaySize.y - bottom_safe - popup_y);
+        const bool light_popup = ui_theme_is_light();
+        ImVec4 popup_surface = ui_c().surface;
+        if (!light_popup)
         {
+            popup_surface.x = std::min(1.0f, popup_surface.x + 0.018f);
+            popup_surface.y = std::min(1.0f, popup_surface.y + 0.018f);
+            popup_surface.z = std::min(1.0f, popup_surface.z + 0.022f);
+        }
+        popup_surface.w = 1.0f;
+        const ImVec4 popup_border =
+            light_popup ? ui_c().border : ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
+        const float popup_rounding = m.radius_md;
+
+        ImGui::SetNextWindowPos(ImVec2(sort_x, popup_y), ImGuiCond_Always);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(sort_w, 0.0f),
+                                            ImVec2(sort_w, max_pop_h));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                            ImVec2(m.space_3, m.space_2));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                            ImVec2(0.0f, 2.0f * m.layout_scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, popup_rounding);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * m.layout_scale);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ui_overlay_vec4(0.22f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ui_overlay_vec4(0.32f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ui_overlay_vec4(0.42f));
+        if (ImGui::BeginPopup("##downloads_sort_popup", ImGuiWindowFlags_NoBackground))
+        {
+            ImDrawList *pdl = ImGui::GetWindowDrawList();
+            pdl->ChannelsSplit(2);
+            pdl->ChannelsSetCurrent(1);
             int chosen = -1;
             for (int i = 0; i < 5; ++i)
             {
@@ -1387,13 +1617,31 @@ static void draw_downloads_page(AppState &state)
                 state.repaint_requested = true;
                 ImGui::CloseCurrentPopup();
             }
+            const ImVec2 pp = ImGui::GetWindowPos();
+            const ImVec2 ps = ImGui::GetWindowSize();
+            const ImVec2 pe(pp.x + ps.x, pp.y + ps.y);
+            const float ls = m.layout_scale;
+            pdl->ChannelsSetCurrent(0);
+            pdl->PushClipRectFullScreen();
+            for (int i = 4; i >= 1; --i)
+            {
+                const float grow = (float)i * 2.4f * ls;
+                pdl->AddRectFilled(ImVec2(pp.x - grow, pp.y - grow + 3.0f * ls),
+                                   ImVec2(pe.x + grow, pe.y + grow + 4.0f * ls),
+                                   IM_COL32(0, 0, 0, (int)(255.0f * 0.050f)),
+                                   popup_rounding + grow);
+            }
+            pdl->AddRectFilled(pp, pe, ui_col(popup_surface), popup_rounding);
+            pdl->AddRect(pp, pe, ui_col(popup_border), popup_rounding, 0, 1.0f);
+            pdl->PopClipRect();
+            pdl->ChannelsMerge();
             ImGui::EndPopup();
         }
-        ImGui::PopStyleColor(2);
-        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(6);
+        ImGui::PopStyleVar(5);
 
         ImGui::SetCursorScreenPos(ImVec2(row_origin.x, row_origin.y + field_h));
-        ImGui::Dummy(ImVec2(avail, m.space_2));
+        ImGui::Dummy(ImVec2(avail, m.space_1));
     }
 
     std::vector<std::string> pending_deletes;
@@ -2071,13 +2319,24 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
         const std::string list_query(state.search_buffer);
         const bool same_tab = state.current_tab == s_scroll_query_tab;
         if (same_tab && list_query != s_scroll_query &&
-            (list_query[0] != '\0' || s_scroll_query[0] != '\0'))
+            (list_query[0] != '\0' || s_scroll_query[0] != '\0') &&
+            !ui_nav_scroll_restored_this_frame())
             ui_scroll_to_top();
         s_scroll_query_tab = state.current_tab;
         s_scroll_query = list_query;
     }
 
     ui_scroll_top_begin();
+
+    const bool hero_title_present =
+        (state.current_tab == Tab::Liked || state.current_tab == Tab::History) &&
+        !is_local_search_list(state);
+    if (!hero_title_present)
+    {
+        std::string htitle, hsub;
+        if (page_heading_for_state(state, htitle, hsub))
+            ui_draw_page_heading(htitle.c_str(), hsub.empty() ? nullptr : hsub.c_str());
+    }
 
     if (state.current_tab == Tab::Downloads)
     {
@@ -2321,7 +2580,7 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
             if (action == 1)
             {
                 state.settings_focus_auth = true;
-                state.current_tab = Tab::Settings;
+                ui_activate_tab(state, Tab::Settings);
                 state.repaint_requested = true;
             }
             else if (action == 2)
@@ -3022,6 +3281,7 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
     resolve_current_track_links(state);
     const AppLayout layout = ui_compute_layout(state, ImGui::GetIO());
     const UiMetrics &m = ui_m();
+    ui_history_sync_active(state);
 
     // Leaving the video page reveals the list again: replay the same page
     // fade/stagger a tab switch would, so the transition is not a hard cut.
@@ -3187,6 +3447,7 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
         }
     }
 
+    ui_nav_scroll_capture(true);
     if (!lyrics_only && single_panel)
     {
         ImGui::SetCursorPos(ImVec2(0, 0));
@@ -3216,6 +3477,12 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
         {
             smooth_scroll_child();
             ui_scroll_top_begin();
+        }
+
+        {
+            std::string htitle, hsub;
+            if (page_heading_for_state(state, htitle, hsub))
+                ui_draw_page_heading(htitle.c_str(), hsub.empty() ? nullptr : hsub.c_str());
         }
 
         if (state.current_tab == Tab::Settings)
@@ -3271,6 +3538,7 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
     {
         draw_list_page(state, layout, list_w);
     }
+    ui_nav_scroll_capture(false);
 
     if (layout.lyrics_open)
     {

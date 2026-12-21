@@ -206,8 +206,16 @@ void ui_activate_tab(AppState &state, Tab tab);
 // Settings). Used by the header back button and the Escape shortcut.
 void ui_go_back(AppState &state);
 // Return to the view ui_go_back() last left. No-op when there is nothing
-// to return to (nav_forward_valid == false).
+// to return to.
 void ui_go_forward(AppState &state);
+bool ui_can_go_back(const AppState &state);
+bool ui_can_go_forward(const AppState &state);
+void ui_history_init(AppState &state);
+void ui_history_navigate_current(AppState &state);
+void ui_history_sync_active(AppState &state);
+void ui_nav_scroll_capture(bool active);
+bool ui_nav_scroll_restored_this_frame();
+void ui_load_podcast_show(AppState &state, const PodcastShow &show);
 // Drop any pending forward target. Call when the user navigates somewhere
 // new so stale forward targets can't fire later.
 void ui_invalidate_forward(AppState &state);
@@ -420,10 +428,12 @@ UiEntrance ui_entrance(double start, int index, float delay_step = 0.03f,
 // stored epoch against this to decide whether to replay their entrance.
 uint64_t ui_page_epoch();
 void ui_bump_page_epoch();
-// Timestamp-driven width animations for the sidebar rail and lyrics drawer.
-// Callers may invoke these several times per frame; the returned value is
-// stable until the next frame.
-float ui_anim_sidebar_width(float target_width);
+// Normalized sidebar morph (0 = collapsed rail, 1 = expanded). Frame-rate
+// independent, interruptible and stable across repeated calls in one frame.
+float ui_anim_sidebar_t(float target);
+// Timestamp-driven width animation for the lyrics drawer. Callers may invoke
+// this several times per frame; the returned value is stable until the next
+// frame.
 float ui_anim_lyrics_width(float target_width);
 
 // Returns the reveal start timestamp for a track list, resetting it when the
@@ -491,6 +501,10 @@ void prefetch_urls_for_serial(const std::vector<Track> &tracks, size_t count,
                               uint64_t token);
 void draw_content_header(AppState &state);
 void draw_main_ui(AppState &state, MpvPlayer &player);
+void ui_draw_page_heading(const char *title, const char *subtitle = nullptr);
+void draw_right_panel_tabs(AppState &state, ImVec2 origin);
+float ui_right_panel_tabs_width();
+float ui_right_panel_tabs_height();
 void draw_playlists_panel(AppState &state);
 // Shared playlist right-click menu (Playlists tab and sidebar). The caller
 // opens `popup_id` in the row's PushID scope, then calls this to render it.

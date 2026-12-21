@@ -459,8 +459,7 @@ static void begin_station(AppState &state, const Track &seed, int plays, bool sw
 
     if (switch_tab)
     {
-        ui_invalidate_forward(state);
-        state.current_tab = Tab::Radio;
+        ui_activate_tab(state, Tab::Radio);
     }
 
     tasks::spawn("radio-build", [&state, seed_copy, plays, token]() {

@@ -23,18 +23,21 @@ AppLayout ui_compute_layout(const AppState &state, const ImGuiIO &io)
                            (l.window_w < 1120.0f && !state.sidebar_force_expanded);
     l.sidebar_rail = want_rail;
 
-    const float title_line = 34.0f * m.text_scale;
     const float body_line = 26.0f * m.text_scale;
     const float nav_label_w = ui_measure_width(g_ui_fonts.medium, 20.0f, "Downloads");
-    float rail_w = std::max(m.sidebar_rail_w, m.space_4 * 2.0f + m.row_art * 0.75f);
+    // Collapsed rail ~60-64px (capped from the configurable metric).
+    float rail_w = std::min(m.sidebar_rail_w, 62.0f * m.layout_scale);
     float expanded_w = std::max(m.sidebar_w, nav_label_w + m.row_art + m.space_4 * 2.5f);
     const float max_sidebar_w = l.window_w * 0.38f;
-    rail_w = std::min(rail_w, max_sidebar_w);
-    expanded_w = std::min(expanded_w, max_sidebar_w);
-    const float anim_w = ui_anim_sidebar_width(want_rail ? rail_w : expanded_w);
-    l.sidebar_w = clampf(anim_w, std::min(rail_w, expanded_w), std::max(rail_w, expanded_w));
+    rail_w = std::max(1.0f, std::min(rail_w, max_sidebar_w));
+    expanded_w = std::max(rail_w, std::min(expanded_w, max_sidebar_w));
+    l.sidebar_rail_w = rail_w;
+    l.sidebar_expanded_w = expanded_w;
+    l.sidebar_t = ui_anim_sidebar_t(want_rail ? 0.0f : 1.0f);
+    l.sidebar_w = clampf(rail_w + (expanded_w - rail_w) * l.sidebar_t,
+                         std::min(rail_w, expanded_w), std::max(rail_w, expanded_w));
 
-    l.header_h = std::max(m.header_h, title_line + m.space_3 * 2.2f);
+    l.header_h = 50.0f * m.layout_scale;
     l.bottom_h = std::max(m.bottom_h, std::max(m.row_art + m.space_4 * 1.6f, body_line * 2.0f + m.space_3 * 2.0f));
     l.bottom_h = std::min(l.bottom_h, l.window_h * 0.28f);
 

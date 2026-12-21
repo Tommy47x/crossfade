@@ -140,20 +140,21 @@ struct AppState
     std::vector<Playlist> playlists;
     int selected_playlist_index = -1;
 
-    // One-shot forward navigation target. ui_go_back() fills it with the
-    // view it is leaving; ui_go_forward() restores it. Any new navigation
-    // (tab switch, opening another album/artist) invalidates it.
-    struct NavSnapshot
+    // Browser-style page history. Entries are capped at 50 in the history
+    // helpers; right-panel tab switches and sidebar collapse never touch it.
+    struct NavEntry
     {
-        Tab tab = Tab::Home;
+        Tab page = Tab::Home;
+        std::string entity_id;   // album/artist/playlist/show identifier
+        std::string entity_name; // display name for artist/show restore
+        std::string query;       // Search query for Home/Search
         PlaylistSource source = PlaylistSource::HOME;
         int playlist_index = -1;
-        std::string album_id;
-        std::string artist_id;
-        std::string artist_name;
+        float scroll_y = 0.0f;
+        uint32_t scroll_id = 0;  // ImGui window id of the scroll pane
     };
-    NavSnapshot nav_forward;
-    bool nav_forward_valid = false;
+    std::vector<NavEntry> history;
+    int history_index = -1;
 
     // Album detail view (drill-down from a track)
     std::string album_browse_id;

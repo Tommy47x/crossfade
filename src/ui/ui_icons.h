@@ -19,6 +19,7 @@ enum class UiIcon
     Close,
     ChevronLeft,
     ChevronRight,
+    SidebarToggle,
     ChevronUp,
     Play,
     Pause,

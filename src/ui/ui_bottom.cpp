@@ -337,7 +337,9 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
 
         const float display_frac = std::clamp(s_knob_frac, 0.0f, 1.0f);
         const float edge_h = (edge_hover || s_edge_seeking) ? 4.0f : 2.0f;
-        dl->AddRectFilled(ImVec2(wp.x, wp.y), ImVec2(wp.x + ws.x, wp.y + edge_h), ui_border_u32());
+        if (state.settings.classic_separators)
+            dl->AddRectFilled(ImVec2(wp.x, wp.y), ImVec2(wp.x + ws.x, wp.y + edge_h),
+                              ui_border_u32());
         if (display_frac > 0.0f)
             dl->AddRectFilled(ImVec2(wp.x, wp.y),
                               ImVec2(wp.x + ws.x * display_frac, wp.y + edge_h),
@@ -970,11 +972,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     if (ui_icon_button("##queue_toggle", UiIcon::Queue, icon_size, queue_active, 0, "Up next"))
     {
         if (state.current_tab != Tab::Queue)
-        {
-            state.pre_queue_tab = state.current_tab;
-            ui_invalidate_forward(state);
-            state.current_tab = Tab::Queue;
-        }
+            ui_activate_tab(state, Tab::Queue);
     }
 
     ImGui::SetCursorScreenPos(ImVec2(lyrics_x, icon_y));

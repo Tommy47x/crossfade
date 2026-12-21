@@ -317,10 +317,6 @@ void open_artist_view(AppState &state, std::string browse_id,
         if (state.current_tab == Tab::Artist && state.artist_browse_id == browse_id)
             return;
 
-        // Back-navigation reopens the artist ui_go_back() just snapshotted
-        // into nav_forward, so that forward target must survive this call.
-        if (record_back)
-            ui_invalidate_forward(state);
         const bool from_artist = state.current_tab == Tab::Artist;
         if (record_back && from_artist && !state.artist_browse_id.empty() &&
             state.artist_browse_id != browse_id &&
@@ -374,6 +370,7 @@ void open_artist_view(AppState &state, std::string browse_id,
         state.artist_error_msg.clear();
         state.current_tab = Tab::Artist;
         state.current_playlist_source = PlaylistSource::ARTIST;
+        ui_history_navigate_current(state);
     }
 
     if (!prefetch_songs.empty())
@@ -396,8 +393,6 @@ void open_artist_from_track(AppState &state, const Track &track)
 
     {
         std::lock_guard<std::recursive_mutex> lock(state.artist_mutex);
-        ui_invalidate_forward(state);
-
         state.artist_return_tab = state.current_tab;
         state.artist_return_source = state.current_playlist_source;
         if (state.artist_return_source == PlaylistSource::PLAYLIST)
@@ -423,6 +418,7 @@ void open_artist_from_track(AppState &state, const Track &track)
         state.artist_error_msg.clear();
         state.current_tab = Tab::Artist;
         state.current_playlist_source = PlaylistSource::ARTIST;
+        ui_history_navigate_current(state);
     }
 
     tasks::spawn("artist-open", [&state, track]() {
@@ -578,6 +574,7 @@ void close_artist_view(AppState &state)
         state.current_playlist_source = state.artist_return_source;
     else
         state.current_playlist_source = playlist_source_for_tab(ret);
+    ui_history_navigate_current(state);
 }
 
 static SavedArtist artist_from_summary(const ArtistSummary &s)

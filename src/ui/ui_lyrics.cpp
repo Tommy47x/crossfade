@@ -7,6 +7,8 @@
 #include "mpvplayer.h"
 #include "texture.h"
 #include <algorithm>
+#include <cctype>
+#include <vector>
 #include <cstring>
 #include <cmath>
 #include <cfloat>
@@ -263,7 +265,7 @@ void draw_lyrics_empty_state(AppState &state, const Track &display, bool instrum
     const char *helper =
         instrumental
             ? "No lyrics are expected for this track."
-            : "No lyrics matched this track. Search again, edit the lyrics in Studio, or mark it as instrumental.";
+            : "No lyrics matched this track. Retry the lookup, edit the lyrics in Studio, or mark it as instrumental.";
     const float helper_w = std::min(avail, 310.0f * m.layout_scale);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
                          std::max(0.0f, (avail - helper_w) * 0.5f));
@@ -275,7 +277,7 @@ void draw_lyrics_empty_state(AppState &state, const Track &display, bool instrum
     // Compact action stack, evenly spaced by the shared pill rhythm.
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
                         ImVec2(ImGui::GetStyle().ItemSpacing.x, m.space_2));
-    if (centered_pill("lyrics_empty_search", "Search lyrics", UiIcon::Refresh,
+    if (centered_pill("lyrics_empty_retry", "Retry lyrics", UiIcon::Refresh,
                       !instrumental))
     {
         state.lyrics_refresh_requested = true;
@@ -775,21 +777,318 @@ int lyrics_active_line(const Lyrics &lx, const AppState &state, const MpvPlayer 
     return active;
 }
 
+float ui_right_panel_tabs_height()
+{
+    const UiMetrics &tm = ui_m();
+    return 36.0f * tm.layout_scale; // 30px segment + 3px tray padding top/bottom
+}
+
+float ui_right_panel_tabs_width()
+{
+    const UiMetrics &tm = ui_m();
+    const float seg_fs = 14.5f * tm.text_scale;
+    const float seg_pad_x = 13.0f * tm.layout_scale;
+    const float tray_pad = 3.0f * tm.layout_scale;
+    const char *labels[3] = {"Lyrics", "Up Next", "About"};
+    float total = 0.0f;
+    for (int i = 0; i < 3; ++i)
+        total += g_ui_fonts.medium->CalcTextSizeA(seg_fs, FLT_MAX, 0.0f, labels[i]).x +
+                 seg_pad_x * 2.0f;
+    return total + tray_pad * 2.0f;
+}
+
+void draw_right_panel_tabs(AppState &state, ImVec2 origin)
+{
+    const UiMetrics &tm = ui_m();
+    const int active_tab = std::clamp(state.right_panel_tab, 0, 2);
+    const bool queue_page_active = state.current_tab == Tab::Queue;
+    bool tab_disabled[3] = {false, queue_page_active, false};
+    const char *tab_labels[3] = {"Lyrics", "Up Next", "About"};
+    const float seg_fs = 14.5f * tm.text_scale;
+    const float seg_h = 30.0f * tm.layout_scale;
+    const float seg_pad_x = 13.0f * tm.layout_scale;
+    const float tray_pad = 3.0f * tm.layout_scale;
+    const float tray_h = seg_h + tray_pad * 2.0f;
+    float seg_w[3] = {0.0f, 0.0f, 0.0f};
+    float total_seg_w = 0.0f;
+    for (int i = 0; i < 3; ++i)
+    {
+        seg_w[i] = g_ui_fonts.medium->CalcTextSizeA(seg_fs, FLT_MAX, 0.0f,
+                                                    tab_labels[i]).x + seg_pad_x * 2.0f;
+        total_seg_w += seg_w[i];
+    }
+    const float tray_w = total_seg_w + tray_pad * 2.0f;
+    const float tray_r = tray_h * 0.5f;
+    const float tray_x = origin.x;
+    const float tray_y = origin.y;
+    const ImVec2 tp0(tray_x, tray_y);
+    const ImVec2 tp1(tray_x + tray_w, tray_y + tray_h);
+    ImDrawList *tdl = ImGui::GetWindowDrawList();
+    const bool light = ui_theme_is_light();
+    tdl->AddRectFilled(tp0, tp1,
+                       light ? ui_overlay_u32(0.055f) : ui_overlay_u32(0.045f),
+                       tray_r);
+    tdl->AddRect(tp0, tp1, ui_with_alpha(ui_border_u32(), 0.75f), tray_r, 0, 1.0f);
+
+    float seg_x[3] = {0.0f, 0.0f, 0.0f};
+    float cx = tray_x + tray_pad;
+    for (int i = 0; i < 3; ++i)
+    {
+        seg_x[i] = cx;
+        cx += seg_w[i];
+    }
+
+    bool hov[3] = {false, false, false};
+    int clicked_tab = -1;
+    for (int i = 0; i < 3; ++i)
+    {
+        ImGui::PushID(9750 + i);
+        ImGui::SetCursorScreenPos(ImVec2(seg_x[i], tray_y + tray_pad));
+        ImGui::InvisibleButton("##right_panel_tab", ImVec2(seg_w[i], seg_h));
+        hov[i] = !tab_disabled[i] && ImGui::IsItemHovered();
+        if (tab_disabled[i] && ImGui::IsItemHovered())
+            ImGui::SetTooltip("Up Next is open in the main view");
+        if (!tab_disabled[i] && ImGui::IsItemClicked())
+            clicked_tab = i;
+        ImGui::PopID();
+    }
+    if (clicked_tab >= 0)
+    {
+        if (clicked_tab == 0)
+            state.right_panel_lyrics_fallback_done = true;
+        state.right_panel_auto_about = false;
+        if (clicked_tab != active_tab)
+        {
+            state.right_panel_tab = clicked_tab;
+            state.repaint_requested = true;
+        }
+    }
+
+    // Sliding active pill, anchored relative to the tray so it follows the
+    // toolbar as the sidebar and right panel resize.
+    static float s_pill_off = -1.0f;
+    static float s_pill_w = -1.0f;
+    static int s_pill_tab = -1;
+    const float target_off = seg_x[active_tab] - tray_x;
+    const float target_w = seg_w[active_tab];
+    const float tab_dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.05f);
+    if (s_pill_off < 0.0f || s_pill_tab < 0 || !ui_animations_enabled())
+    {
+        s_pill_off = target_off;
+        s_pill_w = target_w;
+        s_pill_tab = active_tab;
+    }
+    else
+    {
+        const float e = 1.0f - std::exp(-20.0f * tab_dt);
+        s_pill_off += (target_off - s_pill_off) * e;
+        s_pill_w += (target_w - s_pill_w) * e;
+        if (std::fabs(target_off - s_pill_off) > 0.35f ||
+            std::fabs(target_w - s_pill_w) > 0.35f)
+            ui_anim_request();
+        else
+        {
+            s_pill_off = target_off;
+            s_pill_w = target_w;
+        }
+        s_pill_tab = active_tab;
+    }
+    const float pill_x = tray_x + s_pill_off;
+    const ImVec2 pill0(pill_x, tray_y + tray_pad);
+    const ImVec2 pill1(pill_x + s_pill_w, tray_y + tray_pad + seg_h);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (hov[i])
+        {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (i != active_tab)
+                tdl->AddRectFilled(ImVec2(seg_x[i], tray_y + tray_pad),
+                                   ImVec2(seg_x[i] + seg_w[i], tray_y + tray_pad + seg_h),
+                                   ui_overlay_u32(0.07f), seg_h * 0.5f);
+        }
+    }
+    tdl->AddRectFilled(pill0, pill1, ui_accent_u32(0.95f), seg_h * 0.5f);
+    tdl->AddRect(pill0, pill1,
+                 light ? IM_COL32(255, 255, 255, 75) : IM_COL32(255, 255, 255, 42),
+                 seg_h * 0.5f, 0, 1.0f);
+    for (int i = 0; i < 3; ++i)
+    {
+        const ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(seg_fs, FLT_MAX, 0.0f,
+                                                           tab_labels[i]);
+        const ImU32 tcol =
+            tab_disabled[i]
+                ? ui_with_alpha(ui_text_muted_u32(), 0.48f)
+                : (active_tab == i
+                       ? ui_col(ui_c().on_accent)
+                       : (hov[i] ? ui_text_u32() : ui_text_dim_u32()));
+        tdl->AddText(g_ui_fonts.medium, seg_fs,
+                     ImVec2(seg_x[i] + (seg_w[i] - ts.x) * 0.5f,
+                            tray_y + tray_pad + (seg_h - ts.y) * 0.5f),
+                     tcol, tab_labels[i]);
+    }
+}
+
+// Conservative display-only title cleaner for the About header: drop a
+// leading "Artist - " prefix only when it exactly matches the track artist,
+// then wrap to at most two lines instead of hard-truncating.
+static std::string about_clean_title(const std::string &raw_title,
+                                     const std::string &artist)
+{
+    auto trim = [](std::string v) {
+        size_t a = 0, b = v.size();
+        while (a < b && (v[a] == ' ' || v[a] == '\t')) ++a;
+        while (b > a && (v[b - 1] == ' ' || v[b - 1] == '\t')) --b;
+        return v.substr(a, b - a);
+    };
+    std::string title = trim(raw_title);
+    const std::string art = trim(artist);
+    if (title.size() > art.size() + 3 && !art.empty())
+    {
+        bool match = true;
+        for (size_t i = 0; i < art.size(); ++i)
+        {
+            const unsigned char a = (unsigned char)title[i];
+            const unsigned char b = (unsigned char)art[i];
+            if (std::tolower(a) != std::tolower(b))
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+        {
+            size_t p = art.size();
+            while (p < title.size() && title[p] == ' ') ++p;
+            size_t dash = 0;
+            if (title.compare(p, 3, "\xE2\x80\x94") == 0) // em dash
+                dash = 3;
+            else if (title.compare(p, 3, "\xE2\x80\x93") == 0) // en dash
+                dash = 3;
+            else if (p < title.size() && title[p] == '-')
+                dash = 1;
+            if (dash > 0)
+            {
+                p += dash;
+                if (p < title.size() && title[p] == ' ')
+                {
+                    while (p < title.size() && title[p] == ' ') ++p;
+                    const std::string stripped = trim(title.substr(p));
+                    if (stripped.size() >= 2)
+                        return stripped;
+                }
+            }
+        }
+    }
+    return title;
+}
+
+static std::string about_ellipsize_px(ImFont *font, float fs, const std::string &text,
+                                      float max_w)
+{
+    if (!font || text.empty() || font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text.c_str()).x <= max_w)
+        return text;
+    const std::string ell = "\xE2\x80\xA6";
+    std::string out = text;
+    while (!out.empty())
+    {
+        while (!out.empty() && ((unsigned char)out.back() & 0xC0) == 0x80)
+            out.pop_back();
+        if (!out.empty())
+            out.pop_back();
+        const std::string cand = out + ell;
+        if (font->CalcTextSizeA(fs, FLT_MAX, 0.0f, cand.c_str()).x <= max_w)
+            return cand;
+    }
+    return ell;
+}
+
+static std::vector<std::string> about_wrap_lines(ImFont *font, float fs,
+                                                 const std::string &text, float max_w,
+                                                 int max_lines)
+{
+    std::vector<std::string> lines;
+    if (!font || text.empty())
+        return lines;
+    std::vector<std::string> words;
+    size_t i = 0;
+    while (i < text.size())
+    {
+        while (i < text.size() && text[i] == ' ') ++i;
+        if (i >= text.size()) break;
+        size_t j = i;
+        while (j < text.size() && text[j] != ' ') ++j;
+        words.push_back(text.substr(i, j - i));
+        i = j;
+    }
+    std::string cur;
+    size_t wi = 0;
+    for (; wi < words.size(); ++wi)
+    {
+        const std::string &w = words[wi];
+        if (max_w > 1.0f &&
+            font->CalcTextSizeA(fs, FLT_MAX, 0.0f, w.c_str()).x > max_w)
+        {
+            // Very long unspaced word: let ellipsize handle it on its own line.
+            if (!cur.empty())
+            {
+                lines.push_back(cur);
+                cur.clear();
+            }
+            if ((int)lines.size() >= max_lines)
+                break;
+            lines.push_back(about_ellipsize_px(font, fs, w, max_w));
+            continue;
+        }
+        const std::string cand = cur.empty() ? w : cur + " " + w;
+        if (!cur.empty() &&
+            font->CalcTextSizeA(fs, FLT_MAX, 0.0f, cand.c_str()).x > max_w)
+        {
+            lines.push_back(cur);
+            cur = w;
+            if ((int)lines.size() >= max_lines)
+                break;
+        }
+        else
+        {
+            cur = cand;
+        }
+    }
+    if (!cur.empty() && (int)lines.size() < max_lines)
+        lines.push_back(cur);
+    if ((int)lines.size() >= max_lines && wi < words.size())
+    {
+        if (lines.empty())
+            lines.push_back("");
+        std::string tail = lines.back();
+        for (; wi < words.size(); ++wi)
+            tail += " " + words[wi];
+        lines.back() = about_ellipsize_px(font, fs, tail, max_w);
+    }
+    else if ((int)lines.size() > max_lines)
+    {
+        lines.resize((size_t)max_lines);
+        lines.back() = about_ellipsize_px(font, fs, lines.back(), max_w);
+    }
+    return lines;
+}
+
 void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float height)
 {
     const float panel_w = std::max(1.0f, width);
     const UiMetrics &panel_metrics = ui_m();
-    const float panel_pad_x = std::max(panel_metrics.space_4, 16.0f * panel_metrics.layout_scale);
+    const float panel_pad_x = std::max(18.0f, 20.0f * panel_metrics.layout_scale);
     const float panel_pad_y = std::max(panel_metrics.space_3, 12.0f * panel_metrics.layout_scale);
 
     // One consistent horizontal gutter for the whole panel: header, tabs,
     // lyrics, empty state and the About tab all share the same content edge,
     // so long titles/credits and wrapped copy never crowd the border.
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(panel_pad_x, panel_pad_y));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("LyricsPanel", ImVec2(panel_w, height),
                       state.settings.classic_separators ? ImGuiChildFlags_Borders
                                                         : ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
 
     const float content_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
 
@@ -878,143 +1177,21 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
 
     const ImVec2 panel_win_pos = ImGui::GetWindowPos();
     const ImVec2 panel_win_size = ImGui::GetWindowSize();
-    float tab_content_y = panel_win_pos.y;
+    const float tab_content_y = ImGui::GetCursorScreenPos().y;
 
-    // ---- Right-panel view switcher: Lyrics | Up Next | About ----
-    // Centered capsule segmented control matching the Stats period pills.
+    // Match the sidebar depth with a subtle dark scrim over the ambient
+    // backdrop. One rect for all tabs (Lyrics / Up Next / About), and no
+    // extra translucent white wash on top of the album-art tint.
     {
-        const UiMetrics &tm = ui_m();
-        const int active_tab = std::clamp(state.right_panel_tab, 0, 2);
-        const bool queue_page_active = state.current_tab == Tab::Queue;
-        bool tab_disabled[3] = {false, queue_page_active, false};
-        const char *tab_labels[3] = {"Lyrics", "Up Next", "About"};
-        const float seg_fs_base = 14.5f;
-        const float seg_fs = seg_fs_base * tm.text_scale;
-        const float seg_h = 30.0f * tm.layout_scale;
-        const float seg_pad_x = 13.0f * tm.layout_scale;
-        const float tray_pad = 3.0f * tm.layout_scale;
-        const float tray_h = seg_h + tray_pad * 2.0f;
-        float seg_w[3] = {0.0f, 0.0f, 0.0f};
-        float total_seg_w = 0.0f;
-        for (int i = 0; i < 3; ++i)
-        {
-            seg_w[i] = g_ui_fonts.medium->CalcTextSizeA(seg_fs, FLT_MAX, 0.0f,
-                                                        tab_labels[i]).x + seg_pad_x * 2.0f;
-            total_seg_w += seg_w[i];
-        }
-        const float tray_w = total_seg_w + tray_pad * 2.0f;
-        const float tray_r = tray_h * 0.5f;
-        const ImVec2 origin = ImGui::GetCursorScreenPos();
-        const float tray_x = origin.x + std::max(0.0f, (content_w - tray_w) * 0.5f);
-        const float tray_y = origin.y;
-        const ImVec2 tp0(tray_x, tray_y);
-        const ImVec2 tp1(tray_x + tray_w, tray_y + tray_h);
-        ImDrawList *tdl = ImGui::GetWindowDrawList();
-        const bool light = ui_theme_is_light();
-        tdl->AddRectFilled(tp0, tp1,
-                           light ? ui_overlay_u32(0.055f) : ui_overlay_u32(0.045f),
-                           tray_r);
-        tdl->AddRect(tp0, tp1, ui_with_alpha(ui_border_u32(), 0.75f), tray_r, 0, 1.0f);
-
-        float seg_x[3] = {0.0f, 0.0f, 0.0f};
-        float cx = tray_x + tray_pad;
-        for (int i = 0; i < 3; ++i)
-        {
-            seg_x[i] = cx;
-            cx += seg_w[i];
-        }
-
-        bool hov[3] = {false, false, false};
-        int clicked_tab = -1;
-        for (int i = 0; i < 3; ++i)
-        {
-            ImGui::PushID(9750 + i);
-            ImGui::SetCursorScreenPos(ImVec2(seg_x[i], tray_y + tray_pad));
-            ImGui::InvisibleButton("##right_panel_tab", ImVec2(seg_w[i], seg_h));
-            hov[i] = !tab_disabled[i] && ImGui::IsItemHovered();
-            if (tab_disabled[i] && ImGui::IsItemHovered())
-                ImGui::SetTooltip("Up Next is open in the main view");
-            if (!tab_disabled[i] && ImGui::IsItemClicked())
-                clicked_tab = i;
-            ImGui::PopID();
-        }
-        if (clicked_tab >= 0)
-        {
-            // Any manual tab choice consumes the one-shot auto fallback for
-            // this track (so clicking Lyrics stays on Lyrics).
-            if (clicked_tab == 0)
-                state.right_panel_lyrics_fallback_done = true;
-            state.right_panel_auto_about = false;
-            if (clicked_tab != active_tab)
-            {
-                state.right_panel_tab = clicked_tab;
-                state.repaint_requested = true;
-            }
-        }
-
-        // Sliding active pill, same accent treatment as the Stats pills.
-        static float s_pill_x = -1.0f;
-        static float s_pill_w = -1.0f;
-        static int s_pill_tab = -1;
-        const float target_x = seg_x[active_tab];
-        const float target_w = seg_w[active_tab];
-        const float tab_dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.05f);
-        if (s_pill_x < 0.0f || s_pill_tab < 0 || !ui_animations_enabled() ||
-            g_anim.enter < 1.0f)
-        {
-            s_pill_x = target_x;
-            s_pill_w = target_w;
-            s_pill_tab = active_tab;
-        }
-        else
-        {
-            const float e = 1.0f - std::exp(-20.0f * tab_dt);
-            s_pill_x += (target_x - s_pill_x) * e;
-            s_pill_w += (target_w - s_pill_w) * e;
-            if (std::fabs(target_x - s_pill_x) > 0.35f ||
-                std::fabs(target_w - s_pill_w) > 0.35f)
-                ui_anim_request();
-            else
-            {
-                s_pill_x = target_x;
-                s_pill_w = target_w;
-            }
-            s_pill_tab = active_tab;
-        }
-        const ImVec2 pill0(s_pill_x, tray_y + tray_pad);
-        const ImVec2 pill1(s_pill_x + s_pill_w, tray_y + tray_pad + seg_h);
-        for (int i = 0; i < 3; ++i)
-        {
-            if (hov[i])
-            {
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                if (i != active_tab)
-                    tdl->AddRectFilled(ImVec2(seg_x[i], tray_y + tray_pad),
-                                       ImVec2(seg_x[i] + seg_w[i], tray_y + tray_pad + seg_h),
-                                       ui_overlay_u32(0.07f), seg_h * 0.5f);
-            }
-        }
-        tdl->AddRectFilled(pill0, pill1, ui_accent_u32(0.95f), seg_h * 0.5f);
-        tdl->AddRect(pill0, pill1,
-                     light ? IM_COL32(255, 255, 255, 75) : IM_COL32(255, 255, 255, 42),
-                     seg_h * 0.5f, 0, 1.0f);
-        for (int i = 0; i < 3; ++i)
-        {
-            const ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(seg_fs, FLT_MAX, 0.0f,
-                                                               tab_labels[i]);
-            const ImU32 tcol =
-                tab_disabled[i]
-                    ? ui_with_alpha(ui_text_muted_u32(), 0.48f)
-                    : (active_tab == i
-                           ? ui_col(ui_c().on_accent)
-                           : (hov[i] ? ui_text_u32() : ui_text_dim_u32()));
-            tdl->AddText(g_ui_fonts.medium, seg_fs,
-                         ImVec2(seg_x[i] + (seg_w[i] - ts.x) * 0.5f,
-                                tray_y + tray_pad + (seg_h - ts.y) * 0.5f),
-                         tcol, tab_labels[i]);
-        }
-        tab_content_y = origin.y + tray_h + tm.space_2;
-        ImGui::SetCursorScreenPos(ImVec2(origin.x, tab_content_y));
+        ImDrawList *bgdl = ImGui::GetWindowDrawList();
+        const ImU32 scrim = ui_theme_is_light() ? IM_COL32(0, 0, 0, 6)
+                                                : IM_COL32(0, 0, 0, 34);
+        const ImVec2 panel_end(panel_win_pos.x + panel_win_size.x,
+                               panel_win_pos.y + panel_win_size.y);
+        bgdl->AddRectFilled(panel_win_pos, panel_end, scrim);
+        if (state.settings.classic_separators)
+            bgdl->AddLine(panel_win_pos, ImVec2(panel_win_pos.x, panel_end.y),
+                          ui_overlay_u32(0.04f), 1.0f);
     }
 
     const int panel_tab = std::clamp(state.right_panel_tab, 0, 2);
@@ -1055,6 +1232,10 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         if (x1 <= x0 + 1.0f || y1 <= y0 + 1.0f)
             return;
         ImVec4 bg = ui_backdrop_sample(ImVec2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f));
+        const float scrim = (ui_theme_is_light() ? 6.0f : 34.0f) / 255.0f;
+        bg.x *= 1.0f - scrim;
+        bg.y *= 1.0f - scrim;
+        bg.z *= 1.0f - scrim;
         bg.w = (1.0f - tab_vis) * 0.78f;
         ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1),
                                                       ui_col(bg));
@@ -1087,10 +1268,32 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         else
         {
             const UiMetrics &pm = ui_m();
+            const float ls = pm.layout_scale;
             ImDrawList *hdl = ImGui::GetWindowDrawList();
-            const float art = std::min(74.0f * pm.layout_scale, content_w * 0.30f);
+            const float art = std::min(50.0f * ls, content_w * 0.26f);
+            const float gap = 12.0f * ls;
+            const float tx_off = art + gap;
+            const float tw = std::max(40.0f, content_w - tx_off);
+            const std::string clean_title = about_clean_title(
+                display.title.empty() ? "Unknown Title" : display.title, display.artist);
+            const float title_base = 20.0f;
+            const float title_fs = title_base * pm.text_scale;
+            const float title_line =
+                g_ui_fonts.semibold->CalcTextSizeA(title_fs, FLT_MAX, 0.0f, "Ag").y;
+            const float title_step = title_line + 1.0f * ls;
+            const std::vector<std::string> title_lines = about_wrap_lines(
+                g_ui_fonts.semibold, title_fs, clean_title, tw, 2);
+            const float artist_base = 14.5f;
+            const float artist_fs = artist_base * pm.text_scale;
+            const float artist_line =
+                g_ui_fonts.body->CalcTextSizeA(artist_fs, FLT_MAX, 0.0f, "Ag").y;
+            const float artist_gap = 2.0f * ls;
+            const float block_h = (float)title_lines.size() * title_step +
+                                  artist_gap + artist_line;
+            const float header_h = std::max(art, block_h);
+
             const ImVec2 start = ImGui::GetCursorScreenPos();
-            ImGui::InvisibleButton("##about_panel_cover", ImVec2(art, art));
+            ImGui::InvisibleButton("##about_header", ImVec2(content_w, header_h));
             const bool ah = ImGui::IsItemHovered();
             const bool ac = ImGui::IsItemClicked();
             if (ah)
@@ -1101,27 +1304,26 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             ui_draw_cover(hdl, display.thumbnail_url, start,
                           ImVec2(start.x + art, start.y + art), pm.radius_md, 1.0f,
                           UiIcon::Album, "about_panel", false, true);
-            const float tx = start.x + art + pm.space_3;
-            const float tw = std::max(40.0f, start.x + content_w - tx);
-            const std::string atitle = ui_ellipsize(
-                g_ui_fonts.semibold, 21.0f,
-                display.title.empty() ? "Unknown Title" : display.title, tw);
-            const std::string aartist = ui_ellipsize(
-                g_ui_fonts.body, 15.5f,
+            const float tx = start.x + tx_off;
+            float ty = start.y + std::max(0.0f, (header_h - block_h) * 0.5f);
+            for (const std::string &line : title_lines)
+            {
+                hdl->AddText(g_ui_fonts.semibold, title_fs, ImVec2(tx, ty),
+                             ui_text_u32(), line.c_str());
+                ty += title_step;
+            }
+            const std::string aartist = about_ellipsize_px(
+                g_ui_fonts.body, artist_fs,
                 display.artist.empty() ? "Unknown Artist" : display.artist, tw);
-            hdl->AddText(g_ui_fonts.semibold, 21.0f * pm.text_scale,
-                         ImVec2(tx, start.y + art * 0.24f),
-                         ui_text_u32(), atitle.c_str());
-            hdl->AddText(g_ui_fonts.body, 15.5f * pm.text_scale,
-                         ImVec2(tx, start.y + art * 0.24f + 27.0f * pm.text_scale),
-                         ui_text_dim_u32(), aartist.c_str());
+            hdl->AddText(g_ui_fonts.body, artist_fs,
+                         ImVec2(tx, ty + artist_gap),
+                         ui_with_alpha(ui_text_dim_u32(), 0.92f), aartist.c_str());
             if (ac)
             {
                 Track t = display;
                 open_album_from_track(state, t);
             }
-            ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + art + pm.space_3));
-            ImGui::Dummy(ImVec2(content_w, 1.0f));
+            ImGui::Dummy(ImVec2(content_w, 10.0f * ls));
             ui_song_about_inline(state, display, content_w,
                                  std::max(80.0f, ImGui::GetContentRegionAvail().y));
         }

@@ -308,6 +308,7 @@ void load_show(AppState &state, const PodcastShow &show)
         }
         state.repaint_requested = true;
     }
+    ui_history_navigate_current(state);
 
     AppState *sp = &state;
     const std::string id = show.browse_id;
@@ -474,13 +475,21 @@ void load_podcast_library(AppState &state)
     });
 }
 
+void ui_load_podcast_show(AppState &state, const PodcastShow &show)
+{
+    load_show(state, show);
+}
+
 void close_podcast_show(AppState &state)
 {
-    std::lock_guard<std::recursive_mutex> lock(state.podcast_mutex);
-    state.podcast_selected = PodcastShow{};
-    std::atomic_store(&state.podcast_episodes,
-                      std::shared_ptr<const std::vector<PodcastEpisode>>{});
-    state.podcast_tracks.clear();
+    {
+        std::lock_guard<std::recursive_mutex> lock(state.podcast_mutex);
+        state.podcast_selected = PodcastShow{};
+        std::atomic_store(&state.podcast_episodes,
+                          std::shared_ptr<const std::vector<PodcastEpisode>>{});
+        state.podcast_tracks.clear();
+    }
+    ui_history_navigate_current(state);
     state.repaint_requested = true;
 }
 
@@ -747,7 +756,7 @@ void draw_podcasts_panel(AppState &state)
                                  "Podcast search still works.") == 1)
             {
                 state.settings_focus_auth = true;
-                state.current_tab = Tab::Settings;
+                ui_activate_tab(state, Tab::Settings);
                 state.repaint_requested = true;
             }
         }

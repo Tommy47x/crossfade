@@ -456,8 +456,8 @@ void draw_stats_panel(AppState &state)
         state.artist_search_loading = true;
         std::atomic_store(&state.artist_search_results,
                           std::make_shared<const std::vector<ArtistSummary>>());
-        ui_invalidate_forward(state);
         state.current_tab = Tab::Artists;
+        ui_history_navigate_current(state);
         state.repaint_requested = true;
     };
 

@@ -235,6 +235,14 @@ void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, flo
         stroke_poly(dl, c, s, pts, 3, false, col, t);
         break;
     }
+    case UiIcon::SidebarToggle:
+    {
+        // Rounded panel with a vertical split line on the left.
+        dl->AddRect(p(c, s, -0.36f, -0.29f), p(c, s, 0.36f, 0.29f), col,
+                    s * 0.075f, 0, t);
+        stroke_line(dl, c, s, -0.12f, -0.29f, -0.12f, 0.29f, col, t);
+        break;
+    }
     case UiIcon::ChevronUp:
     {
         const float pts[][2] = {{-0.26f, 0.12f}, {0.0f, -0.14f}, {0.26f, 0.12f}};

@@ -1584,10 +1584,6 @@ void draw_studio_panel(AppState &state, MpvPlayer &player)
     save_project_if_due(state);
     handle_studio_shortcuts(state, player);
 
-    if (ui_section_header("Studio", "Songwriting"))
-    {
-    }
-
     // ---- Current beat ----
     if (state.studio_beat.id.empty())
     {

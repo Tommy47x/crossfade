@@ -356,7 +356,7 @@ void draw_stopped_hero(AppState &state, const PartyAnim &a, const PartyStatus &s
                        ImVec2(bx, btn_y), ImVec2(settings_w, btn_h), false, t, true))
     {
         state.settings_focus_party = true;
-        state.current_tab = Tab::Settings;
+        ui_activate_tab(state, Tab::Settings);
         state.repaint_requested = true;
         ui_anim_request();
     }
@@ -675,7 +675,7 @@ void draw_guest_queue(AppState &state, const PartyAnim &a)
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ht);
     if (ui_section_header("Guest requests", meta.c_str(), "Open Up Next"))
     {
-        state.current_tab = Tab::Queue;
+        ui_activate_tab(state, Tab::Queue);
         state.repaint_requested = true;
         ui_anim_request();
     }
@@ -1111,7 +1111,7 @@ void draw_party_chip(AppState &state)
 
     if (clicked)
     {
-        state.current_tab = Tab::Party;
+        ui_activate_tab(state, Tab::Party);
         state.repaint_requested = true;
     }
     if (hovered)

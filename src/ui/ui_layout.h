@@ -11,6 +11,11 @@ struct AppLayout
     bool narrow = false;
     bool sidebar_rail = false;
     float sidebar_w = 0.0f;
+    // 0.0 = collapsed icon rail, 1.0 = expanded sidebar. Drives the full
+    // sidebar morph so widths, icon positions and labels move together.
+    float sidebar_t = 1.0f;
+    float sidebar_rail_w = 0.0f;
+    float sidebar_expanded_w = 0.0f;
     float header_h = 0.0f;
     float bottom_h = 0.0f;
     // Inactive band below the controls when the window touches the screen edge

@@ -17,11 +17,13 @@
 #include "power.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <vector>
 #include <string>
 
 namespace
@@ -283,6 +285,429 @@ void draw_cover(ImDrawList *dl, const std::string &url, ImVec2 pmin, ImVec2 pmax
     dl->AddRect(pmin, pmax,
                 ui_with_alpha(IM_COL32(255, 255, 255, 255), 0.08f * alpha), rounding, 0,
                 1.0f);
+}
+
+struct AboutTextLink
+{
+    ImVec2 p0;
+    ImVec2 p1;
+    std::string url;
+};
+
+bool about_utf8_decode(const std::string &s, size_t i, uint32_t &cp, size_t &len)
+{
+    const size_t n = s.size();
+    if (i >= n)
+    {
+        cp = 0;
+        len = 0;
+        return false;
+    }
+    const unsigned char c = (unsigned char)s[i];
+    if (c < 0x80)
+    {
+        cp = c;
+        len = 1;
+        return true;
+    }
+    int need = 0;
+    uint32_t val = 0;
+    if ((c & 0xE0) == 0xC0)
+    {
+        need = 1;
+        val = c & 0x1F;
+    }
+    else if ((c & 0xF0) == 0xE0)
+    {
+        need = 2;
+        val = c & 0x0F;
+    }
+    else if ((c & 0xF8) == 0xF0)
+    {
+        need = 3;
+        val = c & 0x07;
+    }
+    else
+    {
+        cp = 0xFFFD;
+        len = 1;
+        return false;
+    }
+    if (i + (size_t)need >= n)
+    {
+        cp = 0xFFFD;
+        len = 1;
+        return false;
+    }
+    for (int k = 1; k <= need; ++k)
+    {
+        const unsigned char b = (unsigned char)s[i + (size_t)k];
+        if ((b & 0xC0) != 0x80)
+        {
+            cp = 0xFFFD;
+            len = 1;
+            return false;
+        }
+        val = (val << 6) | (b & 0x3F);
+    }
+    cp = val;
+    len = (size_t)need + 1;
+    return true;
+}
+
+bool about_is_emoji_or_pictograph(uint32_t cp)
+{
+    return (cp >= 0x1F000 && cp <= 0x1FAFF) ||
+           (cp >= 0x2600 && cp <= 0x27BF) ||
+           (cp >= 0x2B00 && cp <= 0x2BFF) ||
+           (cp >= 0x2300 && cp <= 0x23FF) ||
+           (cp >= 0xE0000 && cp <= 0xE007F) ||
+           cp == 0x200D || cp == 0xFE0E || cp == 0xFE0F || cp == 0x20E3 ||
+           cp == 0x200B || cp == 0x2060 || cp == 0xFFFD;
+}
+
+bool about_is_leading_bullet(uint32_t cp)
+{
+    if (cp == '?' || cp == 0xFFFD)
+        return true;
+    switch (cp)
+    {
+    case 0x2022: case 0x2023: case 0x2043: case 0x2219:
+    case 0x25A0: case 0x25A1: case 0x25AA: case 0x25AB:
+    case 0x25B6: case 0x25B8: case 0x25BA: case 0x25C6:
+    case 0x25C7: case 0x25CB: case 0x25CF: case 0x25E6:
+    case 0x27A2: case 0x27A4: case 0x27A5: case 0x27B6:
+    case 0x2190: case 0x2192: case 0x27F6:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string about_trim(const std::string &v)
+{
+    size_t a = 0, b = v.size();
+    while (a < b && (v[a] == ' ' || v[a] == '\t')) ++a;
+    while (b > a && (v[b - 1] == ' ' || v[b - 1] == '\t')) --b;
+    return v.substr(a, b - a);
+}
+
+// Display-only cleanup for YouTube descriptions: drop unrenderable
+// emoji/pictograph code points, normalize non-breaking spaces, trim orphaned
+// leading "?"/bullet glyphs left behind, collapse repeated spaces and
+// consecutive blank lines. Valid UTF-8 (Romanian, Cyrillic, punctuation) is
+// copied through untouched.
+std::string clean_about_description(const std::string &raw)
+{
+    std::string filtered;
+    filtered.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();)
+    {
+        if (raw[i] == '\r')
+        {
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0;
+        size_t len = 0;
+        const bool ok = about_utf8_decode(raw, i, cp, len);
+        if (!ok)
+        {
+            i += std::max<size_t>(1, len);
+            continue;
+        }
+        if (cp == 0x00A0 || cp == 0x2007 || cp == 0x202F)
+        {
+            filtered.push_back(' ');
+            i += len;
+            continue;
+        }
+        if (about_is_emoji_or_pictograph(cp))
+        {
+            i += len;
+            continue;
+        }
+        filtered.append(raw, i, len);
+        i += len;
+    }
+
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= filtered.size())
+    {
+        size_t nl = filtered.find('\n', pos);
+        const std::string raw_line = filtered.substr(
+            pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? filtered.size() + 1 : nl + 1;
+
+        std::string line = about_trim(raw_line);
+        // Strip leading stray '?' or bullet symbols (possibly several).
+        size_t p = 0;
+        while (p < line.size())
+        {
+            size_t len = 0;
+            uint32_t cp = 0;
+            if (!about_utf8_decode(line, p, cp, len))
+            {
+                ++p;
+                continue;
+            }
+            if (cp == ' ' || cp == '\t' || about_is_leading_bullet(cp))
+            {
+                p += len;
+                continue;
+            }
+            break;
+        }
+        line = line.substr(p);
+        // Collapse runs of spaces/tabs into one, then trim both ends.
+        std::string clean;
+        clean.reserve(line.size());
+        bool prev_space = false;
+        for (size_t i = 0; i < line.size();)
+        {
+            uint32_t cp = 0;
+            size_t len = 0;
+            if (!about_utf8_decode(line, i, cp, len))
+                len = 1;
+            if (cp == ' ' || cp == '\t')
+            {
+                if (!prev_space)
+                    clean.push_back(' ');
+                prev_space = true;
+                i += len;
+                continue;
+            }
+            prev_space = false;
+            clean.append(line, i, len);
+            i += len;
+        }
+        clean = about_trim(clean);
+        lines.push_back(std::move(clean));
+    }
+    // Collapse multiple blank lines to at most one.
+    std::vector<std::string> out_lines;
+    bool last_blank = false;
+    for (const std::string &l : lines)
+    {
+        const bool blank = l.empty();
+        if (blank)
+        {
+            if (last_blank || out_lines.empty())
+                continue;
+            out_lines.push_back(std::string());
+            last_blank = true;
+        }
+        else
+        {
+            out_lines.push_back(l);
+            last_blank = false;
+        }
+    }
+    while (!out_lines.empty() && out_lines.back().empty())
+        out_lines.pop_back();
+    std::string out;
+    for (size_t i = 0; i < out_lines.size(); ++i)
+    {
+        if (i)
+            out.push_back('\n');
+        out += out_lines[i];
+    }
+    return out;
+}
+
+bool about_is_url_token(const std::string &tok)
+{
+    if (tok.size() >= 7)
+    {
+        std::string p = tok.substr(0, 7);
+        for (char &c : p)
+            c = (char)std::tolower((unsigned char)c);
+        if (p == "http://")
+            return true;
+    }
+    if (tok.size() >= 8)
+    {
+        std::string p = tok.substr(0, 8);
+        for (char &c : p)
+            c = (char)std::tolower((unsigned char)c);
+        if (p == "https://")
+            return true;
+    }
+    if (tok.size() >= 4)
+    {
+        std::string p = tok.substr(0, 4);
+        for (char &c : p)
+            c = (char)std::tolower((unsigned char)c);
+        if (p == "www.")
+            return true;
+    }
+    return false;
+}
+
+std::string about_url_target(const std::string &tok)
+{
+    std::string url = tok;
+    while (!url.empty() && (url.back() == '.' || url.back() == ',' ||
+                            url.back() == ';' || url.back() == ')' ||
+                            url.back() == ']' || url.back() == '}' ||
+                            url.back() == '!' || url.back() == '?'))
+        url.pop_back();
+    if (url.rfind("www.", 0) == 0)
+        url = "https://" + url;
+    return url;
+}
+
+// Wrapped, high-contrast description text with custom line spacing and
+// inline accent styling for URLs/@handles. URLs are clickable in place.
+void draw_about_description_text(const std::string &text, float width)
+{
+    if (text.empty() || width <= 1.0f)
+        return;
+    const UiMetrics &m = ui_m();
+    const float ls = m.layout_scale;
+    ImFont *font = g_ui_fonts.body;
+    const float fs = 20.0f * m.text_scale;
+    const float line_h = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, "Ag").y + 4.0f * ls;
+    const float para_gap = 10.0f * ls;
+    const float space_w = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, " ").x;
+    const ImU32 ink = ui_theme_is_light()
+                          ? ui_text_u32()
+                          : ui_with_alpha(ui_text_u32(), 0.84f);
+    const ImU32 link_col = ui_accent_text_u32();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float right = origin.x + width;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    std::vector<AboutTextLink> links;
+    float y = origin.y;
+    bool any = false;
+
+    auto draw_piece = [&](const std::string &piece, float x, float py, bool link,
+                          const std::string &url) {
+        if (piece.empty())
+            return;
+        dl->AddText(font, fs, ImVec2(x, py), link ? link_col : ink, piece.c_str());
+        if (link && !url.empty())
+        {
+            const float pw = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, piece.c_str()).x;
+            links.push_back(AboutTextLink{ImVec2(x, py), ImVec2(x + pw, py + line_h), url});
+        }
+    };
+
+    size_t pos = 0;
+    while (pos <= text.size())
+    {
+        const size_t nl = text.find('\n', pos);
+        const std::string line = text.substr(
+            pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? text.size() + 1 : nl + 1;
+        if (line.empty())
+        {
+            if (any)
+                y += para_gap;
+            continue;
+        }
+
+        std::vector<std::string> tokens;
+        size_t i = 0;
+        while (i < line.size())
+        {
+            while (i < line.size() && line[i] == ' ') ++i;
+            if (i >= line.size())
+                break;
+            size_t j = i;
+            while (j < line.size() && line[j] != ' ') ++j;
+            tokens.push_back(line.substr(i, j - i));
+            i = j;
+        }
+
+        float x = origin.x;
+        bool line_has = false;
+        for (const std::string &tok : tokens)
+        {
+            const float tw = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, tok.c_str()).x;
+            if (line_has && x + space_w + tw > right)
+            {
+                y += line_h;
+                x = origin.x;
+                line_has = false;
+            }
+            if (!line_has && tw > width)
+            {
+                // Long unbroken token/URL: split into UTF-8-safe chunks that
+                // fit the column.
+                const bool link = about_is_url_token(tok) || tok[0] == '@';
+                const std::string url = about_is_url_token(tok) ? about_url_target(tok) : "";
+                size_t cp_pos = 0;
+                while (cp_pos < tok.size())
+                {
+                    size_t end = cp_pos;
+                    while (end < tok.size())
+                    {
+                        uint32_t cp = 0;
+                        size_t len = 0;
+                        if (!about_utf8_decode(tok, end, cp, len))
+                            len = 1;
+                        if (end + len > tok.size())
+                            len = tok.size() - end;
+                        const std::string cand = tok.substr(cp_pos, end + len - cp_pos);
+                        if (end > cp_pos &&
+                            font->CalcTextSizeA(fs, FLT_MAX, 0.0f, cand.c_str()).x > width)
+                            break;
+                        end += len;
+                    }
+                    if (end == cp_pos)
+                    {
+                        uint32_t cp = 0;
+                        size_t len = 0;
+                        if (!about_utf8_decode(tok, cp_pos, cp, len))
+                            len = 1;
+                        end = cp_pos + std::max<size_t>(1, len);
+                    }
+                    const std::string chunk = tok.substr(cp_pos, end - cp_pos);
+                    draw_piece(chunk, origin.x, y, link, url);
+                    y += line_h;
+                    cp_pos = end;
+                }
+                any = true;
+                continue;
+            }
+            if (line_has)
+                x += space_w;
+            const bool link = about_is_url_token(tok) || tok[0] == '@';
+            const std::string url = about_is_url_token(tok) ? about_url_target(tok) : "";
+            draw_piece(tok, x, y, link, url);
+            x += tw;
+            line_has = true;
+        }
+        if (line_has)
+            y += line_h;
+        any = true;
+    }
+
+    const float total_h = std::max(0.0f, y - origin.y);
+    if (total_h > 0.0f)
+        ImGui::Dummy(ImVec2(width, total_h));
+
+    if (!links.empty())
+    {
+        const ImVec2 cmin = dl->GetClipRectMin();
+        const ImVec2 cmax = dl->GetClipRectMax();
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        for (const AboutTextLink &hit : links)
+        {
+            if (mouse.x < hit.p0.x || mouse.x > hit.p1.x ||
+                mouse.y < hit.p0.y || mouse.y > hit.p1.y ||
+                mouse.y < cmin.y || mouse.y > cmax.y)
+                continue;
+            if (!ImGui::IsWindowHovered())
+                continue;
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+                ui_open_external_url(hit.url);
+            break;
+        }
+    }
 }
 
 void finish_close()
@@ -1164,7 +1589,12 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
     }
     else
     {
-        std::string stats;
+        auto dim_col = [](const ImVec4 &c, float a) {
+            ImVec4 o = c;
+            o.w *= a;
+            return o;
+        };
+        std::string stats1;
         auto count_up = [&](const std::string &raw) {
             const long long v = std::atoll(raw.c_str());
             if (v <= 0)
@@ -1173,7 +1603,7 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
         };
         const std::string views = count_up(view.view_count);
         if (!views.empty())
-            stats = views + " views";
+            stats1 = views + " views";
         std::string uploaded = view.publish_date;
         if (uploaded.empty() && view.upload_date.size() == 8)
             uploaded = view.upload_date.substr(0, 4) + "-" +
@@ -1188,22 +1618,22 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
             state.repaint_requested = true;
         }
         if (!likes.empty())
-            stats += (stats.empty() ? "" : "  \xC2\xB7  ") + likes + " likes";
-        if (!uploaded.empty())
-            stats += (stats.empty() ? "" : "  \xC2\xB7  ") + std::string("Uploaded ") + uploaded;
-        if (!view.category.empty())
-            stats += (stats.empty() ? "" : "  \xC2\xB7  ") + view.category;
-        if (!view.track.album.empty())
-            stats += (stats.empty() ? "" : "  \xC2\xB7  ") + view.track.album;
-        if (!stats.empty())
+            stats1 += (stats1.empty() ? "" : "  \xC2\xB7  ") + likes + " likes";
+        if (!stats1.empty())
         {
             ui_push_small();
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
-            ImGui::TextColored(ui_c().text_dim, "%s", stats.c_str());
-            ImGui::PopTextWrapPos();
+            ImGui::TextColored(dim_col(ui_c().text_dim, 0.95f), "%s",
+                               stats1.c_str());
             ImGui::PopFont();
-            ImGui::Dummy(ImVec2(0.0f, m.space_2));
         }
+        if (!uploaded.empty())
+        {
+            ui_push_small();
+            ImGui::TextColored(dim_col(ui_c().text_dim, 0.72f),
+                               "Uploaded %s", uploaded.c_str());
+            ImGui::PopFont();
+        }
+        ImGui::Dummy(ImVec2(0.0f, m.space_2));
 
         // Reserved status row above About. It holds the animated likes-and-
         // comments loader while the slow extras pass runs, then stays as an
@@ -1216,50 +1646,27 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
                                  status_h, view.extras_loading && !view.failed,
                                  &state);
 
-        bool desc_typing = false;
-        if (!view.description.empty())
+        const std::string clean_desc = clean_about_description(view.description);
+        if (!clean_desc.empty())
         {
-            if (g_inline_desc_start < 0.0)
-                g_inline_desc_start = ImGui::GetTime();
-            const double dur =
-                std::max(0.45, std::min(3.5, (double)view.description.size() / 120.0));
-            desc_typing = (ImGui::GetTime() - g_inline_desc_start) < dur;
-        }
-        if (!view.description.empty())
-        {
-            ui_section_header("About");
-            const std::string &full = view.description;
-            const double dur =
-                std::max(0.45, std::min(3.5, (double)full.size() / 120.0));
-            const float dt = (float)std::min(
-                1.0, (ImGui::GetTime() - g_inline_desc_start) / dur);
-            size_t n = (size_t)((double)full.size() * dt);
-            while (n < full.size() && ((unsigned char)full[n] & 0xC0) == 0x80)
-                ++n;
-            std::string shown = full.substr(0, n);
-            const bool typing = desc_typing;
-            if (typing)
-            {
-                shown += "\xE2\x96\x8C";
-                ui_anim_request();
-                state.repaint_requested = true;
-            }
-            ui_push_small();
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
-            ImGui::TextColored(ui_c().text_muted, "%s", shown.c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::PopFont();
-            if (!typing)
-                ui_draw_text_links(full);
+            const float lab_fs = 12.5f * m.text_scale;
+            const ImVec2 lp = ImGui::GetCursorScreenPos();
+            const ImVec2 lsz = g_ui_fonts.medium->CalcTextSizeA(
+                lab_fs, FLT_MAX, 0.0f, "DESCRIPTION");
+            ImDrawList *ddl = ImGui::GetWindowDrawList();
+            ddl->AddText(g_ui_fonts.medium, lab_fs,
+                         ImVec2(lp.x, lp.y + 2.0f * ls),
+                         ui_with_alpha(ui_text_dim_u32(), 0.82f), "DESCRIPTION");
+            ImGui::Dummy(ImVec2(inner_w, lsz.y + 8.0f * ls));
+            draw_about_description_text(clean_desc, inner_w);
         }
         else
         {
-            ui_section_header("About");
             ui_push_small();
-            ImGui::TextColored(ui_c().text_muted, "No description for this track.");
+            ImGui::TextColored(dim_col(ui_c().text_dim, 0.80f),
+                               "No description for this track.");
             ImGui::PopFont();
         }
-
 
         if (!view.comments.empty())
         {
@@ -1401,6 +1808,43 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
                 }
                 ImGui::PopStyleVar();
             }
+        }
+    }
+
+    // Give the last row room above the bottom edge fade.
+    ImGui::Dummy(ImVec2(0.0f, 34.0f * ls));
+    {
+        ImDrawList *fdl = ImGui::GetWindowDrawList();
+        const ImVec2 clip_min = fdl->GetClipRectMin();
+        const ImVec2 clip_max = fdl->GetClipRectMax();
+        const float max_scroll = ImGui::GetScrollMaxY();
+        const float scroll = ImGui::GetScrollY();
+        const float fade_h = 36.0f * ls;
+        if (max_scroll > 1.0f && clip_max.y - clip_min.y > fade_h * 2.0f)
+        {
+            auto bg_at = [&](float y) {
+                ImVec4 c = ui_backdrop_sample(
+                    ImVec2((clip_min.x + clip_max.x) * 0.5f, y));
+                const float scrim = (ui_theme_is_light() ? 6.0f : 34.0f) / 255.0f;
+                c.x *= 1.0f - scrim;
+                c.y *= 1.0f - scrim;
+                c.z *= 1.0f - scrim;
+                c.w = 1.0f;
+                return c;
+            };
+            const ImVec4 top_bg = bg_at(clip_min.y);
+            const ImVec4 bot_bg = bg_at(clip_max.y);
+            const ImU32 top_solid = ui_with_alpha(ui_col(top_bg), 0.96f);
+            const ImU32 top_clear = ui_with_alpha(ui_col(top_bg), 0.0f);
+            const ImU32 bot_solid = ui_with_alpha(ui_col(bot_bg), 0.96f);
+            const ImU32 bot_clear = ui_with_alpha(ui_col(bot_bg), 0.0f);
+            if (scroll > 1.0f)
+                fdl->AddRectFilledMultiColor(
+                    clip_min, ImVec2(clip_max.x, clip_min.y + fade_h),
+                    top_solid, top_solid, top_clear, top_clear);
+            fdl->AddRectFilledMultiColor(
+                ImVec2(clip_min.x, clip_max.y - fade_h), clip_max,
+                bot_clear, bot_clear, bot_solid, bot_solid);
         }
     }
 

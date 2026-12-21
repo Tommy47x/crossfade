@@ -1270,8 +1270,7 @@ int app_run(int argc, char **argv)
 
     ui_notify_set_open_settings([]()
     {
-        ui_invalidate_forward(g_state);
-        g_state.current_tab = Tab::Settings;
+        ui_activate_tab(g_state, Tab::Settings);
     });
 
     start_writeback_worker();
@@ -1352,6 +1351,7 @@ int app_run(int argc, char **argv)
         g_state.pending_video_url = playable_track_url(r.track_id, r.track_url);
     }
 
+    ui_history_init(g_state);
     diagnostics::mark("session-restore");
 
     g_state.home_refreshing = !defer_backend;
@@ -1664,6 +1664,35 @@ int app_run(int argc, char **argv)
                     const SDL_Keymod mod = (SDL_Keymod)event.key.keysym.mod;
                     const uint32_t mods = shortcut_mods_from_sdl(mod);
                     const int key = (int)event.key.keysym.sym;
+                    // Global sidebar toggle (S + Ctrl+B alias) and browser-style
+                    // Alt+Left / Alt+Right history shortcuts. Handled before
+                    // ImGui sees the key so focused widgets never swallow them.
+                    if (!event.key.repeat && !ui_kbd::popup_open())
+                    {
+                        const bool sidebar_key =
+                            shortcut_matches("toggle_sidebar", key, mods) ||
+                            (key == SDLK_b && (mods & SHORTCUT_MOD_CTRL) &&
+                             !(mods & (SHORTCUT_MOD_SHIFT | SHORTCUT_MOD_ALT)));
+                        if (sidebar_key)
+                        {
+                            g_state.sidebar_collapsed = !g_state.sidebar_collapsed;
+                            g_state.sidebar_force_expanded = !g_state.sidebar_collapsed;
+                            g_state.repaint_requested = true;
+                            continue;
+                        }
+                        const bool alt_only =
+                            (mods & SHORTCUT_MOD_ALT) &&
+                            !(mods & (SHORTCUT_MOD_CTRL | SHORTCUT_MOD_SHIFT));
+                        if (alt_only && (key == SDLK_LEFT || key == SDLK_RIGHT))
+                        {
+                            if (key == SDLK_LEFT)
+                                ui_go_back(g_state);
+                            else
+                                ui_go_forward(g_state);
+                            g_state.repaint_requested = true;
+                            continue;
+                        }
+                    }
                     if (!event.key.repeat &&
                         (shortcut_matches("immersive_lyrics", key, mods) ||
                          (key == SDLK_KP_ENTER &&
@@ -1758,6 +1787,21 @@ int app_run(int argc, char **argv)
 
                 if (event.type == SDL_MOUSEBUTTONDOWN)
                 {
+                    // Side mouse buttons (X1/X2, buttons 4/5) mirror browser
+                    // Back/Forward when no text field is focused.
+                    if (!ImGui::GetIO().WantTextInput && !ui_kbd::popup_open())
+                    {
+                        if (event.button.button == SDL_BUTTON_X1)
+                        {
+                            ui_go_back(g_state);
+                            g_state.repaint_requested = true;
+                        }
+                        else if (event.button.button == SDL_BUTTON_X2)
+                        {
+                            ui_go_forward(g_state);
+                            g_state.repaint_requested = true;
+                        }
+                    }
                     // A click means the user is taking control; stop any
                     // momentum so the clicked target doesn't drift away.
                     reset_pointer_gestures();
@@ -1853,25 +1897,15 @@ int app_run(int argc, char **argv)
                         g_state.video_theater = !g_state.video_theater;
                         g_state.repaint_requested = true;
                     }
-                    else if (hit("toggle_sidebar"))
-                    {
-                        g_state.sidebar_collapsed = !g_state.sidebar_collapsed;
-                        g_state.sidebar_force_expanded = !g_state.sidebar_collapsed;
-                        g_state.repaint_requested = true;
-                    }
                     else if (hit("queue"))
                     {
                         if (g_state.current_tab != Tab::Queue)
-                        {
-                            g_state.pre_queue_tab = g_state.current_tab;
-                            ui_invalidate_forward(g_state);
-                        }
-                        g_state.current_tab = Tab::Queue;
+                            ui_activate_tab(g_state, Tab::Queue);
                         g_state.repaint_requested = true;
                     }
                     else if (hit("party"))
                     {
-                        g_state.current_tab = Tab::Party;
+                        ui_activate_tab(g_state, Tab::Party);
                         g_state.repaint_requested = true;
                     }
                     else if (hit("shortcut_help"))
@@ -1891,8 +1925,7 @@ int app_run(int argc, char **argv)
                     }
                     else if (hit("settings"))
                     {
-                        ui_invalidate_forward(g_state);
-                        g_state.current_tab = Tab::Settings;
+                        ui_activate_tab(g_state, Tab::Settings);
                         g_state.repaint_requested = true;
                     }
                     else if (hit("focus_search") || hit("focus_search_alt"))
@@ -1904,9 +1937,7 @@ int app_run(int argc, char **argv)
                             g_state.current_tab != Tab::Playlists &&
                             g_state.current_tab != Tab::Podcasts)
                         {
-                            ui_invalidate_forward(g_state);
-                            g_state.current_tab = Tab::Home;
-                            g_state.current_playlist_source = PlaylistSource::HOME;
+                            ui_activate_tab(g_state, Tab::Home);
                         }
                         g_state.focus_search_requested = true;
                         g_state.repaint_requested = true;

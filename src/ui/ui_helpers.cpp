@@ -61,6 +61,45 @@ std::vector<std::string> extract_urls(const std::string &text)
     return out;
 }
 
+void ui_draw_page_heading(const char *title, const char *subtitle)
+{
+    if (!title || !*title)
+        return;
+    const UiMetrics &m = ui_m();
+    const float avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float title_base = 27.0f;
+    const float title_fs = title_base * m.text_scale;
+    const std::string title_draw =
+        ui_ellipsize(g_ui_fonts.semibold, title_base, title, avail);
+    const ImVec2 title_sz = g_ui_fonts.semibold->CalcTextSizeA(
+        title_fs, FLT_MAX, 0.0f, title_draw.c_str());
+    const bool has_sub = subtitle && *subtitle;
+    const float sub_base = 14.5f;
+    const float sub_fs = sub_base * m.text_scale;
+    std::string sub_draw;
+    ImVec2 sub_sz(0.0f, 0.0f);
+    if (has_sub)
+    {
+        sub_draw = ui_ellipsize(g_ui_fonts.body, sub_base, subtitle, avail);
+        sub_sz = g_ui_fonts.body->CalcTextSizeA(
+            sub_fs, FLT_MAX, 0.0f, sub_draw.c_str());
+    }
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddText(g_ui_fonts.semibold, title_fs, origin, ui_text_u32(),
+                title_draw.c_str());
+    float total_h = title_sz.y;
+    if (has_sub)
+    {
+        const float gap = 2.0f * m.layout_scale;
+        dl->AddText(g_ui_fonts.body, sub_fs,
+                    ImVec2(origin.x, origin.y + title_sz.y + gap),
+                    ui_with_alpha(ui_text_dim_u32(), 0.78f), sub_draw.c_str());
+        total_h += gap + sub_sz.y;
+    }
+    ImGui::Dummy(ImVec2(avail, total_h + m.space_4));
+}
+
 void ui_draw_text_links(const std::string &text)
 {
     const std::vector<std::string> urls = extract_urls(text);
@@ -359,111 +398,413 @@ void queue_clear(AppState &state)
               &undo_queue_clear);
 }
 
+// ----------------------------------------------------------------------
+// Page history stack
+// ----------------------------------------------------------------------
+static bool g_history_restoring = false;
+static bool g_nav_scroll_capture = false;
+static float g_nav_last_scroll_y = 0.0f;
+static uint32_t g_nav_last_scroll_id = 0;
+static bool g_nav_restore_pending = false;
+static float g_nav_restore_y = 0.0f;
+static uint32_t g_nav_restore_id = 0;
+static int g_nav_restore_frame = -1;
+
+void ui_nav_scroll_capture(bool active)
+{
+    g_nav_scroll_capture = active;
+}
+
+bool ui_nav_scroll_restored_this_frame()
+{
+    return g_nav_restore_frame == ImGui::GetFrameCount();
+}
+
+static std::string current_search_text(const AppState &state)
+{
+    if (state.current_tab == Tab::Home)
+    {
+        if (state.settings.search_on_enter && state.search_draft[0] != '\0')
+            return state.search_draft;
+        return state.search_buffer;
+    }
+    return std::string();
+}
+
+static AppState::NavEntry make_nav_entry(const AppState &state)
+{
+    AppState::NavEntry e;
+    e.page = state.current_tab;
+    e.source = (PlaylistSource)state.current_playlist_source.load();
+    e.playlist_index = state.selected_playlist_index;
+    e.query = current_search_text(state);
+    switch (e.page)
+    {
+    case Tab::Album:
+        e.entity_id = state.album_browse_id;
+        e.entity_name = state.album_title;
+        break;
+    case Tab::Artist:
+        e.entity_id = state.artist_browse_id;
+        e.entity_name = state.artist_name;
+        break;
+    case Tab::Playlists:
+        if (!state.playlists_youtube_id.empty())
+        {
+            e.entity_id = "yt:" + state.playlists_youtube_id;
+            for (const auto &yt : state.youtube_playlists)
+                if (yt.id == state.playlists_youtube_id)
+                {
+                    e.entity_name = yt.title;
+                    break;
+                }
+        }
+        else if (state.selected_playlist_index >= 0 &&
+                 state.selected_playlist_index < (int)state.playlists.size())
+        {
+            const Playlist &pl = state.playlists[state.selected_playlist_index];
+            e.entity_id = "pl:" + pl.name;
+            e.entity_name = pl.name;
+        }
+        break;
+    case Tab::Podcasts:
+        if (!state.podcast_selected.browse_id.empty())
+        {
+            e.entity_id = state.podcast_selected.browse_id;
+            e.entity_name = state.podcast_selected.title;
+        }
+        break;
+    default:
+        break;
+    }
+    return e;
+}
+
+void ui_history_init(AppState &state)
+{
+    if (!state.history.empty() && state.history_index >= 0 &&
+        state.history_index < (int)state.history.size())
+        return;
+    state.history.clear();
+    AppState::NavEntry e = make_nav_entry(state);
+    e.scroll_y = 0.0f;
+    e.scroll_id = 0;
+    state.history.push_back(e);
+    state.history_index = 0;
+    g_nav_last_scroll_y = 0.0f;
+    g_nav_last_scroll_id = 0;
+    g_nav_restore_pending = false;
+}
+
+void ui_history_sync_active(AppState &state)
+{
+    ui_history_init(state);
+    if (state.history_index < 0 ||
+        state.history_index >= (int)state.history.size())
+        return;
+    AppState::NavEntry &cur = state.history[state.history_index];
+    if (cur.page != state.current_tab)
+        return;
+    const AppState::NavEntry now = make_nav_entry(state);
+    if (cur.page == Tab::Home)
+        cur.query = now.query;
+    if (!now.entity_id.empty() && now.entity_id != cur.entity_id)
+        cur.entity_id = now.entity_id;
+    if (!now.entity_name.empty())
+        cur.entity_name = now.entity_name;
+    cur.source = now.source;
+    cur.playlist_index = now.playlist_index;
+}
+
+void ui_history_navigate_current(AppState &state)
+{
+    if (g_history_restoring)
+        return;
+    ui_history_init(state);
+    AppState::NavEntry &cur = state.history[state.history_index];
+    cur.scroll_y = g_nav_last_scroll_y;
+    cur.scroll_id = g_nav_last_scroll_id;
+
+    AppState::NavEntry next = make_nav_entry(state);
+    const bool same = next.page == cur.page && next.entity_id == cur.entity_id;
+    if (same)
+    {
+        // Same page + entity: update the active entry in place and scroll to
+        // top instead of pushing a duplicate history entry.
+        if (next.page == Tab::Home)
+            cur.query = next.query;
+        if (!next.entity_name.empty())
+            cur.entity_name = next.entity_name;
+        cur.source = next.source;
+        cur.playlist_index = next.playlist_index;
+        g_nav_restore_pending = true;
+        g_nav_restore_y = 0.0f;
+        g_nav_restore_id = 0;
+        g_nav_last_scroll_y = 0.0f;
+        g_nav_last_scroll_id = 0;
+        state.repaint_requested = true;
+        return;
+    }
+
+    if (state.history_index + 1 < (int)state.history.size())
+        state.history.resize((size_t)state.history_index + 1);
+    next.scroll_y = 0.0f;
+    next.scroll_id = 0;
+    state.history.push_back(next);
+    if (state.history.size() > 50)
+        state.history.erase(state.history.begin(),
+                            state.history.begin() +
+                                ((int)state.history.size() - 50));
+    state.history_index = (int)state.history.size() - 1;
+    g_nav_restore_pending = true;
+    g_nav_restore_y = 0.0f;
+    g_nav_restore_id = 0;
+    g_nav_last_scroll_y = 0.0f;
+    g_nav_last_scroll_id = 0;
+    state.repaint_requested = true;
+}
+
+bool ui_can_go_back(const AppState &state)
+{
+    return state.history_index > 0;
+}
+
+bool ui_can_go_forward(const AppState &state)
+{
+    return state.history_index >= 0 &&
+           state.history_index + 1 < (int)state.history.size();
+}
+
+static bool history_apply_entry(AppState &state, const AppState::NavEntry &e)
+{
+    g_history_restoring = true;
+    bool ok = true;
+    switch (e.page)
+    {
+    case Tab::Album:
+        if (e.entity_id.empty())
+            ok = false;
+        else
+        {
+            open_album_view(state, e.entity_id);
+            if (state.current_tab != Tab::Album ||
+                state.album_browse_id != e.entity_id)
+            {
+                // The browse id may still be loading from cache; if the tab
+                // switched, consider it applied; otherwise treat as stale.
+                if (state.current_tab != Tab::Album)
+                    ok = false;
+            }
+        }
+        break;
+    case Tab::Artist:
+        if (e.entity_id.empty())
+            ok = false;
+        else
+        {
+            open_artist_view(state, e.entity_id, e.entity_name, false);
+            if (state.current_tab != Tab::Artist)
+                ok = false;
+        }
+        break;
+    case Tab::Playlists:
+    {
+        if (e.entity_id.rfind("yt:", 0) == 0)
+        {
+            const std::string id = e.entity_id.substr(3);
+            state.playlists_youtube_id = id;
+            state.selected_playlist_index = -1;
+            ui_activate_tab(state, Tab::Playlists);
+            state.current_playlist_source = PlaylistSource::YOUTUBE_PLAYLIST;
+            // If the account playlist disappeared, fall back to the list.
+            bool found = false;
+            for (const auto &yt : state.youtube_playlists)
+                if (yt.id == id)
+                {
+                    found = true;
+                    break;
+                }
+            if (!found && state.youtube_playlists_loaded)
+            {
+                state.playlists_youtube_id.clear();
+                state.current_playlist_source = PlaylistSource::PLAYLIST;
+            }
+        }
+        else if (e.entity_id.rfind("pl:", 0) == 0)
+        {
+            const std::string name = e.entity_id.substr(3);
+            state.playlists_youtube_id.clear();
+            state.selected_playlist_index = -1;
+            ui_activate_tab(state, Tab::Playlists);
+            int found = -1;
+            for (int i = 0; i < (int)state.playlists.size(); ++i)
+                if (state.playlists[i].name == name)
+                {
+                    found = i;
+                    break;
+                }
+            if (found < 0)
+            {
+                // Deleted playlist: skip this stale history target.
+                ok = false;
+            }
+            else
+            {
+                state.selected_playlist_index = found;
+                state.current_playlist_source = PlaylistSource::PLAYLIST;
+            }
+        }
+        else
+        {
+            state.playlists_youtube_id.clear();
+            const int idx = e.playlist_index;
+            ui_activate_tab(state, Tab::Playlists);
+            if (idx >= 0 && idx < (int)state.playlists.size())
+                state.selected_playlist_index = idx;
+        }
+        break;
+    }
+    case Tab::Podcasts:
+    {
+        ui_activate_tab(state, Tab::Podcasts);
+        if (!e.entity_id.empty())
+        {
+            PodcastShow show;
+            bool found = false;
+            if (auto shows = std::atomic_load(&state.podcast_shows))
+            {
+                for (const auto &s : *shows)
+                    if (s.browse_id == e.entity_id)
+                    {
+                        show = s;
+                        found = true;
+                        break;
+                    }
+            }
+            if (!found)
+            {
+                for (const auto &s : state.saved_podcasts)
+                    if (s.browse_id == e.entity_id)
+                    {
+                        show = s;
+                        found = true;
+                        break;
+                    }
+            }
+            if (!found)
+            {
+                if (auto results = std::atomic_load(&state.podcast_search_results))
+                    for (const auto &s : *results)
+                        if (s.browse_id == e.entity_id)
+                        {
+                            show = s;
+                            found = true;
+                            break;
+                        }
+            }
+            if (!found)
+            {
+                show.browse_id = e.entity_id;
+                show.title = e.entity_name;
+            }
+            ui_load_podcast_show(state, show);
+        }
+        else
+        {
+            close_podcast_show(state);
+        }
+        break;
+    }
+    case Tab::Home:
+        ui_activate_tab(state, Tab::Home);
+        if (!e.query.empty())
+            ui_set_search(state, e.query);
+        break;
+    default:
+        ui_activate_tab(state, e.page);
+        break;
+    }
+    g_history_restoring = false;
+    return ok;
+}
+
 void ui_invalidate_forward(AppState &state)
 {
-    state.nav_forward_valid = false;
+    (void)state; // Kept for compatibility; history truncates on new navigation.
 }
 
 void ui_go_back(AppState &state)
 {
-    // artist_browse_id is published by a worker; take the same lock for a
-    // consistent snapshot of the current artist view.
-    std::lock_guard<std::recursive_mutex> artist_lock(state.artist_mutex);
-    // Remember where we are so ui_go_forward() can bring the user back.
-    state.nav_forward.tab = state.current_tab;
-    state.nav_forward.source = state.current_playlist_source;
-    state.nav_forward.playlist_index = state.selected_playlist_index;
-    if (state.current_tab == Tab::Album)
-        state.nav_forward.album_id = state.album_browse_id;
-    else
-        state.nav_forward.album_id.clear();
-    if (state.current_tab == Tab::Artist)
-    {
-        state.nav_forward.artist_id = state.artist_browse_id;
-        state.nav_forward.artist_name = state.artist_name;
-    }
-    else
-    {
-        state.nav_forward.artist_id.clear();
-        state.nav_forward.artist_name.clear();
-    }
-    state.nav_forward_valid = true;
+    ui_history_init(state);
+    if (state.history_index <= 0)
+        return;
+    AppState::NavEntry &cur = state.history[state.history_index];
+    cur.scroll_y = g_nav_last_scroll_y;
+    cur.scroll_id = g_nav_last_scroll_id;
 
-    if (state.current_tab == Tab::Album)
+    int target = state.history_index - 1;
+    while (target >= 0)
     {
-        state.current_tab = state.album_return_tab;
-        state.current_playlist_source = state.album_return_source;
-        if (state.current_tab == Tab::Playlists)
-            state.selected_playlist_index = state.album_return_playlist_index;
-    }
-    else if (state.current_tab == Tab::Artist)
-    {
-        if (!state.artist_back.empty())
+        if (history_apply_entry(state, state.history[target]))
         {
-            // Drilled here from another artist: pop back to that page instead
-            // of leaving the artist view entirely.
-            const auto prev = state.artist_back.back();
-            state.artist_back.pop_back();
-            open_artist_view(state, prev.first, prev.second, false);
+            state.history_index = target;
+            const AppState::NavEntry &e = state.history[target];
+            g_nav_restore_pending = true;
+            g_nav_restore_y = e.scroll_y;
+            g_nav_restore_id = e.scroll_id;
+            g_nav_last_scroll_y = 0.0f;
+            g_nav_last_scroll_id = 0;
+            state.repaint_requested = true;
+            return;
         }
-        else
-        {
-            state.current_tab = state.artist_return_tab;
-            state.current_playlist_source = state.artist_return_source;
-            if (state.current_tab == Tab::Playlists)
-                state.selected_playlist_index = state.artist_return_playlist_index;
-        }
+        --target;
     }
-    else if (state.current_tab == Tab::Queue)
-    {
-        state.current_tab = state.pre_queue_tab;
-    }
-    else if (state.current_tab == Tab::Podcasts && !state.podcast_selected.browse_id.empty())
-    {
-        close_podcast_show(state);
-    }
-    else if (state.current_tab == Tab::Settings)
-    {
-        state.current_tab = Tab::Home;
-        state.current_playlist_source = PlaylistSource::HOME;
-    }
+
+    // Everything before the cursor was stale: fall back to a clean Home.
+    g_history_restoring = true;
+    ui_activate_tab(state, Tab::Home);
+    g_history_restoring = false;
+    AppState::NavEntry home;
+    home.page = Tab::Home;
+    home.source = PlaylistSource::HOME;
+    state.history.clear();
+    state.history.push_back(home);
+    state.history_index = 0;
+    g_nav_restore_pending = true;
+    g_nav_restore_y = 0.0f;
+    g_nav_restore_id = 0;
+    g_nav_last_scroll_y = 0.0f;
+    g_nav_last_scroll_id = 0;
+    state.repaint_requested = true;
 }
 
 void ui_go_forward(AppState &state)
 {
-    std::lock_guard<std::recursive_mutex> artist_lock(state.artist_mutex);
-    if (!state.nav_forward_valid)
+    ui_history_init(state);
+    if (state.history_index < 0 ||
+        state.history_index + 1 >= (int)state.history.size())
         return;
-    const AppState::NavSnapshot fwd = state.nav_forward;
-    state.nav_forward_valid = false;
+    AppState::NavEntry &cur = state.history[state.history_index];
+    cur.scroll_y = g_nav_last_scroll_y;
+    cur.scroll_id = g_nav_last_scroll_id;
 
-    switch (fwd.tab)
+    int target = state.history_index + 1;
+    while (target < (int)state.history.size())
     {
-    case Tab::Album:
-        // The album detail fields may have been repurposed by a newer view;
-        // reopen (cache-backed, so it is instant) when they no longer match.
-        if (fwd.album_id.empty() || fwd.album_id != state.album_browse_id)
-            open_album_view(state, fwd.album_id);
-        else
-            state.current_tab = Tab::Album;
-        break;
-    case Tab::Artist:
-        if (fwd.artist_id.empty() || fwd.artist_id != state.artist_browse_id)
-            open_artist_view(state, fwd.artist_id, fwd.artist_name);
-        else
-            state.current_tab = Tab::Artist;
-        break;
-    case Tab::Queue:
-        state.pre_queue_tab = state.current_tab;
-        state.current_tab = Tab::Queue;
-        break;
-    default:
-        state.current_tab = fwd.tab;
-        break;
+        if (history_apply_entry(state, state.history[target]))
+        {
+            state.history_index = target;
+            const AppState::NavEntry &e = state.history[target];
+            g_nav_restore_pending = true;
+            g_nav_restore_y = e.scroll_y;
+            g_nav_restore_id = e.scroll_id;
+            g_nav_last_scroll_y = 0.0f;
+            g_nav_last_scroll_id = 0;
+            state.repaint_requested = true;
+            return;
+        }
+        ++target;
     }
-    state.current_playlist_source = fwd.source;
-    if (fwd.source == PlaylistSource::PLAYLIST)
-        state.selected_playlist_index = fwd.playlist_index;
 }
 
 // ----------------------------------------------------------------------
@@ -746,7 +1087,32 @@ bool smooth_scroll_child_ex(float *applied_target)
 
 void smooth_scroll_child()
 {
+    if (g_nav_scroll_capture)
+    {
+        ImGuiWindow *win = ImGui::GetCurrentWindow();
+        if (g_nav_restore_pending && win &&
+            (g_nav_restore_id == 0 || win->ID == g_nav_restore_id))
+        {
+            const float max_scroll = std::max(0.0f, ImGui::GetScrollMaxY());
+            const float y = std::clamp(g_nav_restore_y, 0.0f, max_scroll);
+            ImGui::SetScrollY(y);
+            g_scroll_applied_valid = false;
+            reset_wheel_scroll();
+            g_nav_restore_pending = false;
+            g_nav_restore_frame = ImGui::GetFrameCount();
+            g_nav_last_scroll_y = y;
+            g_nav_last_scroll_id = win->ID;
+        }
+    }
     (void)smooth_scroll_child_ex();
+    if (g_nav_scroll_capture)
+    {
+        if (ImGuiWindow *win = ImGui::GetCurrentWindow())
+        {
+            g_nav_last_scroll_y = ImGui::GetScrollY();
+            g_nav_last_scroll_id = win->ID;
+        }
+    }
 }
 
 // Lyrics panel animation flag (see ui.h). Set by draw_lyrics_panel while its
@@ -898,10 +1264,41 @@ float anim_width(WidthAnim &st, float target, float base_duration)
 }
 } // namespace
 
-float ui_anim_sidebar_width(float target_width)
+float ui_anim_sidebar_t(float target)
 {
-    static WidthAnim st;
-    return anim_width(st, target_width, 0.26f);
+    static bool init = false;
+    static float t = 1.0f;
+    static int last_frame = -1;
+    target = std::clamp(target, 0.0f, 1.0f);
+    if (!init)
+    {
+        init = true;
+        t = target; // snap on frame 0; never animate on launch
+        last_frame = ImGui::GetFrameCount();
+        return t;
+    }
+    if (!ui_animations_enabled())
+    {
+        t = target;
+        return t;
+    }
+    const int frame = ImGui::GetFrameCount();
+    if (frame == last_frame)
+        return t;
+    last_frame = frame;
+    float dt = ImGui::GetIO().DeltaTime;
+    if (!(dt > 0.0f) || dt > 0.1f)
+        dt = 1.0f / 60.0f;
+    dt = std::min(dt, 0.05f);
+    if (t != target)
+    {
+        t += (target - t) * (1.0f - std::exp(-16.0f * dt));
+        if (std::fabs(target - t) < 0.001f)
+            t = target;
+        else
+            ui_anim_request();
+    }
+    return t;
 }
 
 float ui_anim_lyrics_width(float target_width)
