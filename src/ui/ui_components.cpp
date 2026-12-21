@@ -133,10 +133,17 @@ void ui_play_track(AppState &state, const Track &track, int index)
     state.current_track_index = index;
     state.loading = true;
  
-    state.current_playlist_source =
-        (state.current_tab == Tab::Home && strlen(state.search_buffer) > 0)
-            ? PlaylistSource::SEARCH
-            : playlist_source_for_tab(state.current_tab);
+    if (state.current_tab == Tab::Home && strlen(state.search_buffer) > 0)
+        state.current_playlist_source = PlaylistSource::SEARCH;
+    else if (state.current_tab == Tab::Playlists && !state.playlists_youtube_id.empty())
+        // The unified Playlists tab shows either a local playlist or a YouTube
+        // playlist; playlist_source_for_tab() only knows the former. Pick the
+        // source that matches the pane actually on screen, or get_playlist()
+        // returns nullptr/wrong tracks and the queue rebuild drops the list
+        // (endless radio then fills Up Next with a station for the song).
+        state.current_playlist_source = PlaylistSource::YOUTUBE_PLAYLIST;
+    else
+        state.current_playlist_source = playlist_source_for_tab(state.current_tab);
     if (state.current_playlist_source == PlaylistSource::SEARCH)
         start_search_station(state, track);
     else

@@ -124,6 +124,7 @@ static void finish_spotify_import(AppState &state)
     save_playlist(unique, result->tracks);
     wb_sync_playlist(unique, result->tracks);
     state.selected_playlist_index = (int)state.playlists.size() - 1;
+    state.playlists_youtube_id.clear();
     state.current_playlist_source = PlaylistSource::PLAYLIST;
     s_spotify_unmatched = result->unmatched;
     std::string detail =
@@ -990,6 +991,7 @@ void draw_playlists_panel(AppState &state)
                 save_playlist(name, {});
                 wb_sync_playlist(name, {});
                 state.selected_playlist_index = (int)state.playlists.size() - 1;
+                state.playlists_youtube_id.clear();
                 state.current_playlist_source = PlaylistSource::PLAYLIST;
                 new_name[0] = '\0';
             }
@@ -1012,6 +1014,7 @@ void draw_playlists_panel(AppState &state)
             save_playlist(name, {});
             wb_sync_playlist(name, {});
             state.selected_playlist_index = (int)state.playlists.size() - 1;
+            state.playlists_youtube_id.clear();
             state.current_playlist_source = PlaylistSource::PLAYLIST;
             new_name[0] = '\0';
         }

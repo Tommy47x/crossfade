@@ -536,6 +536,7 @@ static void draw_search_playlist_grid(AppState &state)
         {
             ui_invalidate_forward(state);
             state.current_tab = Tab::Playlists;
+            state.playlists_youtube_id.clear();
             state.current_playlist_source = PlaylistSource::PLAYLIST;
             state.selected_playlist_index = pi;
             ui_reset_search(state);
