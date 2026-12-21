@@ -104,7 +104,7 @@ The C++ process forks the Python backend at startup, communicating via pipes. Ea
 | `ui.h` | `AppState` struct (global state), `Track`/`Playlist`/`Settings`/`SessionState` types, UI function declarations, layout constants |
 | `ui_helpers.cpp` | Shared UI helpers, playlist source resolution, scroll/content fades |
 | `data/store.cpp` | JSON persistence fallbacks (`liked.json`, `history.json`, counts, log, queue) when SQLite is unavailable |
-| `data/cache.cpp` | Album/artist cache files and lyrics cache |
+| `data/cache.cpp` | Album/artist/podcast/About cache files and lyrics cache |
 | `ui_hero.cpp` | Shared hero band used by Radio, list pages and Podcasts |
 | `core/json_util.h` | Shared JSON escaping/parsing and track serialization |
 | `ui_top.cpp` | Top navigation bar (Home/Downloads/Radio/Liked/Albums/Artists/Playlists/Settings) + search bar with debounce |
@@ -189,6 +189,7 @@ directories are migrated once on first launch).
 - `album_cache/<browse_id>.json` — cached album header + track list (instant reopen/offline)
 - `artist_cache/<channel_id>.json` — cached artist header + top songs + albums/singles (instant reopen/offline)
 - `podcast_cache/<browse_id>.json` — cached podcast header + episode list (instant reopen/offline)
+- `about_cache/<video_id>.json` — cached song About pages: description, views, likes and comments (instant reopen/offline)
 - `playlists/*.json` — one file per playlist
 - `audio_cache/` — downloaded audio files (opus/m4a/mp3) with `.meta.json` sidecars
 - `thumb_cache/` — cached thumbnail images

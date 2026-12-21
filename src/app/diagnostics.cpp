@@ -273,13 +273,15 @@ std::string cache_stats()
         }
         return total;
     };
-    size_t audio_files = 0, thumb_files = 0, lyric_files = 0;
+    size_t audio_files = 0, thumb_files = 0, lyric_files = 0, about_files = 0;
     const uintmax_t audio = dir_bytes(p100_config_path("audio_cache"), audio_files);
     const uintmax_t thumbs = dir_bytes(p100_config_path("thumb_cache"), thumb_files);
     const uintmax_t lyrics = dir_bytes(p100_config_path("lyrics"), lyric_files);
+    const uintmax_t about = dir_bytes(p100_config_path("about_cache"), about_files);
     std::ostringstream out;
     out << "audio_cache: " << audio_files << " files, " << (audio / (1024 * 1024)) << " MB\n";
     out << "thumb_cache: " << thumb_files << " files, " << (thumbs / (1024 * 1024)) << " MB\n";
+    out << "about_cache: " << about_files << " files, " << (about / (1024 * 1024)) << " MB\n";
     out << "lyrics: " << lyric_files << " files, " << (lyrics / (1024 * 1024)) << " MB\n";
     return out.str();
 }

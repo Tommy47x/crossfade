@@ -3651,6 +3651,7 @@ SongAboutData backend_song_extras(const std::string &video_id)
     if (extra.empty() || extra.find("\"error\"") != std::string::npos)
         return out;
     out.ok = true;
+    out.complete = true;
     out.likes = json_get_string(extra, "likes");
     out.upload_date = json_get_string(extra, "upload_date");
     for_each_json_object(extra, "comments", [&](const std::string &obj) {

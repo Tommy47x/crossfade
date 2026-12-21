@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cmath>
 #include <cfloat>
+#include <unordered_set>
 
 // ----------------------------------------------------------------------
 // Lyrics side panel. Shown next to the track list on the list tabs when
@@ -46,6 +47,11 @@
 
 namespace
 {
+// Session-local "this track is instrumental" marks made from the Lyrics
+// empty state. Kept separate from fetched payloads so providers can still be
+// retried and an explicit user mark always wins for the session.
+std::unordered_set<std::string> g_instrumental_ids;
+
 // App accent (daily colour, synced with dwm/dmenu).
 
 // Ease rate: higher settles faster. ~0.5 s to visually settle.
@@ -115,6 +121,32 @@ bool centered_button(const char *label)
     return clicked || kb.activated;
 }
 
+// Compact capsule button horizontally centred in the available width.
+// ui_pill_button() submits its own hit item, which also advances the cursor to
+// the next line; no manual cursor restore is needed (and an unpaired
+// SetCursor* would trip ImGui's parent-boundary check).
+bool centered_pill(const char *id, const char *label, UiIcon icon, bool primary = false)
+{
+    const UiMetrics &pm = ui_m();
+    const float pill_h = 32.0f * pm.layout_scale;
+    const float text_w =
+        (label && label[0])
+            ? g_ui_fonts.medium
+                  ->CalcTextSizeA(16.0f * pm.text_scale, FLT_MAX, 0.0f, label)
+                  .x
+            : 0.0f;
+    const ImVec2 base = ImGui::GetCursorScreenPos();
+    const float avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float pill_w = std::min(
+        avail,
+        15.0f * pm.layout_scale +
+            (text_w > 0.0f ? 8.0f * pm.layout_scale + text_w : 0.0f) +
+            pill_h * 0.9f);
+    const float x = base.x + std::max(0.0f, (avail - pill_w) * 0.5f);
+    return ui_pill_button(id, label, icon, ImVec2(x, base.y),
+                          ImVec2(pill_w, pill_h), primary, 1.0f, true);
+}
+
 // Loading treatment: three breathing dots plus a shimmering skeleton of
 // lyric lines. The skeleton fades in place, so the panel never looks frozen
 // while the multi-provider lyrics cascade is running.
@@ -180,6 +212,94 @@ void draw_lyrics_loading()
     ImGui::Dummy(ImVec2(0.0f, 5.0f * bar_h + 4.0f * row_gap));
     if (anim > 0.0f)
         ui_anim_request();
+}
+
+void centered_wrapped_text(const char *text, ImU32 col, float wrap_size,
+                           float max_width, int align);
+
+// Styled lyrics-only empty state: never falls back to the About/description
+// card inside this tab. Text stays at the panel's standard sizes; the state
+// uses a roomy icon medallion, a quiet wrapped explanation and compact
+// recovery pills instead of the old cramped 13 px badge.
+void draw_lyrics_empty_state(AppState &state, const Track &display, bool instrumental)
+{
+    const UiMetrics &m = ui_m();
+    const float avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    ImGui::Dummy(ImVec2(0.0f, m.space_5));
+
+    // Icon medallion. The Dummy matches the hand-painted geometry so the
+    // cursor advances by exactly the space the circle occupies.
+    const float medallion = 48.0f * m.layout_scale;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const ImVec2 centre(origin.x + avail * 0.5f, origin.y + medallion * 0.5f);
+    const float badge_r = medallion * 0.5f;
+    const bool light = ui_theme_is_light();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddCircleFilled(centre, badge_r,
+                        instrumental ? ui_accent_u32(0.15f)
+                                     : (light ? ui_overlay_u32(0.055f)
+                                              : ui_overlay_u32(0.045f)),
+                        40);
+    dl->AddCircleFilled(centre, badge_r, ui_accent_u32(0.045f), 40);
+    dl->AddCircle(centre, badge_r,
+                  instrumental ? ui_accent_u32(0.48f)
+                               : ui_with_alpha(ui_border_u32(), 0.78f),
+                  40, 1.0f);
+    ui_draw_icon(dl, instrumental ? UiIcon::Equalizer : UiIcon::Lyrics, centre,
+                 22.0f * m.layout_scale,
+                 instrumental ? ui_accent_text_u32()
+                              : ui_with_alpha(ui_text_muted_u32(), 0.96f),
+                 1.5f);
+    ImGui::Dummy(ImVec2(0.0f, medallion));
+
+    // Standard-size title and wrapped explanation.
+    ImGui::Dummy(ImVec2(0.0f, m.space_2));
+    ui_push_medium(22.0f);
+    ImGui::PushStyleColor(ImGuiCol_Text, ui_c().text);
+    centered_text(instrumental ? "Instrumental" : "No lyrics found");
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+
+    const char *helper =
+        instrumental
+            ? "No lyrics are expected for this track."
+            : "No lyrics matched this track. Search again, edit the lyrics in Studio, or mark it as instrumental.";
+    const float helper_w = std::min(avail, 310.0f * m.layout_scale);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                         std::max(0.0f, (avail - helper_w) * 0.5f));
+    ui_push_small();
+    centered_wrapped_text(helper, ui_text_muted_u32(), 0.0f, helper_w, 0);
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0.0f, m.space_3));
+
+    // Compact action stack, evenly spaced by the shared pill rhythm.
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                        ImVec2(ImGui::GetStyle().ItemSpacing.x, m.space_2));
+    if (centered_pill("lyrics_empty_search", "Search lyrics", UiIcon::Refresh,
+                      !instrumental))
+    {
+        state.lyrics_refresh_requested = true;
+    }
+    if (centered_pill("lyrics_empty_studio", "Open in Studio", UiIcon::Studio))
+        ui_activate_tab(state, Tab::Studio);
+    if (instrumental)
+    {
+        if (centered_pill("lyrics_empty_unmark", "Not instrumental", UiIcon::Close))
+        {
+            g_instrumental_ids.erase(display.id);
+            state.lyrics_refresh_requested = true;
+            state.repaint_requested = true;
+        }
+    }
+    else if (centered_pill("lyrics_empty_instrumental", "Mark as instrumental",
+                           UiIcon::Check))
+    {
+        if (!display.id.empty())
+            g_instrumental_ids.insert(display.id);
+        state.repaint_requested = true;
+    }
+    ImGui::PopStyleVar(); // ItemSpacing
+    ImGui::Dummy(ImVec2(0.0f, m.space_3));
 }
 
 // Draw a word-wrapped paragraph with EACH visual line centred in the available
@@ -479,13 +599,21 @@ void draw_sidebar_wait_indicator(float progress, float alpha, float max_width,
         dl->AddCircleFilled(ImVec2(cx + dx, cy + wave * bob_amp), r,
                             ImGui::ColorConvertFloat4ToU32(c), 16);
     }
-    ImGui::Dummy(ImVec2(max_width, slot_h));
     if (s < 0.999f)
     {
-        // Item spacing is still added after a collapsed Dummy; take it back so
-        // the row's total height eases to exactly zero with the indicator.
+        // Item spacing is still added after a collapsed Dummy; scale it down
+        // with presence so the row's total height eases to exactly zero with
+        // the indicator. Done via style spacing so no dangling SetCursorPos
+        // is left for ImGui's parent-boundary check.
         const float gap_y = ImGui::GetStyle().ItemSpacing.y;
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - gap_y * (1.0f - s));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                            ImVec2(ImGui::GetStyle().ItemSpacing.x, gap_y * s));
+        ImGui::Dummy(ImVec2(max_width, slot_h));
+        ImGui::PopStyleVar();
+    }
+    else
+    {
+        ImGui::Dummy(ImVec2(max_width, slot_h));
     }
 }
 
@@ -525,6 +653,64 @@ struct LyricsAnim
     float wait_progress = 0.0f;
 };
 LyricsAnim g_anim;
+
+bool lyrics_marked_instrumental(const std::string &id)
+{
+    return !id.empty() && g_instrumental_ids.find(id) != g_instrumental_ids.end();
+}
+
+bool lyrics_track_has_no_lyrics(AppState &state, const Track &display,
+                                const std::shared_ptr<const LyricsView> &snap)
+{
+    (void)state;
+    if (display.id.empty())
+        return false;
+    if (lyrics_marked_instrumental(display.id))
+        return true;
+    if (snap && snap->track_id == display.id)
+        return snap->lyrics.ok &&
+               (snap->lyrics.none || snap->lyrics.lines.empty());
+    Lyrics cached;
+    if (load_lyrics_cache(display.id, cached))
+        return cached.ok && (cached.none || cached.lines.empty());
+    return false;
+}
+
+// The full-page Queue already owns the Up Next list. Entering that page
+// redirects the docked right panel away from its own Up Next tab (one-shot)
+// and leaving restores whatever tab the user had open before.
+void sync_right_panel_for_queue(AppState &state, const Track &display,
+                                const std::shared_ptr<const LyricsView> &snap)
+{
+    const bool on_queue = state.current_tab == Tab::Queue;
+    if (on_queue)
+    {
+        if (state.right_panel_pre_queue_tab < 0)
+        {
+            state.right_panel_pre_queue_tab =
+                std::clamp(state.right_panel_tab, 0, 2);
+            const bool no_lyrics = lyrics_track_has_no_lyrics(state, display, snap);
+            state.right_panel_tab = no_lyrics ? 2 : 0;
+            state.right_panel_auto_about = false;
+            state.repaint_requested = true;
+        }
+        else if (state.right_panel_tab == 1)
+        {
+            state.right_panel_tab =
+                lyrics_track_has_no_lyrics(state, display, snap) ? 2 : 0;
+            state.right_panel_auto_about = false;
+            state.repaint_requested = true;
+        }
+    }
+    else if (state.right_panel_pre_queue_tab >= 0)
+    {
+        state.right_panel_tab =
+            std::clamp(state.right_panel_pre_queue_tab, 0, 2);
+        state.right_panel_pre_queue_tab = -1;
+        state.right_panel_auto_about = false;
+        state.repaint_requested = true;
+    }
+}
 
 } // namespace
 
@@ -592,7 +778,14 @@ int lyrics_active_line(const Lyrics &lx, const AppState &state, const MpvPlayer 
 void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float height)
 {
     const float panel_w = std::max(1.0f, width);
+    const UiMetrics &panel_metrics = ui_m();
+    const float panel_pad_x = std::max(panel_metrics.space_4, 16.0f * panel_metrics.layout_scale);
+    const float panel_pad_y = std::max(panel_metrics.space_3, 12.0f * panel_metrics.layout_scale);
 
+    // One consistent horizontal gutter for the whole panel: header, tabs,
+    // lyrics, empty state and the About tab all share the same content edge,
+    // so long titles/credits and wrapped copy never crowd the border.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(panel_pad_x, panel_pad_y));
     ImGui::BeginChild("LyricsPanel", ImVec2(panel_w, height),
                       state.settings.classic_separators ? ImGuiChildFlags_Borders
                                                         : ImGuiChildFlags_None,
@@ -605,6 +798,43 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
     const Track display = lyrics_display_track(state);
     const std::string &current_id = display.id;
     const bool has_payload = snap && snap->track_id == current_id;
+
+    // Track-change reset for the one-shot Lyrics -> About fallback. If the
+    // panel was only on About because of the previous track's fallback, slide
+    // back to Lyrics so the next track gets a chance to show its own lyrics.
+    if (state.right_panel_track_id != current_id)
+    {
+        const bool return_from_auto_about =
+            state.right_panel_auto_about && state.right_panel_tab == 2 &&
+            state.right_panel_pre_queue_tab < 0;
+        state.right_panel_track_id = current_id;
+        state.right_panel_lyrics_fallback_done = false;
+        if (return_from_auto_about)
+        {
+            state.right_panel_tab = 0;
+            state.right_panel_auto_about = false;
+            state.repaint_requested = true;
+        }
+    }
+
+    // Full-page Queue and docked right panel must never show two copies of
+    // the same Up Next list. The switch is one-shot on page entry and the
+    // previous right-panel tab is restored on the way out.
+    sync_right_panel_for_queue(state, display, snap);
+
+    // If Lyrics has definitively no content for this track, auto-switch to
+    // About exactly once per track. A manual click on the Lyrics pill marks
+    // the fallback consumed, so the empty state stays put instead of bouncing.
+    if (state.right_panel_tab == 0 && has_payload && snap->lyrics.ok &&
+        (snap->lyrics.none || snap->lyrics.lines.empty()) &&
+        !lyrics_marked_instrumental(current_id) &&
+        !state.right_panel_lyrics_fallback_done)
+    {
+        state.right_panel_lyrics_fallback_done = true;
+        state.right_panel_tab = 2;
+        state.right_panel_auto_about = true;
+        state.repaint_requested = true;
+    }
 
     // Reset the per-track animation/layout state.
     if (g_anim.track != current_id)
@@ -655,6 +885,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
     {
         const UiMetrics &tm = ui_m();
         const int active_tab = std::clamp(state.right_panel_tab, 0, 2);
+        const bool queue_page_active = state.current_tab == Tab::Queue;
+        bool tab_disabled[3] = {false, queue_page_active, false};
         const char *tab_labels[3] = {"Lyrics", "Up Next", "About"};
         const float seg_fs_base = 14.5f;
         const float seg_fs = seg_fs_base * tm.text_scale;
@@ -699,15 +931,25 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             ImGui::PushID(9750 + i);
             ImGui::SetCursorScreenPos(ImVec2(seg_x[i], tray_y + tray_pad));
             ImGui::InvisibleButton("##right_panel_tab", ImVec2(seg_w[i], seg_h));
-            hov[i] = ImGui::IsItemHovered();
-            if (ImGui::IsItemClicked())
+            hov[i] = !tab_disabled[i] && ImGui::IsItemHovered();
+            if (tab_disabled[i] && ImGui::IsItemHovered())
+                ImGui::SetTooltip("Up Next is open in the main view");
+            if (!tab_disabled[i] && ImGui::IsItemClicked())
                 clicked_tab = i;
             ImGui::PopID();
         }
-        if (clicked_tab >= 0 && clicked_tab != active_tab)
+        if (clicked_tab >= 0)
         {
-            state.right_panel_tab = clicked_tab;
-            state.repaint_requested = true;
+            // Any manual tab choice consumes the one-shot auto fallback for
+            // this track (so clicking Lyrics stays on Lyrics).
+            if (clicked_tab == 0)
+                state.right_panel_lyrics_fallback_done = true;
+            state.right_panel_auto_about = false;
+            if (clicked_tab != active_tab)
+            {
+                state.right_panel_tab = clicked_tab;
+                state.repaint_requested = true;
+            }
         }
 
         // Sliding active pill, same accent treatment as the Stats pills.
@@ -760,9 +1002,12 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         {
             const ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(seg_fs, FLT_MAX, 0.0f,
                                                                tab_labels[i]);
-            const ImU32 tcol = active_tab == i
-                                   ? ui_col(ui_c().on_accent)
-                                   : (hov[i] ? ui_text_u32() : ui_text_dim_u32());
+            const ImU32 tcol =
+                tab_disabled[i]
+                    ? ui_with_alpha(ui_text_muted_u32(), 0.48f)
+                    : (active_tab == i
+                           ? ui_col(ui_c().on_accent)
+                           : (hov[i] ? ui_text_u32() : ui_text_dim_u32()));
             tdl->AddText(g_ui_fonts.medium, seg_fs,
                          ImVec2(seg_x[i] + (seg_w[i] - ts.x) * 0.5f,
                                 tray_y + tray_pad + (seg_h - ts.y) * 0.5f),
@@ -828,6 +1073,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         ImGui::PopStyleVar();
         ImGui::PopStyleVar(); // panel alpha
         ImGui::EndChild();
+        ImGui::PopStyleVar(); // panel padding
         return;
     }
     if (panel_tab == 2)
@@ -882,6 +1128,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         draw_tab_content_fade();
         ImGui::PopStyleVar(); // panel alpha
         ImGui::EndChild();
+        ImGui::PopStyleVar(); // panel padding
         return;
     }
 
@@ -1205,8 +1452,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         {
             g_anim.wait_key = -1;
             g_anim.wait_presence = 0.0f;
-            ui_song_about_inline(state, display, content_w,
-                                 ImGui::GetContentRegionAvail().y);
+            draw_lyrics_empty_state(state, display,
+                                    lyrics_marked_instrumental(display.id));
         }
         else
         {
@@ -1959,4 +2206,5 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
     draw_tab_content_fade();
     ImGui::PopStyleVar(); // lyrics panel enter alpha
     ImGui::EndChild();
+    ImGui::PopStyleVar(); // panel padding
 }

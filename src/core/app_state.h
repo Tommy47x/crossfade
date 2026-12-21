@@ -477,6 +477,15 @@ struct AppState
     int queue_play_index = -1;
     // Docked right-panel view: 0 = Lyrics, 1 = Up Next, 2 = About.
     int right_panel_tab = 0;
+    // Saved tab before the full-page Queue page temporarily redirected the
+    // right panel away from Up Next (-1 = not on the Queue page).
+    int right_panel_pre_queue_tab = -1;
+    // One-shot Lyrics->About fallback bookkeeping: reset whenever the active
+    // track changes. Manual clicks on the Lyrics pill consume the fallback.
+    std::string right_panel_track_id;
+    bool right_panel_lyrics_fallback_done = false;
+    // True while the panel is on About only because the auto-fallback moved it.
+    bool right_panel_auto_about = false;
     // Set by a UI play action: rebuild the global queue from the active source
     // list, starting at this index (or this track id when index is -1).
     bool queue_replace_from_source = false;

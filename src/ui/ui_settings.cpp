@@ -3841,6 +3841,8 @@ void draw_settings_panel(AppState &state)
                             "Cached artist pages for instant/offline reopening.");
         settings_toggle_row("##xf_podcast", "Podcast cache", &s_xfer_sections.podcast_cache,
                             "Cached podcast shows and episode lists for instant/offline reopening.");
+        settings_toggle_row("##xf_about", "About cache", &s_xfer_sections.about_cache,
+                            "Cached song About pages (descriptions, likes and comments) for instant/offline reopening.");
         settings_toggle_row("##xf_lyrics", "Lyrics", &s_xfer_sections.lyrics,
                             "Downloaded per-track lyrics.");
         settings_toggle_row("##xf_thumbs", "Thumbnail cache", &s_xfer_sections.thumbs,

@@ -1325,11 +1325,13 @@ bool ui_touch_tap_recent()
     return ImGui::GetTime() - g_touch_click_time < 1.0;
 }
 
-static constexpr float kRowQuickBtnW = 38.0f;
-static constexpr float kRowQuickBtnH = 32.0f;
-static constexpr float kRowQuickTrayPad = 3.0f;
-static constexpr float kRowQuickTrayW = kRowQuickBtnW * 3.0f + kRowQuickTrayPad * 2.0f;
-static constexpr float kRowQuickTrayH = kRowQuickBtnH + kRowQuickTrayPad * 2.0f;
+// Same geometry and rhythm as the queue row actions (compact 30 px buttons,
+// 2 px gap, 30 px hit height, rounded per-button hover tint).
+static constexpr float kRowQuickBtnW = 30.0f;
+static constexpr float kRowQuickBtnH = 30.0f;
+static constexpr float kRowQuickGap = 2.0f;
+static constexpr float kRowQuickTrayW = kRowQuickBtnW * 3.0f + kRowQuickGap * 2.0f;
+static constexpr float kRowQuickTrayH = kRowQuickBtnH;
 
 struct TrackRowGeom
 {
@@ -1481,7 +1483,7 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     // as they fade out.
     const float quick_btn_w = kRowQuickBtnW * m.layout_scale;
     const float quick_btn_h = kRowQuickBtnH * m.layout_scale;
-    const float quick_tray_pad = kRowQuickTrayPad * m.layout_scale;
+    const float quick_gap = kRowQuickGap * m.layout_scale;
     const float quick_tray_w = kRowQuickTrayW * m.layout_scale;
     const float quick_tray_h = kRowQuickTrayH * m.layout_scale;
     const bool show_quick_actions =
@@ -1552,12 +1554,12 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     if (show_quick_actions)
     {
         quick_liked = is_track_liked(state, track.id);
-        const float quick_btn_y = quick_y0 + quick_tray_pad;
+        const float quick_btn_y = quick_y0;
         for (int q = 0; q < 3; ++q)
         {
             ImGui::PushID(q);
             ImGui::SetCursorScreenPos(
-                ImVec2(quick_x0 + quick_tray_pad + (float)q * quick_btn_w, quick_btn_y));
+                ImVec2(quick_x0 + (float)q * (quick_btn_w + quick_gap), quick_btn_y));
             ImGui::InvisibleButton("##quick_action", ImVec2(quick_btn_w, quick_btn_h));
             const bool qh = ImGui::IsItemHovered();
             const bool qc = ImGui::IsItemClicked();
@@ -1570,7 +1572,7 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
                 if (q == 0)
                     ImGui::SetTooltip(quick_liked ? "Unlike" : "Like");
                 else if (q == 1)
-                    ImGui::SetTooltip("Add to playlist");
+                    ImGui::SetTooltip("Play next");
                 else
                     ImGui::SetTooltip("Add to queue");
             }
@@ -1584,8 +1586,16 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
                 }
                 else if (q == 1)
                 {
-                    g_menu_add_to_playlist = true;
-                    ImGui::OpenPopup("TrackContextMenu");
+                    if (queue_add_next(state, track))
+                        ui_notify(UiNotifyType::Success, "Play next",
+                                  track.title.empty() ? "Added to the queue."
+                                                      : track.title + " will play next.",
+                                  3.0f);
+                    else
+                        ui_notify(UiNotifyType::Info, "Already in queue",
+                                  track.title.empty() ? "This song is already in the queue."
+                                                      : track.title + " is already in the queue.",
+                                  3.0f);
                 }
                 else
                 {
@@ -1615,6 +1625,24 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
             quick_hovered = true;
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
                 quick_click_captured = true;
+        }
+    }
+
+    // Fixed '...' slot, submitted before drawing so its hover state can be
+    // painted together with the row without moving any columns.
+    bool more_hovered = false;
+    bool more_clicked = false;
+    if (opt.show_context_menu)
+    {
+        const float action_x = row_x + hit_w + m.space_1;
+        ImGui::SetCursorScreenPos(ImVec2(action_x, draw_y + (row_h - more_w) * 0.5f));
+        ImGui::InvisibleButton("##track_more", ImVec2(more_w, more_w));
+        more_hovered = ImGui::IsItemHovered();
+        more_clicked = ImGui::IsItemClicked();
+        if (more_hovered)
+        {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("More");
         }
     }
 
@@ -1849,46 +1877,28 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
         const float qa = appear * clampf(vis_hover, 0.0f, 1.0f);
         if (qa > 0.001f)
         {
-            const ImVec2 tray_min(quick_x0, quick_y0);
-            const ImVec2 tray_max(quick_x0 + quick_tray_w, quick_y0 + quick_tray_h);
-            const float tray_r = quick_tray_h * 0.5f;
-            const bool light = ui_theme_is_light();
-            dl->AddRectFilled(tray_min, tray_max,
-                              light ? ui_overlay_u32(0.055f * qa)
-                                    : ui_overlay_u32(0.045f * qa),
-                              tray_r);
-            dl->AddRect(tray_min, tray_max,
-                        ui_with_alpha(ui_border_u32(), 0.75f * qa),
-                        tray_r, 0, 1.0f);
-            const UiIcon icons[3] = {UiIcon::Heart, UiIcon::Playlist, UiIcon::Queue};
-            const float seg_r = quick_btn_h * 0.5f;
+            const UiIcon icons[3] = {UiIcon::Heart, UiIcon::MoveTop, UiIcon::QueueAdd};
             for (int q = 0; q < 3; ++q)
             {
-                const ImVec2 bmin(quick_x0 + quick_tray_pad + (float)q * quick_btn_w,
-                                  quick_y0 + quick_tray_pad);
+                const ImVec2 bmin(quick_x0 + (float)q * (quick_btn_w + quick_gap),
+                                  quick_y0);
                 const ImVec2 bmax(bmin.x + quick_btn_w, bmin.y + quick_btn_h);
                 const bool active_heart = q == 0 && quick_liked;
                 if (active_heart)
-                {
-                    dl->AddRectFilled(bmin, bmax, ui_with_alpha(ui_accent_u32(0.95f), qa),
-                                      seg_r);
-                    const ImU32 hl = light ? IM_COL32(255, 255, 255, 75)
-                                           : IM_COL32(255, 255, 255, 42);
-                    dl->AddRect(bmin, bmax, ui_with_alpha(hl, qa), seg_r, 0, 1.0f);
-                }
+                    dl->AddRectFilled(bmin, bmax, ui_accent_u32(0.95f * qa), m.radius_sm);
                 else if (quick_hov[q])
-                {
-                    dl->AddRectFilled(bmin, bmax, ui_overlay_u32(0.07f * qa), seg_r);
-                }
+                    dl->AddRectFilled(bmin, bmax, ui_accent_u32(0.10f * qa), m.radius_sm);
                 const ImU32 qcol =
                     active_heart
                         ? ui_with_alpha(ui_col(ui_c().on_accent), qa)
                         : ui_with_alpha(quick_hov[q] ? ui_text_u32() : ui_text_dim_u32(), qa);
-                const float icon_s = quick_btn_h * 0.56f;
+                const float icon_s = quick_btn_h * 0.52f;
+                const float icon_t =
+                    std::clamp(icon_s * 0.096f, 1.3f, 2.0f);
                 ui_draw_icon(dl, icons[q],
                              ImVec2((bmin.x + bmax.x) * 0.5f,
                                     (bmin.y + bmax.y) * 0.5f),
-                             icon_s, qcol, 1.6f);
+                             icon_s, qcol, icon_t);
             }
         }
     }
@@ -1906,9 +1916,19 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     if (opt.show_context_menu)
     {
         const float action_x = row_x + hit_w + m.space_1;
-        ImGui::SetCursorScreenPos(ImVec2(action_x, draw_y + (row_h - more_w) * 0.5f));
-        if (ui_icon_button("##track_more", UiIcon::More, more_w, false,
-                           ui_with_alpha(ui_text_muted_u32(), appear), "More"))
+        const ImVec2 m0(action_x, draw_y + (row_h - more_w) * 0.5f);
+        const ImVec2 m1(m0.x + more_w, m0.y + more_w);
+        if (more_hovered)
+            dl->AddRectFilled(m0, m1, ui_accent_u32(0.10f * appear), m.radius_sm);
+        const float icon_s = more_w * 0.52f;
+        const float icon_t = std::clamp(icon_s * 0.096f, 1.3f, 2.0f);
+        ui_draw_icon(dl, UiIcon::More,
+                     ImVec2((m0.x + m1.x) * 0.5f, (m0.y + m1.y) * 0.5f),
+                     icon_s,
+                     ui_with_alpha(more_hovered ? ui_text_u32() : ui_text_muted_u32(),
+                                   appear),
+                     icon_t);
+        if (more_clicked)
             ImGui::OpenPopup("TrackContextMenu");
     }
 

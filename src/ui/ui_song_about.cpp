@@ -42,6 +42,8 @@ struct AboutView
     bool extras_loading = false;
     std::vector<SongComment> comments;
     bool local = false;
+    bool has_data = false;
+    bool complete = false;
 };
 
 std::mutex g_mutex;
@@ -69,6 +71,17 @@ double g_inline_body_start = -1.0;
 double g_inline_desc_start = -1.0;
 double g_inline_comments_start = -1.0;
 size_t g_inline_seen_comments = 0;
+double g_inline_typing_start = -1.0;
+
+struct LikeCountAnim
+{
+    std::string raw;
+    double start = -1.0;
+    long long from = 0;
+    long long to = 0;
+};
+LikeCountAnim g_like_anim;
+LikeCountAnim g_inline_like_anim;
 
 std::string format_count(const std::string &raw)
 {
@@ -85,6 +98,165 @@ std::string format_count(const std::string &raw)
     else
         std::snprintf(buf, sizeof(buf), "%lld", value);
     return buf;
+}
+
+void apply_cached_about(AboutView &view, const SongAboutData &data)
+{
+    view.description = data.description;
+    view.view_count = data.view_count;
+    view.publish_date = data.publish_date;
+    view.category = data.category;
+    view.likes = data.likes;
+    view.upload_date = data.upload_date;
+    view.comments = data.comments;
+    view.complete = data.complete;
+    view.has_data = true;
+}
+
+void apply_fast_about(AboutView &view, const SongAboutData &data)
+{
+    if (!data.ok)
+        return;
+    view.has_data = true;
+    view.description = data.description;
+    view.view_count = data.view_count;
+    view.publish_date = data.publish_date;
+    view.category = data.category;
+    // The fast pass normally omits likes/comments; keep anything the cache
+    // already gave us until the slow extras pass returns.
+    if (!data.likes.empty())
+        view.likes = data.likes;
+    if (!data.upload_date.empty())
+        view.upload_date = data.upload_date;
+    if (!data.comments.empty())
+        view.comments = data.comments;
+}
+
+void apply_extra_about(AboutView &view, const SongAboutData &data)
+{
+    if (!data.ok)
+        return;
+    view.has_data = true;
+    if (!data.likes.empty())
+        view.likes = data.likes;
+    if (!data.upload_date.empty())
+        view.upload_date = data.upload_date;
+    if (!data.comments.empty())
+        view.comments = data.comments;
+    view.complete = true;
+}
+
+SongAboutData about_snapshot(const AboutView &view)
+{
+    SongAboutData data;
+    data.ok = view.has_data;
+    data.description = view.description;
+    data.view_count = view.view_count;
+    data.publish_date = view.publish_date;
+    data.category = view.category;
+    data.likes = view.likes;
+    data.upload_date = view.upload_date;
+    data.comments = view.comments;
+    data.complete = view.complete;
+    return data;
+}
+
+std::string likes_text(const std::string &raw, LikeCountAnim &anim, bool &animating)
+{
+    if (raw.empty())
+        return {};
+    if (raw != anim.raw)
+    {
+        const long long prev = anim.raw.empty() ? 0 : anim.to;
+        anim.raw = raw;
+        anim.from = prev;
+        anim.to = std::atoll(raw.c_str());
+        anim.start = ImGui::GetTime();
+    }
+    if (anim.to <= 0)
+        return format_count(raw);
+    float t = 1.0f;
+    if (ui_animations_enabled() && anim.start >= 0.0)
+    {
+        const float lt = (float)std::min(
+            1.0, (ImGui::GetTime() - anim.start) / 0.65);
+        t = 1.0f - std::exp2(-10.0f * lt);
+        if (lt < 1.0f)
+            animating = true;
+    }
+    const long long value =
+        anim.from + (long long)std::llround((double)(anim.to - anim.from) * (double)t);
+    return format_count(std::to_string(value));
+}
+
+std::string loading_status_text(const char *msg, double elapsed)
+{
+    const std::string full = msg ? msg : "";
+    const int n = (int)std::min((double)full.size(), std::max(0.0, elapsed) * 24.0);
+    std::string shown = full.substr(0, (size_t)std::max(0, n));
+    if (n < (int)full.size())
+        shown += "|";
+    else
+    {
+        const int dots = 1 + ((int)(std::max(0.0, elapsed) * 2.5) % 3);
+        shown += std::string((size_t)dots, '.');
+    }
+    return shown;
+}
+
+void draw_loading_status_line(const char *msg, double &clock, float alpha,
+                              AppState *state)
+{
+    if (clock < 0.0)
+        clock = ImGui::GetTime();
+    const std::string shown = loading_status_text(msg, ImGui::GetTime() - clock);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    ui_push_small();
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
+                           std::max(1.0f, ImGui::GetContentRegionAvail().x));
+    ImGui::TextColored(ui_c().text_muted, "%s", shown.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopFont();
+    ImGui::PopStyleVar();
+    if (ui_animations_enabled())
+    {
+        ui_anim_request();
+        if (state)
+            state->repaint_requested = true;
+    }
+}
+
+// Fixed-height loading row for the inline About tab: the text types/cycles in
+// place and the row always reserves its exact height, so the About section
+// below never shifts when the extras finish loading.
+void draw_loading_status_slot(const char *msg, double &clock, float height,
+                              bool visible, AppState *state)
+{
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    ImGui::Dummy(ImVec2(avail, height));
+    if (!visible)
+        return;
+    if (clock < 0.0)
+        clock = ImGui::GetTime();
+    const std::string shown = loading_status_text(msg, ImGui::GetTime() - clock);
+    const UiMetrics &m = ui_m();
+    const float fs = 20.0f * m.text_scale;
+    const std::string clipped = ui_ellipsize(g_ui_fonts.body, 20.0f, shown, avail);
+    const ImVec2 ts =
+        g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0.0f, clipped.c_str());
+    const float y = pos.y + std::max(0.0f, (height - ts.y) * 0.5f);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(pos, ImVec2(pos.x + avail, pos.y + height), true);
+    dl->AddText(g_ui_fonts.body, fs, ImVec2(pos.x, y), ui_text_muted_u32(),
+                clipped.c_str());
+    dl->PopClipRect();
+    if (ui_animations_enabled())
+    {
+        ui_anim_request();
+        if (state)
+            state->repaint_requested = true;
+    }
 }
 
 void draw_cover(ImDrawList *dl, const std::string &url, ImVec2 pmin, ImVec2 pmax,
@@ -163,54 +335,90 @@ void draw_song_about(AppState &state)
     if (g_has_pending)
     {
         g_has_pending = false;
+        const bool is_yt = g_pending.id.rfind("local:", 0) != 0 &&
+                           g_pending.id.size() == 11;
+        SongAboutData cached;
+        bool had_cache = false;
+        if (is_yt)
+            had_cache = load_about_cache(g_pending.id, cached) && cached.ok;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             g_view = AboutView{};
             g_view.track = g_pending;
             g_view.local = g_pending.id.rfind("local:", 0) == 0;
-            g_view.loading = !g_view.local && g_pending.id.size() == 11;
             g_view.visible_comments = 5;
-            g_view.extras_loading = g_view.loading;
+            if (had_cache)
+            {
+                apply_cached_about(g_view, cached);
+                g_view.loading = false;
+                g_view.extras_loading = !cached.complete;
+            }
+            else
+            {
+                g_view.loading = is_yt;
+                g_view.extras_loading = is_yt;
+            }
             g_seen_comments = 0;
             g_comments_start = -1.0;
             g_typing_start = -1.0;
             g_body_start = -1.0;
             g_desc_start = -1.0;
         }
+        g_like_anim = LikeCountAnim{};
         g_open = true;
         g_opened_at = ImGui::GetTime();
         ui_anim_request();
         ImGui::OpenPopup("About this song###SongAbout");
 
-        if (g_pending.id.size() == 11)
+        if (is_yt)
         {
             const uint64_t epoch = ++g_epoch;
             const std::string id = g_pending.id;
             tasks::spawn([&state, id, epoch]() {
                 const SongAboutData data = backend_song_about(id);
+                SongAboutData snapshot;
+                bool save_after_fast = false;
+                bool fetch_extras = false;
                 {
                     std::lock_guard<std::mutex> lock(g_mutex);
                     if (epoch != g_epoch)
                         return;
                     g_view.loading = false;
-                    g_view.failed = !data.ok;
-                    g_view.error = data.error;
                     if (data.ok)
                     {
-                        g_view.description = data.description;
-                        g_view.view_count = data.view_count;
-                        g_view.publish_date = data.publish_date;
-                        g_view.category = data.category;
-                        g_view.likes = data.likes;
-                        g_view.upload_date = data.upload_date;
-                        g_view.comments = data.comments;
+                        apply_fast_about(g_view, data);
+                        g_view.failed = false;
+                        g_view.error.clear();
+                        if (!g_view.complete)
+                            g_view.extras_loading = true;
+                        fetch_extras = true;
+                        snapshot = about_snapshot(g_view);
+                        save_after_fast = true;
+                    }
+                    else if (!g_view.has_data)
+                    {
+                        g_view.failed = true;
+                        g_view.error = data.error;
+                        g_view.extras_loading = false;
+                    }
+                    else
+                    {
+                        // Cached copy stays visible; a failed background
+                        // refresh must not replace it with an error card.
+                        g_view.extras_loading = false;
                     }
                 }
+                if (save_after_fast)
+                    save_about_cache(id, snapshot);
                 state.repaint_requested = true;
+                if (!fetch_extras)
+                    return;
 
                 // Likes and comments need the slow yt-dlp pass; fetch them
                 // after the description is already on screen.
                 const SongAboutData extra = backend_song_extras(id);
+                SongAboutData completed;
+                bool save_completed = false;
                 {
                     std::lock_guard<std::mutex> lock(g_mutex);
                     if (epoch != g_epoch)
@@ -218,14 +426,13 @@ void draw_song_about(AppState &state)
                     g_view.extras_loading = false;
                     if (extra.ok)
                     {
-                        if (!extra.likes.empty())
-                            g_view.likes = extra.likes;
-                        if (!extra.upload_date.empty())
-                            g_view.upload_date = extra.upload_date;
-                        if (!extra.comments.empty())
-                            g_view.comments = extra.comments;
+                        apply_extra_about(g_view, extra);
+                        completed = about_snapshot(g_view);
+                        save_completed = true;
                     }
                 }
+                if (save_completed)
+                    save_about_cache(id, completed);
                 state.repaint_requested = true;
             });
         }
@@ -445,7 +652,13 @@ void draw_song_about(AppState &state)
     if (uploaded.empty() && view.upload_date.size() == 8)
         uploaded = view.upload_date.substr(0, 4) + "-" + view.upload_date.substr(4, 2) +
                    "-" + view.upload_date.substr(6, 2);
-    const std::string likes = count_up(view.likes);
+    bool likes_animating = false;
+    const std::string likes = likes_text(view.likes, g_like_anim, likes_animating);
+    if (likes_animating)
+    {
+        ui_anim_request();
+        state.repaint_requested = true;
+    }
     if (!likes.empty())
     {
         if (!stats.empty())
@@ -500,30 +713,9 @@ void draw_song_about(AppState &state)
     if (view.extras_loading && !view.loading && !view.failed && !desc_typing &&
         body_t >= 0.999f)
     {
-        if (g_typing_start < 0.0)
-            g_typing_start = ImGui::GetTime();
         ImGui::SetCursorScreenPos(ImVec2(text_x, ty + 2.0f * ls));
-        const std::string msg = "Loading comments and likes";
-        const double elapsed = ImGui::GetTime() - g_typing_start;
-        const int n = (int)std::min((double)msg.size(), elapsed * 24.0);
-        std::string shown = msg.substr(0, (size_t)std::max(0, n));
-        if (n < (int)msg.size())
-            shown += "|";
-        else
-        {
-            const int dots = 1 + ((int)(elapsed * 2.5) % 3);
-            shown += std::string((size_t)dots, '.');
-        }
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.95f * anim);
-        ui_push_small();
-        ImGui::TextColored(ui_c().text_muted, "%s", shown.c_str());
-        ImGui::PopFont();
-        ImGui::PopStyleVar();
-        if (ui_animations_enabled())
-        {
-            ui_anim_request();
-            state.repaint_requested = true;
-        }
+        draw_loading_status_line("Loading comments and likes", g_typing_start,
+                                 0.95f * anim, &state);
     }
 
     // Local files have no YouTube metadata; say so instead of an empty panel.
@@ -655,11 +847,14 @@ void draw_song_about(AppState &state)
                     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
                                          (1.0f - back) * 9.0f);
+                    if (cl < 1.0f)
+                    {
+                        ui_anim_request();
+                        state.repaint_requested = true;
+                    }
                 }
                 else
                     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
-                if (!ui_animations_enabled() || g_comments_start < 0.0)
-                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 0.0f);
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (reply ? 30.0f * ls : 0.0f));
                 const float cav = reply ? av * 0.72f : av;
                 const ImVec2 cp = ImGui::GetCursorScreenPos();
@@ -817,54 +1012,91 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
     const float h = std::max(80.0f, height);
 
     bool start = false;
+    bool track_changed = false;
     uint64_t epoch = 0;
     AboutView view;
     {
         std::lock_guard<std::mutex> lock(g_inline_mutex);
         if (g_inline_view.track.id != track.id)
         {
+            track_changed = true;
+            const bool is_yt =
+                track.id.rfind("local:", 0) != 0 && track.id.size() == 11;
+            SongAboutData cached;
+            const bool had_cache =
+                is_yt && load_about_cache(track.id, cached) && cached.ok;
             g_inline_view = AboutView{};
             g_inline_view.track = track;
             g_inline_view.local = track.id.rfind("local:", 0) == 0;
-            g_inline_view.loading = !g_inline_view.local && track.id.size() == 11;
-            g_inline_view.extras_loading = g_inline_view.loading;
             g_inline_view.visible_comments = 5;
+            if (had_cache)
+            {
+                apply_cached_about(g_inline_view, cached);
+                g_inline_view.loading = false;
+                g_inline_view.extras_loading = !cached.complete;
+            }
+            else
+            {
+                g_inline_view.loading = is_yt;
+                g_inline_view.extras_loading = is_yt;
+            }
             g_inline_body_start = -1.0;
             g_inline_desc_start = -1.0;
             g_inline_comments_start = -1.0;
+            g_inline_typing_start = -1.0;
             g_inline_seen_comments = 0;
             epoch = ++g_inline_epoch;
-            start = g_inline_view.loading;
+            start = is_yt;
         }
         view = g_inline_view;
     }
+    if (track_changed)
+        g_inline_like_anim = LikeCountAnim{};
 
     if (start)
     {
         const std::string id = track.id;
         tasks::spawn([&state, id, epoch]() {
             const SongAboutData data = backend_song_about(id);
+            SongAboutData snapshot;
+            bool save_after_fast = false;
+            bool fetch_extras = false;
             {
                 std::lock_guard<std::mutex> lock(g_inline_mutex);
                 if (epoch != g_inline_epoch)
                     return;
                 g_inline_view.loading = false;
-                g_inline_view.failed = !data.ok;
-                g_inline_view.error = data.error;
                 if (data.ok)
                 {
-                    g_inline_view.description = data.description;
-                    g_inline_view.view_count = data.view_count;
-                    g_inline_view.publish_date = data.publish_date;
-                    g_inline_view.category = data.category;
-                    g_inline_view.likes = data.likes;
-                    g_inline_view.upload_date = data.upload_date;
-                    g_inline_view.comments = data.comments;
+                    apply_fast_about(g_inline_view, data);
+                    g_inline_view.failed = false;
+                    g_inline_view.error.clear();
+                    if (!g_inline_view.complete)
+                        g_inline_view.extras_loading = true;
+                    fetch_extras = true;
+                    snapshot = about_snapshot(g_inline_view);
+                    save_after_fast = true;
+                }
+                else if (!g_inline_view.has_data)
+                {
+                    g_inline_view.failed = true;
+                    g_inline_view.error = data.error;
+                    g_inline_view.extras_loading = false;
+                }
+                else
+                {
+                    g_inline_view.extras_loading = false;
                 }
             }
+            if (save_after_fast)
+                save_about_cache(id, snapshot);
             state.repaint_requested = true;
+            if (!fetch_extras)
+                return;
 
             const SongAboutData extra = backend_song_extras(id);
+            SongAboutData completed;
+            bool save_completed = false;
             {
                 std::lock_guard<std::mutex> lock(g_inline_mutex);
                 if (epoch != g_inline_epoch)
@@ -872,14 +1104,13 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
                 g_inline_view.extras_loading = false;
                 if (extra.ok)
                 {
-                    if (!extra.likes.empty())
-                        g_inline_view.likes = extra.likes;
-                    if (!extra.upload_date.empty())
-                        g_inline_view.upload_date = extra.upload_date;
-                    if (!extra.comments.empty())
-                        g_inline_view.comments = extra.comments;
+                    apply_extra_about(g_inline_view, extra);
+                    completed = about_snapshot(g_inline_view);
+                    save_completed = true;
                 }
             }
+            if (save_completed)
+                save_about_cache(id, completed);
             state.repaint_requested = true;
         });
     }
@@ -948,7 +1179,14 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
             uploaded = view.upload_date.substr(0, 4) + "-" +
                        view.upload_date.substr(4, 2) + "-" +
                        view.upload_date.substr(6, 2);
-        const std::string likes = count_up(view.likes);
+        bool likes_animating = false;
+        const std::string likes =
+            likes_text(view.likes, g_inline_like_anim, likes_animating);
+        if (likes_animating)
+        {
+            ui_anim_request();
+            state.repaint_requested = true;
+        }
         if (!likes.empty())
             stats += (stats.empty() ? "" : "  \xC2\xB7  ") + likes + " likes";
         if (!uploaded.empty())
@@ -967,11 +1205,29 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
             ImGui::Dummy(ImVec2(0.0f, m.space_2));
         }
 
+        // Reserved status row above About. It holds the animated likes-and-
+        // comments loader while the slow extras pass runs, then stays as an
+        // equal-height empty slot so the About block never jumps upward.
+        const float status_fs = 20.0f * m.text_scale;
+        const float status_h = std::max(
+            22.0f * ls,
+            g_ui_fonts.body->CalcTextSizeA(status_fs, FLT_MAX, 0.0f, "Ag").y);
+        draw_loading_status_slot("Loading comments and likes", g_inline_typing_start,
+                                 status_h, view.extras_loading && !view.failed,
+                                 &state);
+
+        bool desc_typing = false;
+        if (!view.description.empty())
+        {
+            if (g_inline_desc_start < 0.0)
+                g_inline_desc_start = ImGui::GetTime();
+            const double dur =
+                std::max(0.45, std::min(3.5, (double)view.description.size() / 120.0));
+            desc_typing = (ImGui::GetTime() - g_inline_desc_start) < dur;
+        }
         if (!view.description.empty())
         {
             ui_section_header("About");
-            if (g_inline_desc_start < 0.0)
-                g_inline_desc_start = ImGui::GetTime();
             const std::string &full = view.description;
             const double dur =
                 std::max(0.45, std::min(3.5, (double)full.size() / 120.0));
@@ -981,7 +1237,7 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
             while (n < full.size() && ((unsigned char)full[n] & 0xC0) == 0x80)
                 ++n;
             std::string shown = full.substr(0, n);
-            const bool typing = dt < 1.0f;
+            const bool typing = desc_typing;
             if (typing)
             {
                 shown += "\xE2\x96\x8C";
@@ -1003,6 +1259,7 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
             ImGui::TextColored(ui_c().text_muted, "No description for this track.");
             ImGui::PopFont();
         }
+
 
         if (!view.comments.empty())
         {
@@ -1059,8 +1316,19 @@ void ui_song_about_inline(AppState &state, const Track &track, float width,
                             1.0, (ImGui::GetTime() - g_inline_comments_start - 0.06 * ci) / 0.42);
                         const float cl = std::max(0.0f, ct);
                         caa = ca * (1.0f - std::exp2(-10.0f * cl));
+                        const float u = cl - 1.0f;
+                        const float back = 1.0f + 2.2f * u * u * u + 1.2f * u * u;
+                        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
+                                             (1.0f - back) * 9.0f);
+                        if (cl < 1.0f)
+                        {
+                            ui_anim_request();
+                            state.repaint_requested = true;
+                        }
                     }
-                    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
+                    else
+                        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (reply ? 28.0f * ls : 0.0f));
                     const float cav = reply ? av * 0.74f : av;
                     const ImVec2 cp = ImGui::GetCursorScreenPos();

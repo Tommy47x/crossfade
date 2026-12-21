@@ -7,6 +7,8 @@ using testutil::check;
 // Declared in ui.h; kept local so this test only links the small cache unit.
 bool load_lyrics_cache(const std::string &video_id, Lyrics &out);
 void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics);
+bool load_about_cache(const std::string &video_id, SongAboutData &out);
+void save_about_cache(const std::string &video_id, const SongAboutData &data);
 
 #include <cstdio>
 #include <cstdlib>
@@ -172,6 +174,56 @@ int main()
     check(cached.translation_state == "done", "saved translation state kept");
     check(cached.rich.size() == 1 && cached.rich[0].translation == "Hello",
           "saved translation kept");
+
+    // About-page caches persist both the fast metadata and the slow extras.
+    const fs::path about = root / "about_cache";
+    write_file(about / "one.json",
+               "{\"version\":1,\"video_id\":\"one\",\"description\":\"A \\\"quoted\\\" line\\nnext\","
+               "\"view_count\":\"12345\",\"publish_date\":\"2024-01-02\",\"category\":\"Music\","
+               "\"likes\":\"99\",\"upload_date\":\"20240102\",\"complete\":true,"
+               "\"comments\":[{\"id\":\"c1\",\"parent\":\"root\",\"author\":\"Ann\","
+               "\"avatar\":\"https://x/a.jpg\",\"text\":\"Nice\\\"song\\\"\",\"likes\":\"4\",\"when\":\"1d\"}]}");
+    SongAboutData about_data;
+    check(load_about_cache("one", about_data), "about cache loads");
+    check(about_data.ok && about_data.description == "A \"quoted\" line\nnext",
+          "about description escapes");
+    check(about_data.likes == "99" && about_data.complete, "about extras parsed");
+    check(about_data.comments.size() == 1 &&
+              about_data.comments[0].parent == "root" &&
+              about_data.comments[0].text == "Nice\"song\"",
+          "about comments parsed");
+
+    SongAboutData saved_about;
+    saved_about.ok = true;
+    saved_about.description = "Saved description";
+    saved_about.view_count = "42";
+    saved_about.publish_date = "2025-03-04";
+    saved_about.category = "Film";
+    saved_about.likes = "7";
+    saved_about.upload_date = "20250304";
+    saved_about.complete = false;
+    SongComment saved_comment;
+    saved_comment.id = "c2";
+    saved_comment.parent = "c1";
+    saved_comment.author = "Bo";
+    saved_comment.avatar = "https://x/b.jpg";
+    saved_comment.text = "Reply text";
+    saved_comment.likes = "2";
+    saved_comment.when = "2h";
+    saved_about.comments.push_back(saved_comment);
+    save_about_cache("saved-about", saved_about);
+    SongAboutData loaded_about;
+    check(load_about_cache("saved-about", loaded_about), "saved about cache loads");
+    check(loaded_about.description == "Saved description" &&
+              loaded_about.likes == "7" && !loaded_about.complete,
+          "saved about metadata kept");
+    check(loaded_about.comments.size() == 1 &&
+              loaded_about.comments[0].author == "Bo" &&
+              loaded_about.comments[0].parent == "c1",
+          "saved about comment kept");
+    write_file(about / "broken.json", "{not json");
+    check(!load_about_cache("broken", about_data), "broken about cache rejected");
+    check(!load_about_cache("missing", about_data), "missing about cache rejected");
 
     set_audio_cache_rank(nullptr);
     fs::remove_all(root, ec);

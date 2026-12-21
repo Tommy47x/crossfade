@@ -189,6 +189,15 @@ std::string lyrics_cache_path(const std::string &video_id);
 bool load_lyrics_cache(const std::string &video_id, Lyrics &out);
 void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics);
 
+// Song About cache (~/.config/p100/about_cache/<video_id>.json). Stores the
+// fast metadata plus the yt-dlp extras (likes, upload date and comments) so
+// reopening an About card is instant and works offline. save_about_cache() is
+// safe to call from worker threads.
+std::string about_cache_dir();
+std::string about_cache_path(const std::string &video_id);
+bool load_about_cache(const std::string &video_id, SongAboutData &out);
+void save_about_cache(const std::string &video_id, const SongAboutData &data);
+
 // Shared UI helpers
 // Switch tabs through the same path the sidebar uses (loads playlist/library
 // data, invalidates forward navigation). Used by keyboard navigation.

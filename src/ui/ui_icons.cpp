@@ -260,6 +260,15 @@ void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, flo
         stroke_line(dl, c, s, 0.32f, -0.28f, 0.32f, 0.28f, col, t);
         break;
     }
+    case UiIcon::MoveTop:
+    {
+        // Move-to-top / play-next: top bar over an upward arrow, same ±0.36
+        // optical box and stroke weight as the transport icons.
+        stroke_line(dl, c, s, -0.30f, -0.28f, 0.30f, -0.28f, col, t);
+        stroke_line(dl, c, s, 0.0f, 0.34f, 0.0f, -0.04f, col, t);
+        stroke_chevron_at(dl, c, s, 0.0f, -0.06f, 0.0f, 1.0f, 0.17f, col, t);
+        break;
+    }
     case UiIcon::More:
         dl->AddCircleFilled(p(c, s, 0.0f, -0.26f), s * 0.068f, col, 12);
         dl->AddCircleFilled(c, s * 0.068f, col, 12);
@@ -362,6 +371,15 @@ void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, flo
         stroke_line(dl, c, s, -0.38f, 0.00f, 0.12f, 0.00f, col, t);
         stroke_line(dl, c, s, -0.38f, 0.24f, -0.06f, 0.24f, col, t);
         dl->AddTriangleFilled(p(c, s, 0.16f, 0.12f), p(c, s, 0.16f, 0.36f), p(c, s, 0.38f, 0.24f), col);
+        break;
+    case UiIcon::QueueAdd:
+        // Add-to-queue: stacked lines with a crisp plus badge. Deliberately
+        // distinct from both Playlist (note) and Queue (bottom-bar play list).
+        stroke_line(dl, c, s, -0.36f, -0.26f, 0.12f, -0.26f, col, t);
+        stroke_line(dl, c, s, -0.36f, 0.02f, 0.12f, 0.02f, col, t);
+        stroke_line(dl, c, s, -0.36f, 0.30f, -0.10f, 0.30f, col, t);
+        stroke_line(dl, c, s, 0.04f, 0.16f, 0.36f, 0.16f, col, t);
+        stroke_line(dl, c, s, 0.20f, 0.00f, 0.20f, 0.32f, col, t);
         break;
     case UiIcon::Check:
     {

@@ -603,25 +603,9 @@ void draw_sidebar(AppState &state)
     nav_item(state, Tab::Artists, UiIcon::Artist, "Artists", rail, state.current_tab == Tab::Artist, state.current_tab == Tab::Artist || state.current_tab == Tab::Artists);
     nav_item(state, Tab::Playlists, UiIcon::Playlist, "Playlists", rail);
 
-    if (!rail && !state.playlists.empty())
-    {
-        ImGui::Dummy(ImVec2(0, m.space_1));
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + m.space_4);
-        ui_push_micro();
-        ImGui::TextColored(ui_c().text_muted, "MY PLAYLISTS");
-        ImGui::PopFont();
-        for (int i = 0; i < (int)state.playlists.size(); ++i)
-        {
-            if (i >= 8)
-                break;
-            sidebar_playlist(state, state.playlists[i], i, rail);
-        }
-    }
-
     if (!rail && !backend_is_guest() && !state.youtube_playlists.empty())
     {
         ImGui::Dummy(ImVec2(0, m.space_2));
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + m.space_4);
         ui_push_micro();
         ImGui::TextColored(ui_c().text_muted, "YOUTUBE MUSIC");
         ImGui::PopFont();
@@ -630,6 +614,20 @@ void draw_sidebar(AppState &state)
             if (i >= 6)
                 break;
             sidebar_youtube_playlist(state, state.youtube_playlists[i], i);
+        }
+    }
+
+    if (!rail && !state.playlists.empty())
+    {
+        ImGui::Dummy(ImVec2(0, m.space_1));
+        ui_push_micro();
+        ImGui::TextColored(ui_c().text_muted, "MY PLAYLISTS");
+        ImGui::PopFont();
+        for (int i = 0; i < (int)state.playlists.size(); ++i)
+        {
+            if (i >= 8)
+                break;
+            sidebar_playlist(state, state.playlists[i], i, rail);
         }
     }
 

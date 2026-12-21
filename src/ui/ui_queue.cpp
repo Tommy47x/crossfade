@@ -7,14 +7,20 @@
 #include "ui_notify.h"
 #include "ui_theme.h"
 #include "mpvplayer.h"
+#include "tasks.h"
+#include "ytdlp.h"
 #include "writeback.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <mutex>
 #include <random>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -66,6 +72,126 @@ std::string trim_copy(std::string s)
     return s;
 }
 
+bool is_bare_video_id(const std::string &s)
+{
+    if (s.size() != 11)
+        return false;
+    for (unsigned char c : s)
+    {
+        if (!(std::isalnum(c) || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+bool is_unresolved_raw_track(const Track &t)
+{
+    if (t.id.empty() || t.id.rfind("local:", 0) == 0)
+        return false;
+    if (!is_bare_video_id(t.title))
+        return false;
+    const bool unknown_artist = t.artist.empty() || t.artist == "Unknown" ||
+                                t.artist == "Unknown Artist";
+    return unknown_artist && t.duration_sec <= 0;
+}
+
+// Background-resolved metadata for queue rows that arrived as bare YouTube
+// IDs. Workers only touch the static map under the mutex; the UI thread folds
+// resolved rows into state.play_queue on its own threads.
+std::mutex g_queue_meta_mutex;
+std::unordered_map<std::string, Track> g_queue_resolved_meta;
+std::unordered_set<std::string> g_queue_meta_requested;
+
+void resolve_queue_metadata(AppState &state)
+{
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_queue_meta_mutex);
+        for (Track &t : state.play_queue)
+        {
+            if (!is_unresolved_raw_track(t))
+                continue;
+            auto it = g_queue_resolved_meta.find(t.id);
+            if (it == g_queue_resolved_meta.end())
+                continue;
+            const Track &m = it->second;
+            if (!m.title.empty())
+                t.title = m.title;
+            if (!m.artist.empty())
+                t.artist = m.artist;
+            if (!m.album.empty())
+                t.album = m.album;
+            if (!m.album_id.empty())
+                t.album_id = m.album_id;
+            if (!m.artist_id.empty())
+                t.artist_id = m.artist_id;
+            if (!m.thumbnail_url.empty())
+                t.thumbnail_url = m.thumbnail_url;
+            if (m.duration_sec > 0)
+                t.duration_sec = m.duration_sec;
+            if (!m.url.empty())
+                t.url = m.url;
+            changed = true;
+        }
+    }
+    if (changed)
+    {
+        state.queue_dirty = true;
+        state.repaint_requested = true;
+    }
+
+    for (const Track &t : state.play_queue)
+    {
+        if (!is_unresolved_raw_track(t))
+            continue;
+        bool spawn = false;
+        {
+            std::lock_guard<std::mutex> lock(g_queue_meta_mutex);
+            spawn = g_queue_meta_requested.insert(t.id).second;
+        }
+        if (!spawn)
+            continue;
+        const std::string id = t.id;
+        tasks::spawn("queue-meta", [&state, id]() {
+            Track fetched;
+            std::string error;
+            const bool ok = fetch_track_meta(id, fetched, error);
+            if (ok)
+            {
+                std::lock_guard<std::mutex> lock(g_queue_meta_mutex);
+                g_queue_resolved_meta[id] = fetched;
+            }
+            state.repaint_requested = true;
+        });
+    }
+}
+
+float queue_album_density(const std::vector<Track> &items)
+{
+    if (items.empty())
+        return 0.0f;
+    int with_album = 0;
+    for (const Track &t : items)
+    {
+        if (!t.album.empty())
+            ++with_album;
+    }
+    return (float)with_album / (float)items.size();
+}
+
+float queue_source_density(const std::vector<Track> &items)
+{
+    if (items.empty())
+        return 0.0f;
+    int with_source = 0;
+    for (const Track &t : items)
+    {
+        if (t.from_party || t.is_video)
+            ++with_source;
+    }
+    return (float)with_source / (float)items.size();
+}
+
 float queue_pill_width(const char *label, float height, const UiMetrics &m)
 {
     const float text_w =
@@ -85,6 +211,7 @@ float queue_icon_thickness(float icon_size)
 struct QueueLayout
 {
     bool compact = false;
+    bool context_is_source = false;
     float full_w = 0.0f;
     float row_pad_x = 0.0f;
     float rank_w = 0.0f;
@@ -116,10 +243,13 @@ struct QueueLayout
     float text_w = 1.0f;
 };
 
-QueueLayout compute_queue_layout(float full_w, bool compact, const UiMetrics &m)
+QueueLayout compute_queue_layout(float full_w, bool compact, const UiMetrics &m,
+                                 bool show_context = true,
+                                 bool context_is_source = false)
 {
     QueueLayout q;
     q.compact = compact;
+    q.context_is_source = context_is_source;
     q.full_w = std::max(1.0f, full_w);
     q.row_pad_x = (compact ? 8.0f : 10.0f) * m.layout_scale;
     q.rank_w = compact ? 0.0f : 28.0f * m.layout_scale;
@@ -138,7 +268,8 @@ QueueLayout compute_queue_layout(float full_w, bool compact, const UiMetrics &m)
     q.action_gap = 2.0f * m.layout_scale;
     q.actions_w = q.action_btn * 3.0f + q.action_gap * 2.0f;
     q.dur_w = (compact ? 46.0f : 56.0f) * m.layout_scale;
-    q.context_w = (!compact && q.full_w >= 620.0f * m.layout_scale)
+    q.context_w = (show_context && !compact &&
+                   q.full_w >= 620.0f * m.layout_scale)
                       ? std::clamp(q.full_w * 0.19f, 140.0f * m.layout_scale,
                                    240.0f * m.layout_scale)
                       : 0.0f;
@@ -240,28 +371,31 @@ void draw_queue_now_playing(AppState &state, MpvPlayer &player, float width, boo
     const float bottom_y = title_y + title_sz.y + 3.0f * m.layout_scale;
     const bool playing = state.playing.load();
     const bool anim_on = ui_animations_enabled();
+    const bool eq_anim = playing && anim_on;
     const float eq_h = std::max(8.0f * m.layout_scale, label_sz.y * 0.88f);
     const float eq_mid_y = label_y + label_sz.y * 0.5f;
     const float base_y = eq_mid_y + eq_h * 0.5f;
-    const float t_eq = anim_on ? (float)ImGui::GetTime() : 0.0f;
+    const float t_eq = eq_anim ? (float)ImGui::GetTime() : 0.0f;
     const float speeds[3] = {5.4f, 7.1f, 6.2f};
     const float phases[3] = {0.0f, 1.9f, 3.7f};
     for (int b = 0; b < 3; ++b)
     {
         const float h01 =
-            playing && anim_on
+            eq_anim
                 ? 0.28f + 0.72f * (0.5f + 0.5f * std::sin(t_eq * speeds[b] + phases[b]))
-                : 0.34f + 0.16f * (float)b;
+                : 0.36f;
         const float bh = eq_h * h01;
         const float bx = tx + (float)b * (bar_w + eq_gap);
         dl->AddRectFilled(ImVec2(bx, base_y - bh), ImVec2(bx + bar_w, base_y),
-                          ui_accent_u32(playing ? 0.95f : 0.55f), bar_w * 0.5f);
+                          ui_accent_u32(eq_anim ? 0.95f
+                                                : (playing ? 0.66f : 0.36f)),
+                          bar_w * 0.5f);
     }
-    if (playing && anim_on)
+    if (eq_anim)
         ui_anim_request();
 
     dl->AddText(medium, label_fs, ImVec2(tx + eq_w + label_gap, label_y),
-                ui_with_alpha(ui_accent_text_u32(), 0.94f), "NOW PLAYING");
+                ui_with_alpha(ui_accent_text_u32(), 0.98f), "NOW PLAYING");
     dl->AddText(medium, title_fs, ImVec2(tx, title_y),
                 ui_with_alpha(ui_text_u32(), 0.96f), title_draw.c_str());
     dl->AddText(body, artist_fs, ImVec2(tx, bottom_y + (bottom_h - artist_sz.y) * 0.5f),
@@ -320,14 +454,15 @@ void draw_queue_empty(AppState &state, float avail, bool compact, const UiMetric
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + box_h));
 }
 
-void draw_queue_column_labels(float avail, const QueueLayout &ql, const UiMetrics &m)
+void draw_queue_column_labels(float avail, const QueueLayout &ql, const UiMetrics &m,
+                              const char *context_label)
 {
     const float h = 18.0f * m.layout_scale;
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    const float fs = 11.5f * m.text_scale;
+    const float fs = 12.0f * m.text_scale;
     ImFont *font = g_ui_fonts.medium;
-    const ImU32 col = ui_with_alpha(ui_text_muted_u32(), 0.86f);
+    const ImU32 col = ui_with_alpha(ui_text_dim_u32(), 0.95f);
     auto label_left = [&](const char *text, float x) {
         const ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text);
         dl->AddText(font, fs, ImVec2(origin.x + x, origin.y + (h - sz.y) * 0.5f),
@@ -347,8 +482,8 @@ void draw_queue_column_labels(float avail, const QueueLayout &ql, const UiMetric
                     col, text);
     }
     label_left("TRACK", ql.text_x);
-    if (ql.context_w > 0.0f)
-        label_left("ALBUM", ql.context_left);
+    if (ql.context_w > 0.0f && context_label && context_label[0])
+        label_left(context_label, ql.context_left);
     label_right("TIME", ql.dur_right);
     ImGui::Dummy(ImVec2(avail, h + m.space_1));
 }
@@ -360,6 +495,8 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
     const UiMetrics &m = ui_m();
     smooth_scroll_child();
     ui_scroll_top_begin();
+
+    resolve_queue_metadata(state);
 
     const std::vector<Track> items = state.play_queue;
     const int count = (int)items.size();
@@ -551,18 +688,31 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
     // ---- NEXT UP label and subtle column headers ---------------------------------
     {
         const ImVec2 pos = ImGui::GetCursorScreenPos();
-        const float fs = 12.0f * m.text_scale;
+        const float fs = 12.5f * m.text_scale;
         const ImVec2 ts =
             g_ui_fonts.medium->CalcTextSizeA(fs, FLT_MAX, 0.0f, "NEXT UP");
         ImGui::GetWindowDrawList()->AddText(
-            g_ui_fonts.medium, fs, pos, ui_with_alpha(ui_text_muted_u32(), 0.90f),
-            "NEXT UP");
+            g_ui_fonts.medium, fs, pos,
+            ui_with_alpha(ui_text_dim_u32(), 0.96f), "NEXT UP");
         ImGui::Dummy(ImVec2(avail, ts.y + m.space_2));
     }
 
-    const QueueLayout ql = compute_queue_layout(avail, compact, m);
+    // The ALBUM column is only useful when enough queued rows actually carry
+    // album metadata. Otherwise hide it and return the width to TRACK, or
+    // repurpose it as SOURCE when party/video provenance is populated.
+    const bool show_album_column =
+        !compact && queue_album_density(items) >= 0.20f;
+    const bool show_source_column =
+        !compact && !show_album_column && queue_source_density(items) >= 0.20f;
+    const bool show_context_column = show_album_column || show_source_column;
+    const char *context_label =
+        show_album_column ? "ALBUM" : (show_source_column ? "SOURCE" : nullptr);
+
+    const QueueLayout ql = compute_queue_layout(avail, compact, m,
+                                                show_context_column,
+                                                show_source_column);
     if (!compact)
-        draw_queue_column_labels(avail, ql, m);
+        draw_queue_column_labels(avail, ql, m, context_label);
 
     const double reveal_start =
         ui_anim_track_list_reveal("queue", items, (uint64_t)(uintptr_t)&state.play_queue);
@@ -583,6 +733,7 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
         for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
         {
             const Track &track = items[(size_t)i];
+            const bool unresolved_track = is_unresolved_raw_track(track);
             const ImVec2 row_origin = ImGui::GetCursorScreenPos();
             const float row_x = row_origin.x;
             const float row_y = row_origin.y;
@@ -644,8 +795,11 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
             if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID))
             {
                 ImGui::SetDragDropPayload("P100_QUEUE", &i, sizeof(int));
-                ImGui::TextUnformatted(track.title.empty() ? "Unknown Title"
-                                                           : track.title.c_str());
+                ImGui::TextUnformatted(unresolved_track
+                                           ? "Loading metadata\xE2\x80\xA6"
+                                           : (track.title.empty()
+                                                  ? "Unknown Title"
+                                                  : track.title.c_str()));
                 ImGui::EndDragDropSource();
             }
             if (ImGui::BeginDragDropTarget())
@@ -720,16 +874,17 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
                     {
                         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         if (a == 0)
-                            ImGui::SetTooltip(is_track_liked(state, track.id)
-                                                  ? "Unlike"
-                                                  : "Like");
+                            ImGui::SetTooltip("Like");
                         else if (a == 1)
-                            ImGui::SetTooltip("Move to top");
+                            ImGui::SetTooltip("Play next");
                         else
                             ImGui::SetTooltip("Remove from queue");
                     }
                 }
             }
+
+            if (unresolved_track && row_hovered && !actions_area_hovered && !more_hov)
+                ImGui::SetTooltip("YouTube ID: %s", track.id.c_str());
 
             bool widget_click_captured = more_clicked || action_clicked >= 0;
             const bool art_clicked =
@@ -877,14 +1032,24 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
             }
 
             // Title + artist.
-            const std::string title_str =
-                track.title.empty() ? "Unknown Title" : track.title;
-            std::string artist_str =
-                track.artist.empty() ? "Unknown Artist" : track.artist;
-            const bool unknown_artist =
-                track.artist.empty() || track.artist == "Unknown Artist";
-            if (track.is_video)
-                artist_str = "Video  \xC2\xB7  " + artist_str;
+            std::string title_str;
+            std::string artist_str;
+            bool unknown_artist = false;
+            if (unresolved_track)
+            {
+                title_str = "Loading metadata\xE2\x80\xA6";
+                artist_str = "YouTube video";
+                unknown_artist = true;
+            }
+            else
+            {
+                title_str = track.title.empty() ? "Unknown Title" : track.title;
+                artist_str = track.artist.empty() ? "Unknown Artist" : track.artist;
+                unknown_artist = track.artist.empty() || track.artist == "Unknown" ||
+                                 track.artist == "Unknown Artist";
+                if (track.is_video)
+                    artist_str = "Video  \xC2\xB7  " + artist_str;
+            }
             const std::string title_draw =
                 ui_ellipsize(g_ui_fonts.medium, ql.title_base, title_str, text_w);
             const std::string artist_draw =
@@ -896,7 +1061,10 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
             dl->PushClipRect(ImVec2(text_x - 2.0f, draw_y),
                              ImVec2(text_x + text_w + 2.0f, draw_y + ql.row_h), true);
             dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(text_x, ty),
-                        ui_with_alpha(ui_text_u32(), appear), title_draw.c_str());
+                        unresolved_track
+                            ? ui_with_alpha(ui_text_muted_u32(), 0.90f * appear)
+                            : ui_with_alpha(ui_text_u32(), appear),
+                        title_draw.c_str());
             dl->AddText(g_ui_fonts.body, meta_fs,
                         ImVec2(text_x, ty + ql.title_line + ql.inner_gap),
                         ui_with_alpha(unknown_artist ? ui_text_muted_u32() : ui_text_dim_u32(),
@@ -909,7 +1077,21 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
             if (ql.context_w > 0.0f)
             {
                 std::string ctx_text;
-                if (track.from_party)
+                if (ql.context_is_source)
+                {
+                    if (track.from_party)
+                        ctx_text = track.requested_by.empty()
+                                       ? "Party request"
+                                       : "Party request  \xC2\xB7  " +
+                                             track.requested_by;
+                    else if (track.is_video)
+                        ctx_text = "Video";
+                    else if (!track.album.empty())
+                        ctx_text = track.album;
+                    else
+                        ctx_text = "\xE2\x80\x94";
+                }
+                else if (track.from_party)
                     ctx_text = track.requested_by.empty()
                                    ? "Party request"
                                    : "Party request  \xC2\xB7  " + track.requested_by;
@@ -964,7 +1146,7 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
             if (action_created && qa > 0.001f)
             {
                 const bool liked = is_track_liked(state, track.id);
-                const UiIcon icons[3] = {UiIcon::Heart, UiIcon::Next, UiIcon::Close};
+                const UiIcon icons[3] = {UiIcon::Heart, UiIcon::MoveTop, UiIcon::Close};
                 for (int a = 0; a < 3; ++a)
                 {
                     const ImVec2 bmin(actions_left_x +
@@ -1032,27 +1214,28 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
                   3.0f);
     }
 
-    const float fade_px =
-        state.settings.edge_fade_height > 0.5f
-            ? ui_px(std::max(44.0f, state.settings.edge_fade_height))
+    // Compact edge fades: about 0.7x a row (clamped to 32-44px) so the last
+    // visible row stays legible behind the bottom player bar. The top fade
+    // only appears once the list has scrolled away from the top.
+    const bool fade_enabled = state.settings.edge_fade_height > 0.5f;
+    const float fade_h =
+        fade_enabled
+            ? std::min(std::clamp(ql.row_h * 0.72f, 32.0f * m.layout_scale,
+                                  44.0f * m.layout_scale),
+                       ImGui::GetWindowSize().y * 0.14f)
             : 0.0f;
-    const float fade_est =
-        fade_px > 0.0f ? std::min(fade_px, ImGui::GetWindowSize().y * 0.14f) : 0.0f;
-    ImGui::Dummy(ImVec2(0.0f, m.space_4 + fade_est));
+    ImGui::Dummy(ImVec2(0.0f, m.space_4 + fade_h));
 
-    if (fade_px > 1.0f && ImGui::GetScrollMaxY() > 1.0f)
+    if (fade_h > 1.0f && ImGui::GetScrollMaxY() > 1.0f)
     {
         ImDrawList *dl = ImGui::GetWindowDrawList();
         const ImVec2 wp = ImGui::GetWindowPos();
         const ImVec2 ws = ImGui::GetWindowSize();
-        const float fade_h = std::min(fade_px, ws.y * 0.14f);
-        if (fade_h > 1.0f)
-        {
-            if (ImGui::GetScrollY() > 1.0f)
-                ui_draw_vertical_fade(dl, ImVec2(wp.x, wp.y),
-                                      ImVec2(wp.x + ws.x, wp.y + fade_h), true, 0.55f);
-            ui_draw_vertical_fade(dl, ImVec2(wp.x, wp.y + ws.y - fade_h),
-                                  ImVec2(wp.x + ws.x, wp.y + ws.y), false, 0.74f);
-        }
+        const float top_h = std::min(fade_h, 30.0f * m.layout_scale);
+        if (ImGui::GetScrollY() > 1.0f)
+            ui_draw_vertical_fade(dl, ImVec2(wp.x, wp.y),
+                                  ImVec2(wp.x + ws.x, wp.y + top_h), true, 0.50f);
+        ui_draw_vertical_fade(dl, ImVec2(wp.x, wp.y + ws.y - fade_h),
+                              ImVec2(wp.x + ws.x, wp.y + ws.y), false, 0.70f);
     }
 }

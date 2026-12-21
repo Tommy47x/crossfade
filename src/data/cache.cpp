@@ -5,6 +5,7 @@
 #include "persist_util.h"
 #include "ytdlp.h"
 #include "bans.h"
+#include "json_value.h"
 
 #include <algorithm>
 #include <atomic>
@@ -25,6 +26,7 @@ using jsonutil::write_track;
 static std::mutex g_album_cache_mutex;
 static std::mutex g_artist_cache_mutex;
 static std::mutex g_podcast_cache_mutex;
+static std::mutex g_about_cache_mutex;
 
 std::string lyrics_dir()
 {
@@ -141,6 +143,103 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
     out.close();
 }
 
+std::string about_cache_dir()
+{
+    return p100_config_path("about_cache");
+}
+
+std::string about_cache_path(const std::string &video_id)
+{
+    return about_cache_dir() + "/" + sanitize_filename(video_id) + ".json";
+}
+
+void save_about_cache(const std::string &video_id, const SongAboutData &data)
+{
+    if (video_id.empty() || !data.ok)
+        return;
+    std::lock_guard<std::mutex> lock(g_about_cache_mutex);
+    const std::string dir = about_cache_dir();
+    mkdir(dir.c_str(), 0755);
+    const std::string path = about_cache_path(video_id);
+    const std::string tmp = path + ".tmp";
+    std::ofstream out(tmp);
+    if (!out)
+        return;
+    out << "{\"version\":1,\"video_id\":\"" << json_escape(video_id)
+        << "\",\"description\":\"" << json_escape(data.description)
+        << "\",\"view_count\":\"" << json_escape(data.view_count)
+        << "\",\"publish_date\":\"" << json_escape(data.publish_date)
+        << "\",\"category\":\"" << json_escape(data.category)
+        << "\",\"likes\":\"" << json_escape(data.likes)
+        << "\",\"upload_date\":\"" << json_escape(data.upload_date)
+        << "\",\"complete\":" << (data.complete ? "true" : "false")
+        << ",\"comments\":[";
+    for (size_t i = 0; i < data.comments.size(); ++i)
+    {
+        const SongComment &c = data.comments[i];
+        if (i != 0)
+            out << ",";
+        out << "{\"id\":\"" << json_escape(c.id)
+            << "\",\"parent\":\"" << json_escape(c.parent)
+            << "\",\"author\":\"" << json_escape(c.author)
+            << "\",\"avatar\":\"" << json_escape(c.avatar)
+            << "\",\"text\":\"" << json_escape(c.text)
+            << "\",\"likes\":\"" << json_escape(c.likes)
+            << "\",\"when\":\"" << json_escape(c.when) << "\"}";
+    }
+    out << "]}";
+    out.close();
+
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec)
+        std::filesystem::remove(tmp, ec);
+}
+
+bool load_about_cache(const std::string &video_id, SongAboutData &out)
+{
+    if (video_id.empty())
+        return false;
+    std::ifstream in(about_cache_path(video_id));
+    if (!in.good())
+        return false;
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    in.close();
+    if (text.empty())
+        return false;
+    jsonv::Value root;
+    std::string parse_error;
+    if (!jsonv::Value::parse(text, root, parse_error) || !root.is_object())
+        return false;
+
+    out = SongAboutData{};
+    out.ok = true;
+    out.description = root.str("description");
+    out.view_count = root.str("view_count");
+    out.publish_date = root.str("publish_date");
+    out.category = root.str("category");
+    out.likes = root.str("likes");
+    out.upload_date = root.str("upload_date");
+    out.complete = root.boolean("complete", false);
+    for (const jsonv::Value &c : root["comments"].items())
+    {
+        if (!c.is_object())
+            continue;
+        SongComment comment;
+        comment.id = c.str("id");
+        comment.parent = c.str("parent");
+        comment.author = c.str("author");
+        comment.avatar = c.str("avatar");
+        comment.text = c.str("text");
+        comment.likes = c.str("likes");
+        comment.when = c.str("when");
+        if (!comment.text.empty())
+            out.comments.push_back(std::move(comment));
+    }
+    return true;
+}
+
 void load_downloaded_tracks(AppState &state)
 {
     state.downloaded_tracks = get_cached_tracks();
@@ -172,8 +271,10 @@ void delete_downloaded_track(AppState &state, std::string id)
         std::filesystem::remove(path + ".meta.json");
     }
     delete_cached_video(id);
-    // Also drop cached lyrics so a future re-download starts clean.
+    // Also drop cached lyrics and About metadata so a future re-download
+    // starts clean.
     std::filesystem::remove(lyrics_cache_path(id));
+    std::filesystem::remove(about_cache_path(id));
 
     // Drop it from the visible download lists.
     auto erase_id = [&](std::vector<Track> &v)

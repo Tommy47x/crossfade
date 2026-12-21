@@ -304,6 +304,10 @@ struct SongAboutData
     std::string likes;        // raw digits, empty when not exposed
     std::string upload_date;  // YYYYMMDD fallback
     std::vector<SongComment> comments;
+    // True once the slow extras pass (likes + comments) has completed, so a
+    // cached About page knows whether to show the loading treatment while it
+    // refreshes.
+    bool complete = false;
     std::string error;
 };
 SongAboutData backend_song_about(const std::string &video_id);

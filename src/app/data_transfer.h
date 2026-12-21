@@ -15,6 +15,7 @@ struct Sections
     bool album_cache = true;
     bool artist_cache = true;
     bool podcast_cache = true;
+    bool about_cache = true;
     bool lyrics = true;
     bool thumbs = true;
     bool audio = false;

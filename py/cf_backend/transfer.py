@@ -5,7 +5,7 @@ Uses only the Python standard library so it works with the bundled venv.
 
 Export:
     transfer.py export --zip BACKUP.zip --config CONFIG_DIR \
-        --sections settings,auth,library,album_cache,artist_cache,podcast_cache,lyrics,thumbs,audio,logs \
+        --sections settings,auth,library,album_cache,artist_cache,podcast_cache,about_cache,lyrics,thumbs,audio,logs \
         [--library SNAPSHOT_DB] [--version 0.5.4]
 
 Import (normally started by the app; it waits for the app to exit):
@@ -49,6 +49,7 @@ SECTIONS = {
     "album_cache": {"dirs": ["album_cache"]},
     "artist_cache": {"dirs": ["artist_cache"]},
     "podcast_cache": {"dirs": ["podcast_cache"]},
+    "about_cache": {"dirs": ["about_cache"]},
     "lyrics": {"dirs": ["lyrics"]},
     "thumbs": {"dirs": ["thumb_cache"]},
     "audio": {"dirs": ["audio_cache"]},
@@ -61,7 +62,7 @@ SECTIONS = {
 
 SECTION_NAMES = list(SECTIONS.keys())
 DEFAULT_SECTIONS = ["settings", "auth", "library", "album_cache", "artist_cache",
-                    "podcast_cache", "lyrics", "thumbs", "video"]
+                    "podcast_cache", "about_cache", "lyrics", "thumbs", "video"]
 
 # Never put transient state or previous backups into a new archive.
 EXCLUDED_NAMES = {
