@@ -487,7 +487,10 @@ void draw_sidebar(AppState &state)
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 wp = ImGui::GetWindowPos();
     const ImVec2 ws = ImGui::GetWindowSize();
-    dl->AddLine(ImVec2(wp.x + ws.x - 1.0f, wp.y), ImVec2(wp.x + ws.x - 1.0f, wp.y + ws.y), ui_hairline_u32(), 1.0f);
+    if (state.settings.classic_separators)
+        dl->AddLine(ImVec2(wp.x + ws.x - 1.0f, wp.y),
+                    ImVec2(wp.x + ws.x - 1.0f, wp.y + ws.y),
+                    ui_hairline_u32(), 1.0f);
 
     const float logo_h = std::max(50.0f * m.layout_scale, m.row_art * 1.2f);
     const ImVec2 logo_pos = ImGui::GetCursorScreenPos();
@@ -630,6 +633,22 @@ void draw_sidebar(AppState &state)
         }
     }
 
+    if (state.settings.edge_fade_height > 0.5f && ImGui::GetScrollMaxY() > 1.0f)
+    {
+        ImDrawList *side_dl = ImGui::GetWindowDrawList();
+        const ImVec2 swp = ImGui::GetWindowPos();
+        const ImVec2 sws = ImGui::GetWindowSize();
+        const float fade_h = std::min(
+            ui_px(std::max(44.0f, state.settings.edge_fade_height)), sws.y * 0.16f);
+        if (fade_h > 1.0f)
+        {
+            if (ImGui::GetScrollY() > 1.0f)
+                ui_draw_vertical_fade(side_dl, ImVec2(swp.x, swp.y),
+                                      ImVec2(swp.x + sws.x, swp.y + fade_h), true, 0.55f);
+            ui_draw_vertical_fade(side_dl, ImVec2(swp.x, swp.y + sws.y - fade_h),
+                                  ImVec2(swp.x + sws.x, swp.y + sws.y), false, 0.74f);
+        }
+    }
     ImGui::EndChild();
 
     const float bottom_y = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y - m.space_3;
@@ -674,10 +693,10 @@ void draw_sidebar(AppState &state)
                 state.repaint_requested = true;
             }
         }
-        // Subtle structural divider above the unified sidebar footer
-        dl->AddLine(ImVec2(foot_x, foot_y - m.space_2),
-                    ImVec2(foot_x + side_w, foot_y - m.space_2),
-                    ui_hairline_u32(), 1.0f);
+        if (state.settings.classic_separators)
+            dl->AddLine(ImVec2(foot_x, foot_y - m.space_2),
+                        ImVec2(foot_x + side_w, foot_y - m.space_2),
+                        ui_hairline_u32(), 1.0f);
 
         // Unified footer row: Settings (icon + label) on left, compact circular
         // Day/Night theme toggle cleanly aligned on right.
@@ -1575,16 +1594,18 @@ void draw_content_header(AppState &state)
     const ImVec2 wp = ImGui::GetWindowPos();
     const ImVec2 ws = ImGui::GetWindowSize();
 
-    // Very subtle top sheen + hairline bottom border. Keeps the bar feeling
-    // like a surface instead of a flat black strip.
+    // Very subtle top sheen. Keeps the header feeling like an open surface
+    // instead of a boxed strip with a hard bottom rule.
     dl->AddRectFilledMultiColor(
         wp, ImVec2(wp.x + ws.x, wp.y + ws.y),
-        ui_overlay_u32(0.028f),
-        ui_overlay_u32(0.028f),
+        ui_overlay_u32(0.024f),
+        ui_overlay_u32(0.024f),
         ui_overlay_u32(0.0f),
         ui_overlay_u32(0.0f));
-    dl->AddLine(ImVec2(wp.x, wp.y + ws.y - 1.0f),
-                ImVec2(wp.x + ws.x, wp.y + ws.y - 1.0f), ui_hairline_u32(), 1.0f);
+    if (state.settings.classic_separators)
+        dl->AddLine(ImVec2(wp.x, wp.y + ws.y - 1.0f),
+                    ImVec2(wp.x + ws.x, wp.y + ws.y - 1.0f),
+                    ui_hairline_u32(), 1.0f);
 
     float left = m.content_pad;
     if (detail)
@@ -1599,6 +1620,8 @@ void draw_content_header(AppState &state)
                            "Forward"))
             ui_go_forward(state);
         left += m.control_h + m.space_3;
+        if (state.current_tab == Tab::Queue)
+            left += m.space_2;
     }
 
     // Title/subtitle crossfade + slide whenever the view changes.
@@ -1705,8 +1728,9 @@ void draw_content_header(AppState &state)
         std::max(60.0f, (can_search ? search_x : right_edge) - left - m.space_4);
 
     // Accent marker beside the title (skipped in detail views where the
-    // back/forward buttons already anchor the block).
-    if (!detail)
+    // back/forward buttons already anchor the block; the queue page keeps it
+    // so it matches Home/Radio).
+    if (!detail || state.current_tab == Tab::Queue)
     {
         const float marker_w = 3.0f * m.layout_scale;
         const float marker_x = wp.x + left - m.space_2 - marker_w;

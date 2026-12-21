@@ -1215,6 +1215,12 @@ std::string collect_home_rows(const jsonv::Value &root, std::size_t cap,
         const std::vector<Part> parts = runs_parts((*card)["subtitle"]["runs"]);
         for (const Part &p : parts)
         {
+            if (looks_duration(p.text))
+            {
+                if (t.duration <= 0)
+                    t.duration = parse_duration(p.text);
+                continue;
+            }
             if (p.browse_id.rfind("UC", 0) == 0 && t.artist.empty())
             {
                 t.artist = p.text;
@@ -1223,6 +1229,39 @@ std::string collect_home_rows(const jsonv::Value &root, std::size_t cap,
             else if (t.artist.empty() && !util::is_noise(p.text) &&
                      p.text != "Song" && p.text != "Video")
                 t.artist = p.text;
+        }
+        // Some two-row tiles carry the runtime on the thumbnail overlay or a
+        // dedicated lengthText field instead of the subtitle runs.
+        if (t.duration <= 0)
+        {
+            std::vector<const jsonv::Value *> overlays;
+            collect_all(*card, "thumbnailOverlayTimeStatusRenderer", overlays);
+            for (const jsonv::Value *ov : overlays)
+            {
+                const jsonv::Value &label = (*ov)["text"];
+                std::string dt = trim(runs_text(label["runs"]));
+                if (dt.empty())
+                    dt = trim(label.str("simpleText"));
+                if (looks_duration(dt))
+                {
+                    t.duration = parse_duration(dt);
+                    break;
+                }
+            }
+        }
+        if (t.duration <= 0)
+        {
+            std::vector<const jsonv::Value *> lengths;
+            collect_all(*card, "lengthText", lengths);
+            for (const jsonv::Value *lt : lengths)
+            {
+                const std::string dt = trim(runs_text((*lt)["runs"]));
+                if (looks_duration(dt))
+                {
+                    t.duration = parse_duration(dt);
+                    break;
+                }
+            }
         }
         t.thumb = util::renderer_thumb(*card);
         rows.push_back(std::move(t));
@@ -1251,6 +1290,38 @@ std::string home_payload(const std::vector<Row> &rows, const std::string &contin
 {
     return "{\"tracks\":" + util::row_array(rows) + ",\"continuation\":\"" +
            escape(continuation) + "\"}";
+}
+
+bool track_duration(const std::string &video_id, int &duration_sec,
+                    std::string &error)
+{
+    duration_sec = 0;
+    if (video_id.size() != 11)
+    {
+        error = "Missing video_id";
+        return false;
+    }
+    WebReply reply;
+    if (!web_call("player", "\"videoId\":\"" + escape(video_id) + "\"", reply, error))
+        return false;
+    const jsonv::Value &vd = reply.root["videoDetails"];
+    auto parse_seconds = [](const jsonv::Value &v) -> long long {
+        long long n = v.as_int();
+        if (n <= 0 && v.is_string())
+            n = std::atoll(v.as_string().c_str());
+        return n;
+    };
+    long long length = parse_seconds(vd["lengthSeconds"]);
+    if (length <= 0)
+        length = parse_seconds(
+            reply.root["microformat"]["playerMicroformatRenderer"]["lengthSeconds"]);
+    if (length <= 0)
+    {
+        error = "No duration";
+        return false;
+    }
+    duration_sec = (int)length;
+    return true;
 }
 
 bool home(int limit, std::string &json, std::string &error)

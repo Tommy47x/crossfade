@@ -1,6 +1,7 @@
 #include "tasks.h"
 #include "tunables.h"
 #include "ui.h"
+#include "ui_backdrop.h"
 #include "ui_hero.h"
 #include "texture.h"
 #include "ui_components.h"
@@ -13,6 +14,7 @@
 #include "paths.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -806,27 +808,23 @@ void draw_radio_panel(AppState &state)
             const ImVec2 rmax(pos.x + tile_w, pos.y + tile_h + lift2);
             const float alpha = t;
 
-            if (pulse >= 0.0f && pulse < 1.0f)
-            {
-                const float pr = ui_anim_ease_out(pulse);
-                const float grow = 6.0f * pr * m.layout_scale;
-                dl->AddRect(ImVec2(rmin.x - grow, rmin.y - grow),
-                            ImVec2(rmax.x + grow, rmax.y + grow),
-                            ui_accent_u32(0.40f * (1.0f - pr) * alpha), m.radius_md + grow, 0, 1.5f);
-            }
-
-            dl->AddRectFilled(rmin, rmax,
-                              active ? ui_accent_u32(0.115f * alpha)
-                                     : ImGui::GetColorU32(ImVec4(1, 1, 1, (0.028f + 0.035f * hv) * alpha)),
-                              m.radius_md);
-            dl->AddRect(rmin, rmax,
-                        active ? ui_accent_u32(0.42f * alpha)
-                               : ui_with_alpha(ui_border_u32(), (0.55f + 0.35f * hv) * alpha),
-                        m.radius_md, 0, active ? 1.4f : 1.0f);
+            // Flat seed tile: transparent at rest, with only a quiet tonal
+            // lift on hover/active and a soft accent press wash on click.
+            const float press = (pulse >= 0.0f && pulse < 1.0f)
+                                    ? (1.0f - ui_anim_ease_out(pulse))
+                                    : 0.0f;
             if (active)
-                dl->AddRectFilled(ImVec2(rmin.x + 2.0f * m.layout_scale, rmin.y + m.space_2),
-                                  ImVec2(rmin.x + 4.0f * m.layout_scale, rmax.y - m.space_2),
-                                  ui_accent_u32(alpha), 1.0f);
+            {
+                dl->AddRectFilled(rmin, rmax,
+                                  ui_accent_u32((0.095f + 0.05f * hv + 0.03f * press) * alpha),
+                                  m.radius_md);
+            }
+            else if (hv > 0.004f || press > 0.004f)
+            {
+                dl->AddRectFilled(rmin, rmax,
+                                  ui_overlay_u32((0.040f * hv + 0.035f * press) * alpha),
+                                  m.radius_md);
+            }
 
             const float thumb = 44.0f * m.layout_scale;
             const ImVec2 amin(rmin.x + m.space_2, rmin.y + (tile_h - thumb) * 0.5f);
@@ -848,37 +846,39 @@ void draw_radio_panel(AppState &state)
                              1.4f);
             }
 
-            const float play_wr = seed.plays > 0 ? 42.0f * m.layout_scale : 0.0f;
+            const float play_wr = seed.plays > 0 ? 46.0f * m.layout_scale : 0.0f;
             const float tx = amax.x + m.space_2;
             const float tw = std::max(1.0f, rmax.x - m.space_2 - play_wr - tx);
-            const float title_fs = 17.0f * m.text_scale;
-            const float meta_fs = 14.0f * m.text_scale;
+            const float title_fs = 17.5f * m.text_scale;
+            const float meta_fs = 14.5f * m.text_scale;
             const float title_th = title_fs * 1.24f;
             const float meta_th = meta_fs * 1.24f;
             const float ty = rmin.y + (tile_h - (title_th + meta_th)) * 0.5f;
 
-            std::string title = ui_ellipsize(g_ui_fonts.medium, 17.0f,
+            std::string title = ui_ellipsize(g_ui_fonts.medium, 17.5f,
                                              seed.track.title.empty() ? "Unknown Track" : seed.track.title,
                                              tw);
-            std::string meta = ui_ellipsize(g_ui_fonts.body, 14.0f,
+            std::string meta = ui_ellipsize(g_ui_fonts.body, 14.5f,
                                             seed.track.artist.empty() ? "Unknown Artist" : seed.track.artist,
                                             tw);
             dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(tx, ty),
-                        ui_with_alpha(active || hv > 0.5f ? ui_text_u32() : ui_text_dim_u32(), alpha),
+                        ui_with_alpha(active ? ui_accent_text_u32()
+                                             : ui_text_u32(),
+                                      0.94f * alpha),
                         title.c_str());
             dl->AddText(g_ui_fonts.body, meta_fs, ImVec2(tx, ty + title_th),
-                        ui_with_alpha(ui_text_muted_u32(), alpha), meta.c_str());
+                        ui_with_alpha(ui_text_dim_u32(), 0.94f * alpha), meta.c_str());
 
             if (seed.plays > 0)
             {
                 const std::string count = std::to_string(seed.plays);
-                ImVec2 cs = g_ui_fonts.medium->CalcTextSizeA(15.0f * m.text_scale, FLT_MAX, 0.0f,
+                ImVec2 cs = g_ui_fonts.medium->CalcTextSizeA(15.5f * m.text_scale, FLT_MAX, 0.0f,
                                                             count.c_str());
-                dl->AddText(g_ui_fonts.medium, 15.0f * m.text_scale,
+                dl->AddText(g_ui_fonts.medium, 15.5f * m.text_scale,
                             ImVec2(rmax.x - m.space_2 - cs.x,
                                    rmin.y + (tile_h - cs.y) * 0.5f),
-                            ui_with_alpha(active ? ui_accent_text_u32() : ui_text_muted_u32(),
-                                          (0.75f + 0.25f * hv) * alpha),
+                            ui_with_alpha(active ? ui_accent_text_u32() : ui_text_dim_u32(),
+                                          (0.82f + 0.18f * hv) * alpha),
                             count.c_str());
             }
 
@@ -896,10 +896,148 @@ void draw_radio_panel(AppState &state)
                                          grid_origin.y + (float)rows * (tile_h + tile_gap) + m.space_4));
     }
 
-    // ------------------------------------------------------------------
-    // Station queue
-    // ------------------------------------------------------------------
+// ----------------------------------------------------------------------
+// Station queue
+// ----------------------------------------------------------------------
+    static const char *kSortShort[] = {"Station", "Title", "Artist", "Duration", "Plays"};
+    static const char *kSortLong[] = {"Station order", "Title A-Z", "Artist A-Z",
+                                      "Duration", "Most played"};
+    static int s_radio_sort = 0;
+    std::vector<int> display_order;
     const int track_count = tracks ? (int)tracks->size() : 0;
+    if (tracks && !tracks->empty())
+    {
+        display_order.resize(tracks->size());
+        for (int i = 0; i < (int)tracks->size(); ++i)
+            display_order[i] = i;
+        if (s_radio_sort > 0)
+        {
+            const auto &src = *tracks;
+            std::stable_sort(display_order.begin(), display_order.end(),
+                             [&](int ai, int bi) {
+                                 const Track &a = src[ai];
+                                 const Track &b = src[bi];
+                                 if (s_radio_sort == 1)
+                                 {
+                                     std::string at = a.title, bt = b.title;
+                                     std::transform(at.begin(), at.end(), at.begin(),
+                                                    [](unsigned char c) { return (char)std::tolower(c); });
+                                     std::transform(bt.begin(), bt.end(), bt.begin(),
+                                                    [](unsigned char c) { return (char)std::tolower(c); });
+                                     return at < bt;
+                                 }
+                                 if (s_radio_sort == 2)
+                                 {
+                                     std::string aa = a.artist + "\x1f" + a.title;
+                                     std::string bb = b.artist + "\x1f" + b.title;
+                                     std::transform(aa.begin(), aa.end(), aa.begin(),
+                                                    [](unsigned char c) { return (char)std::tolower(c); });
+                                     std::transform(bb.begin(), bb.end(), bb.begin(),
+                                                    [](unsigned char c) { return (char)std::tolower(c); });
+                                     return aa < bb;
+                                 }
+                                 if (s_radio_sort == 3)
+                                     return a.duration_sec < b.duration_sec;
+                                 return play_count_for(state, a.id) >
+                                        play_count_for(state, b.id);
+                             });
+        }
+        // Sort control above the station list: capsule segmented pill matching
+        // the Stats period switcher, right-aligned.
+        const float tb_t = anim.stagger(std::max(0.0f, seed_done_base - 0.06f), 0.42f) *
+                           anim.in_view(ImGui::GetCursorScreenPos().y, 100.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::clamp(tb_t, 0.0f, 1.0f));
+        ImGui::PushID("radio_list_tools");
+        const ImVec2 row_origin = ImGui::GetCursorScreenPos();
+        const float sort_fs_base = 14.5f;
+        const float seg_h = 30.0f * m.layout_scale;
+        const float tray_pad = 3.0f * m.layout_scale;
+        const float tray_h = seg_h + tray_pad * 2.0f;
+        const float sort_pad = 13.0f * m.layout_scale;
+        const float sort_icon = 13.0f * m.layout_scale;
+        const float sort_gap = 5.0f * m.layout_scale;
+        float sort_btn_w = sort_pad * 2.0f + sort_icon;
+        for (const char *lbl : kSortShort)
+        {
+            const std::string text = std::string("Sort: ") + lbl;
+            sort_btn_w = std::max(sort_btn_w,
+                                  ui_measure_width(g_ui_fonts.medium, sort_fs_base, text) +
+                                      sort_pad * 2.0f + sort_icon + sort_gap);
+        }
+        sort_btn_w = std::min(sort_btn_w, std::max(80.0f * m.layout_scale, avail - tray_pad * 2.0f));
+        const float tray_w = sort_btn_w + tray_pad * 2.0f;
+        const float tray_x = row_origin.x + avail - tray_w;
+        const float tray_y = row_origin.y;
+        const float tray_r = tray_h * 0.5f;
+        const bool light = ui_theme_is_light();
+        ImDrawList *rdl = ImGui::GetWindowDrawList();
+        const ImVec2 tp0(tray_x, tray_y);
+        const ImVec2 tp1(tray_x + tray_w, tray_y + tray_h);
+        rdl->AddRectFilled(tp0, tp1,
+                           light ? ui_overlay_u32(0.055f) : ui_overlay_u32(0.045f),
+                           tray_r);
+        rdl->AddRect(tp0, tp1, ui_with_alpha(ui_border_u32(), 0.75f), tray_r, 0, 1.0f);
+
+        const ImVec2 sp0(tray_x + tray_pad, tray_y + tray_pad);
+        ImGui::SetCursorScreenPos(sp0);
+        ImGui::InvisibleButton("##radio_sort_btn", ImVec2(sort_btn_w, seg_h));
+        const ui_kbd::ItemResult sort_kb = ui_kbd::item(seg_h * 0.5f);
+        const bool sort_hov = ImGui::IsItemHovered() || sort_kb.focused;
+        const bool sort_clicked = ImGui::IsItemClicked() || sort_kb.activated;
+        if (sort_hov)
+        {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            rdl->AddRectFilled(sp0, ImVec2(sp0.x + sort_btn_w, sp0.y + seg_h),
+                               ui_overlay_u32(0.07f), seg_h * 0.5f);
+        }
+        const std::string sort_text = std::string("Sort: ") + kSortShort[s_radio_sort];
+        std::string sort_draw = ui_ellipsize(
+            g_ui_fonts.medium, sort_fs_base, sort_text,
+            std::max(1.0f, sort_btn_w - sort_pad * 2.0f - sort_icon - sort_gap));
+        const ImVec2 stsz = g_ui_fonts.medium->CalcTextSizeA(sort_fs_base * m.text_scale,
+                                                             FLT_MAX, 0.0f, sort_draw.c_str());
+        rdl->AddText(g_ui_fonts.medium, sort_fs_base * m.text_scale,
+                     ImVec2(sp0.x + sort_pad, sp0.y + (seg_h - stsz.y) * 0.5f),
+                     sort_hov || s_radio_sort != 0 ? ui_text_u32() : ui_text_dim_u32(),
+                     sort_draw.c_str());
+        ui_draw_icon(rdl, UiIcon::ChevronDown,
+                     ImVec2(sp0.x + sort_btn_w - sort_pad - sort_icon * 0.5f,
+                            sp0.y + seg_h * 0.5f),
+                     sort_icon, sort_hov ? ui_text_u32() : ui_text_muted_u32(), 1.5f);
+        if (sort_clicked)
+            ImGui::OpenPopup("##radio_sort_popup");
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(m.space_2, m.space_2));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 2.0f * m.layout_scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ui_popup_bg());
+        ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+        ImGui::PushStyleColor(ImGuiCol_Header, ui_accent_u32(0.15f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui_accent_u32(0.11f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ui_accent_u32(0.18f));
+        if (ImGui::BeginPopup("##radio_sort_popup"))
+        {
+            ui_push_regular(15.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                                ImVec2(m.space_2, m.space_1 + 2.0f * m.layout_scale));
+            ImGui::PushStyleColor(ImGuiCol_Text, ui_text_u32());
+            for (int i = 0; i < 5; ++i)
+            {
+                if (ImGui::MenuItem(kSortLong[i], nullptr, s_radio_sort == i))
+                    s_radio_sort = i;
+            }
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar();
+            ImGui::PopFont();
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleColor(5);
+        ImGui::PopStyleVar(4);
+        ImGui::PopID();
+        ImGui::PopStyleVar();
+        ImGui::SetCursorScreenPos(ImVec2(row_origin.x, row_origin.y + tray_h + m.space_3));
+    }
+    const int visible_count = (int)display_order.size();
     std::string list_meta;
     if (loading && track_count == 0)
         list_meta = "Tuning in...";
@@ -1016,15 +1154,23 @@ void draw_radio_panel(AppState &state)
             }
         }
 
-        auto kbd_list = ui_kbd::list_begin("radio_station", (int)tracks->size(),
+        const bool radio_has_album =
+            std::any_of(tracks->begin(), tracks->end(),
+                        [](const Track &t) { return !t.album.empty() && t.album != "Unknown Album"; });
+        const bool radio_show_album = radio_has_album;
+        const bool radio_show_plays = !radio_has_album;
+        auto kbd_list = ui_kbd::list_begin("radio_station", visible_count,
                                            radio_pitch, 1);
-        for (int i = 0; i < (int)tracks->size(); ++i)
+        for (int i = 0; i < visible_count; ++i)
         {
-            const Track &track = (*tracks)[i];
+            const int station_index = display_order[i];
+            const Track &track = (*tracks)[station_index];
             TrackRowOptions opt;
             opt.show_rank = true;
             opt.rank = i + 1;
             opt.show_duration = true;
+            opt.show_album = radio_show_album;
+            opt.show_plays = radio_show_plays;
             opt.art_size = ui_elem("list_thumb", 46.0f);
             opt.reveal_start = reveal_start;
             opt.reveal_index = std::max(0, i - reveal_base);
@@ -1033,7 +1179,7 @@ void draw_radio_panel(AppState &state)
             if (row.clicked && !row.double_clicked && !row.ctrl_clicked && !row.shift_clicked)
             {
                 state.current_playlist_source = PlaylistSource::RADIO;
-                ui_play_track(state, track, i);
+                ui_play_track(state, track, station_index);
             }
         }
         ImGui::Dummy(ImVec2(0.0f, m.space_4));

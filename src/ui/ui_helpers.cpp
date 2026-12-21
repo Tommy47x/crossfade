@@ -1423,3 +1423,21 @@ void ui_draw_scroll_edge_fades(float height)
     }
 }
 
+void ui_draw_vertical_fade(ImDrawList *dl, ImVec2 p0, ImVec2 p1, bool top_edge,
+                           float strength)
+{
+    if (!dl || p1.x <= p0.x + 0.5f || p1.y <= p0.y + 0.5f || strength <= 0.002f)
+        return;
+    const float mx = (p0.x + p1.x) * 0.5f;
+    const ImVec4 edge_bg =
+        ui_backdrop_sample(ImVec2(mx, top_edge ? p0.y : p1.y));
+    const ImVec4 far_bg =
+        ui_backdrop_sample(ImVec2(mx, top_edge ? p1.y : p0.y));
+    const ImU32 c_edge = ui_with_alpha(ui_col(edge_bg), strength);
+    const ImU32 c_far = ui_with_alpha(ui_col(far_bg), 0.0f);
+    if (top_edge)
+        dl->AddRectFilledMultiColor(p0, p1, c_edge, c_edge, c_far, c_far);
+    else
+        dl->AddRectFilledMultiColor(p0, p1, c_far, c_far, c_edge, c_edge);
+}
+

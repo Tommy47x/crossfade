@@ -231,6 +231,7 @@ void save_settings(const Settings &settings)
         << "\"python_backend\":" << (settings.python_backend_enabled ? "true" : "false") << ","
         << "\"glow_separators\":" << (settings.glow_separators ? "true" : "false") << ","
         << "\"glow_separator_strength\":" << settings.glow_separator_strength << ","
+        << "\"classic_separators\":" << (settings.classic_separators ? "true" : "false") << ","
         << "\"backdrop_drift\":" << (settings.backdrop_drift ? "true" : "false") << ","
         << "\"vim_navigation\":" << (settings.vim_navigation ? "true" : "false") << ","
         << "\"download_cap_gb\":" << settings.download_cap_gb
@@ -698,6 +699,9 @@ Settings load_settings()
             if (v > 0.0f)
                 s.glow_separator_strength = std::max(0.10f, std::min(1.50f, v));
         }
+        // Off when absent from older settings files.
+        if (json.find("\"classic_separators\"") != std::string::npos)
+            s.classic_separators = get_bool("classic_separators");
         if (json.find("\"backdrop_drift\"") != std::string::npos)
             s.backdrop_drift = get_bool("backdrop_drift");
         if (json.find("\"vim_navigation\"") != std::string::npos)
@@ -2614,6 +2618,10 @@ void draw_settings_panel(AppState &state)
                                         "%.2f", nullptr))
                     save = true;
             }
+            if (settings_toggle_row("##classic_separators", "Classic separators",
+                                    &state.settings.classic_separators,
+                                    "Bring back the hard divider lines: sidebar edge, header baseline, lyrics panel frame and list/lyrics split. Off keeps the cleaner borderless look."))
+                save = true;
             if (settings_toggle_row("##glow_separators", "Glowing separators",
                                     &state.settings.glow_separators,
                                     "A soft album-coloured light streak under section headers, plus faint tinted dividers."))

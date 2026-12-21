@@ -1331,7 +1331,17 @@ bool fetch_meta(const std::string &video_id, std::string &json, std::string &err
         return false;
     }
     const std::string author = vd.str("author");
-    const long long length = vd["lengthSeconds"].as_int();
+    long long length = vd["lengthSeconds"].as_int();
+    if (length <= 0 && vd["lengthSeconds"].is_string())
+        length = std::atoll(vd["lengthSeconds"].as_string().c_str());
+    if (length <= 0)
+    {
+        const jsonv::Value &mf_len =
+            root["microformat"]["playerMicroformatRenderer"]["lengthSeconds"];
+        length = mf_len.as_int();
+        if (length <= 0 && mf_len.is_string())
+            length = std::atoll(mf_len.as_string().c_str());
+    }
     std::string thumb;
     const jsonv::Value &thumbs = vd["thumbnail"]["thumbnails"];
     if (thumbs.is_array())

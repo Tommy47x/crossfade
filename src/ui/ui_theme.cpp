@@ -299,9 +299,9 @@ static ImFont *load_font(ImGuiIO &io, const std::string &path, float size, ImVec
 {
     ImFontConfig cfg;
     cfg.SizePixels = size;
-    cfg.OversampleH = 2;
+    cfg.OversampleH = 3;
     cfg.OversampleV = 2;
-    cfg.PixelSnapH = false;
+    cfg.PixelSnapH = true;
     ImFont *font = io.Fonts->AddFontFromFileTTF(path.c_str(), size, &cfg, ranges.Data);
     return font ? font : fallback;
 }
@@ -320,8 +320,9 @@ void ui_theme_init_fonts(ImGuiIO &io, const std::string &asset_dir)
 
     ImFontConfig fallback_cfg;
     fallback_cfg.SizePixels = 26.0f;
-    fallback_cfg.OversampleH = 2;
+    fallback_cfg.OversampleH = 3;
     fallback_cfg.OversampleV = 2;
+    fallback_cfg.PixelSnapH = true;
     ImFont *fallback = nullptr;
     if (std::filesystem::exists(regular_path))
         fallback = io.Fonts->AddFontFromFileTTF(regular_path.c_str(), 26.0f, &fallback_cfg, ranges.Data);

@@ -347,6 +347,10 @@ struct Settings
     // effect stays one toggle away in Settings -> Appearance.
     bool glow_separators = false;
     float glow_separator_strength = 0.75f;
+    // Restore the original hard structural separators (sidebar edge, header
+    // baseline, lyrics panel frame and list/lyrics split line). Off by default
+    // for the flatter borderless look.
+    bool classic_separators = false;
     // Slowly rotate the backdrop's light arrangement every so often, so the
     // glow drifts to a different corner instead of sitting still.
     bool backdrop_drift = true;
@@ -489,6 +493,7 @@ struct Settings
                diagnostics_history == o.diagnostics_history &&
                glow_separators == o.glow_separators &&
                glow_separator_strength == o.glow_separator_strength &&
+               classic_separators == o.classic_separators &&
                backdrop_drift == o.backdrop_drift &&
                vim_navigation == o.vim_navigation &&
                shuffle_enabled == o.shuffle_enabled &&

@@ -19,6 +19,9 @@ bool playlist(const std::string &playlist_id, std::string &json,
 bool radio(const std::string &video_id, int limit, std::string &json,
            std::string &error);
 bool home(int limit, std::string &json, std::string &error);
+// Lightweight duration lookup for a single video (Home two-row video cards do
+// not carry a runtime in the browse payload).
+bool track_duration(const std::string &video_id, int &duration_sec, std::string &error);
 // Next page of the personalized Home feed. `json` has the same shape as
 // home(): {tracks:[...], continuation:"..."}.
 bool home_more(const std::string &continuation, int limit, std::string &json,

@@ -1353,6 +1353,8 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
         {
             const Track &track = (*tracks)[i];
             TrackRowOptions opt;
+            opt.show_rank = true;
+            opt.rank = i + 1;
             opt.show_duration = true;
             opt.show_plays = home || liked || history || downloads;
             opt.show_delete = downloads;
@@ -1593,6 +1595,22 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
 
     ImGui::Dummy(ImVec2(0.0f, m.space_4));
 
+    if (state.settings.edge_fade_height > 0.5f && ImGui::GetScrollMaxY() > 1.0f)
+    {
+        ImDrawList *list_dl = ImGui::GetWindowDrawList();
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        const float fade_h = std::min(
+            ui_px(std::max(52.0f, state.settings.edge_fade_height)), ws.y * 0.14f);
+        if (fade_h > 1.0f)
+        {
+            if (ImGui::GetScrollY() > 1.0f)
+                ui_draw_vertical_fade(list_dl, ImVec2(wp.x, wp.y),
+                                      ImVec2(wp.x + ws.x, wp.y + fade_h), true, 0.55f);
+            ui_draw_vertical_fade(list_dl, ImVec2(wp.x, wp.y + ws.y - fade_h),
+                                  ImVec2(wp.x + ws.x, wp.y + ws.y), false, 0.74f);
+        }
+    }
     ui_draw_scroll_edge_fades(state.settings.edge_fade_height);
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -1894,14 +1912,23 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
             save_settings(state.settings);
 
         const bool lit = hov || act;
-        const ImU32 col = ImGui::GetColorU32(lit ? ImGuiCol_SeparatorActive
-                                                 : ImGuiCol_Separator);
-        const float half = lit ? ui_px(1.0f) : ui_px(0.5f);
         const float cx = ImGui::GetWindowPos().x + hx + hw * 0.5f;
-        const float y0 = ImGui::GetWindowPos().y + ui_px(4.0f);
-        const float y1 = ImGui::GetWindowPos().y + layout.body_size.y - ui_px(4.0f);
-        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(cx - half, y0),
-                                                  ImVec2(cx + half, y1), col, half);
+        if (lit)
+        {
+            const float half = ui_px(act ? 1.5f : 1.0f);
+            const float y0 = ImGui::GetWindowPos().y + ui_px(14.0f);
+            const float y1 = ImGui::GetWindowPos().y + layout.body_size.y - ui_px(14.0f);
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                ImVec2(cx - half, y0), ImVec2(cx + half, y1),
+                ui_accent_u32(act ? 0.58f : 0.30f), half);
+        }
+        else if (state.settings.classic_separators)
+        {
+            const float y0 = ImGui::GetWindowPos().y + ui_px(4.0f);
+            const float y1 = ImGui::GetWindowPos().y + layout.body_size.y - ui_px(4.0f);
+            ImGui::GetWindowDrawList()->AddLine(ImVec2(cx, y0), ImVec2(cx, y1),
+                                                ui_hairline_u32(), ui_px(1.0f));
+        }
     }
 
     if (!lyrics_only && single_panel)
@@ -1940,7 +1967,7 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
         else if (state.current_tab == Tab::Radio)
             draw_radio_panel(state);
         else if (state.current_tab == Tab::Queue)
-            draw_queue_panel(state);
+            draw_queue_panel(state, player);
         else if (state.current_tab == Tab::Party)
             draw_party_panel(state);
         else if (state.current_tab == Tab::Podcasts)
@@ -1963,6 +1990,23 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
             draw_studio_panel(state, player);
 
         ui_draw_scroll_edge_fades(state.settings.edge_fade_height);
+        if (state.current_tab != Tab::Queue &&
+            state.settings.edge_fade_height > 0.5f && ImGui::GetScrollMaxY() > 1.0f)
+        {
+            ImDrawList *pdl = ImGui::GetWindowDrawList();
+            const ImVec2 pwp = ImGui::GetWindowPos();
+            const ImVec2 pws = ImGui::GetWindowSize();
+            const float fade_h = std::min(
+                ui_px(std::max(44.0f, state.settings.edge_fade_height)), pws.y * 0.14f);
+            if (fade_h > 1.0f)
+            {
+                if (ImGui::GetScrollY() > 1.0f)
+                    ui_draw_vertical_fade(pdl, ImVec2(pwp.x, pwp.y),
+                                          ImVec2(pwp.x + pws.x, pwp.y + fade_h), true, 0.52f);
+                ui_draw_vertical_fade(pdl, ImVec2(pwp.x, pwp.y + pws.y - fade_h),
+                                      ImVec2(pwp.x + pws.x, pwp.y + pws.y), false, 0.72f);
+            }
+        }
         ImGui::EndChild();
         ImGui::PopID();
         ImGui::PopStyleVar();

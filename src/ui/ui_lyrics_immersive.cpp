@@ -4661,7 +4661,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     mode_tag += " \xc2\xb7 Duet";
             }
             const float pill_h = ui_px(30.0f);
-            const float status_fs = 12.5f * m.text_scale;
+            const float status_fs = 13.2f * m.text_scale;
             const float dot_r = ui_px(3.0f);
             float status_w = 0.0f;
             const float mid_y = meta_y + pill_h * 0.5f;
@@ -4712,7 +4712,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
             {
                 const float tb_h = ui_px(32.0f);
                 const float tb_y = meta_y;
-                const float tb_s = 12.0f * m.text_scale;
+                const float tb_s = 12.8f * m.text_scale;
                 const float tb_r = ui_px(11.0f);
                 const float seg_r = ui_px(7.0f);
                 const float pad_in = ui_px(4.0f);
@@ -4820,7 +4820,8 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                     else if (hov)
                         dl->AddRectFilled(p0, p1, ui_with_alpha(ui_overlay_u32(0.11f), ca), seg_r);
                     const ImU32 tc = active_on ? ui_accent_text_u32()
-                                               : (hov ? ui_text_u32() : ui_text_dim_u32());
+                                               : (hov ? ui_text_u32()
+                                                      : ui_with_alpha(ui_text_u32(), 0.80f));
                     if (use_ico)
                     {
                         ui_draw_icon(dl, ico, ImVec2((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f),

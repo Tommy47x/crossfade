@@ -29,12 +29,12 @@ static float clampf(float v, float lo, float hi)
 // while visible, so this stays small.
 static std::unordered_map<ImGuiID, float> g_row_hover;
 
-static std::string fmt_duration(const Track &t)
+static std::string fmt_seconds(int total_sec)
 {
-    if (t.duration_sec <= 0)
-        return "";
-    int m = t.duration_sec / 60;
-    int s = t.duration_sec % 60;
+    if (total_sec < 0)
+        total_sec = 0;
+    const int m = total_sec / 60;
+    const int s = total_sec % 60;
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%d:%02d", m, s);
     return buf;
@@ -1196,24 +1196,26 @@ void ui_draw_cover(ImDrawList *dl, const std::string &url, ImVec2 pmin, ImVec2 p
 float ui_meta_chip(ImDrawList *dl, const UiMetrics &m, const char *text, ImVec2 pos,
                              bool accent, float alpha)
 {
-    ImFont *font = g_ui_fonts.body;
-    const float fs = 13.0f * m.text_scale;
+    ImFont *font = g_ui_fonts.medium;
+    const float fs = 13.5f * m.text_scale;
     const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text);
-    const float pad_x = 10.0f * m.layout_scale;
+    const float pad_x = 11.0f * m.layout_scale;
     const float w = ts.x + pad_x * 2.0f;
     const float h = 24.0f * m.layout_scale;
     const float rounding = h * 0.5f;
 
     dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h),
-                      accent ? ui_accent_u32(0.14f * alpha)
-                             : ui_overlay_u32(0.045f * alpha),
+                      accent ? ui_accent_u32(0.16f * alpha)
+                             : ui_overlay_u32(0.055f * alpha),
                       rounding);
     dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h),
-                accent ? ui_accent_u32(0.32f * alpha) : ui_with_alpha(ui_border_u32(), 0.65f * alpha),
+                accent ? ui_accent_u32(0.38f * alpha)
+                       : ui_with_alpha(ui_border_u32(), 0.78f * alpha),
                 rounding, 0, 1.0f);
     dl->AddText(font, fs,
                 ImVec2(pos.x + pad_x, pos.y + (h - ts.y) * 0.5f),
-                ui_with_alpha(accent ? ui_accent_text_u32() : ui_text_dim_u32(), alpha),
+                ui_with_alpha(accent ? ui_accent_text_u32() : ui_text_u32(),
+                              (accent ? 0.96f : 0.82f) * alpha),
                 text);
     return w;
 }
@@ -1323,6 +1325,116 @@ bool ui_touch_tap_recent()
     return ImGui::GetTime() - g_touch_click_time < 1.0;
 }
 
+static constexpr float kRowQuickBtnW = 38.0f;
+static constexpr float kRowQuickBtnH = 32.0f;
+static constexpr float kRowQuickTrayPad = 3.0f;
+static constexpr float kRowQuickTrayW = kRowQuickBtnW * 3.0f + kRowQuickTrayPad * 2.0f;
+static constexpr float kRowQuickTrayH = kRowQuickBtnH + kRowQuickTrayPad * 2.0f;
+
+struct TrackRowGeom
+{
+    float title_base = 24.0f;
+    float meta_base = 18.0f;
+    float title_line = 0.0f;
+    float meta_line = 0.0f;
+    float pad_y = 0.0f;
+    float row_pad_x = 0.0f;
+    float rank_w = 0.0f;
+    float art = 0.0f;
+    float text_gap = 0.0f;
+    float more_w = 0.0f;
+    float del_w = 0.0f;
+    float dur_w = 0.0f;
+    float right_text_w = 0.0f;
+    float mid_w = 0.0f;
+    float hit_w = 0.0f;
+    float text_x = 0.0f;
+    float text_w = 0.0f;
+    float row_h = 0.0f;
+    float edge_right = 0.0f;
+    float mid_left = 0.0f;
+    float mid_right = 0.0f;
+    bool tight = false;
+    bool show_duration = false;
+    bool show_delete_inline = false;
+    bool show_right_text = false;
+    bool show_album_col = false;
+    bool show_plays_col = false;
+};
+
+static TrackRowGeom compute_track_row_geom(float full_w, const TrackRowOptions &opt,
+                                            const UiMetrics &m)
+{
+    TrackRowGeom g;
+    const float base_art = opt.art_size > 0.0f
+                               ? opt.art_size
+                               : ui_elem("list_thumb", opt.compact ? 40.0f : 48.0f);
+    g.title_base = (opt.compact ? 21.0f : 24.0f) * ui_elem_mult("list_title");
+    g.meta_base = (opt.compact ? 16.5f : 18.0f) * ui_elem_mult("list_meta");
+    g.title_line = g.title_base * m.text_scale * 1.22f;
+    g.meta_line = g.meta_base * m.text_scale * 1.24f;
+    const float row_scale = ui_elem("list_row", 1.0f);
+    g.pad_y = (opt.compact ? m.space_1 : m.row_pad_y) * row_scale;
+
+    g.rank_w = opt.show_rank ? 34.0f * m.layout_scale : 0.0f;
+    g.more_w = opt.show_context_menu ? 32.0f * m.layout_scale : 0.0f;
+    const float del_w_full = opt.show_delete ? 104.0f * m.layout_scale : 0.0f;
+    const float dur_w_full = opt.show_duration ? 58.0f * m.layout_scale : 0.0f;
+    const float right_text_w_full =
+        opt.right_text.empty()
+            ? 0.0f
+            : ui_measure_width(g_ui_fonts.body, g.meta_base, opt.right_text) + m.space_2;
+    const float album_w_full =
+        std::min(220.0f * m.layout_scale,
+                 std::max(96.0f * m.layout_scale, full_w * 0.16f));
+    const float plays_w_full = 66.0f * m.layout_scale;
+    const float mid_w_full = opt.show_album ? album_w_full
+                                            : (opt.show_plays ? plays_w_full : 0.0f);
+
+    // At narrow list widths the fixed paddings, artwork, duration, optional
+    // middle column and action buttons leave almost no room for the title.
+    // Switch to a tighter row and fold away the secondary columns.
+    const float normal_actions_w = g.more_w + del_w_full + m.space_2;
+    const float normal_hit_w = std::max(1.0f, full_w - normal_actions_w);
+    const float normal_text_x = m.row_pad_x + g.rank_w + base_art + m.space_3;
+    const float normal_mid_extra = mid_w_full > 0.0f ? mid_w_full + m.space_3 : 0.0f;
+    const float normal_text_w = std::max(
+        1.0f, normal_hit_w - normal_text_x -
+                  std::max(dur_w_full, right_text_w_full) - normal_mid_extra - m.space_2);
+    g.tight = normal_text_w < 120.0f * m.layout_scale;
+
+    g.row_pad_x = g.tight ? 8.0f * m.layout_scale : m.row_pad_x;
+    g.text_gap = g.tight ? m.space_2 : m.space_3;
+    g.art = g.tight ? std::min(base_art, 40.0f * m.layout_scale) : base_art;
+    g.show_duration = opt.show_duration && !g.tight;
+    g.show_delete_inline = opt.show_delete && !g.tight;
+    g.show_right_text = !g.tight && !opt.right_text.empty();
+    g.del_w = g.show_delete_inline ? del_w_full : 0.0f;
+    g.dur_w = g.show_duration ? dur_w_full : 0.0f;
+    g.right_text_w = g.show_right_text ? right_text_w_full : 0.0f;
+    g.mid_w = g.tight ? 0.0f : mid_w_full;
+    g.show_album_col = g.mid_w > 0.0f && opt.show_album;
+    g.show_plays_col = g.mid_w > 0.0f && opt.show_plays && !opt.show_album;
+
+    const float edge_w = std::max(g.dur_w, g.right_text_w);
+    const float actions_w = g.more_w + g.del_w + m.space_2;
+    g.hit_w = std::max(1.0f, full_w - actions_w);
+    // Keep row text clear of the hover action cluster (like / playlist /
+    // queue) as well as the album/plays + duration columns it overlays.
+    const float quick_actions_w =
+        (opt.show_context_menu && !g.tight) ? kRowQuickTrayW * m.layout_scale : 0.0f;
+    const float columns_w =
+        edge_w + (g.mid_w > 0.0f ? g.mid_w + m.space_3 : 0.0f);
+    const float right_reserve = std::max(columns_w, quick_actions_w);
+    g.edge_right = g.hit_w - m.space_2;
+    g.mid_right = g.mid_w > 0.0f ? g.edge_right - edge_w - m.space_3 : 0.0f;
+    g.mid_left = g.mid_w > 0.0f ? g.mid_right - g.mid_w : 0.0f;
+    g.text_x = g.row_pad_x + g.rank_w + g.art + g.text_gap;
+    g.text_w = std::max(1.0f, g.hit_w - g.text_x - right_reserve - m.space_2);
+    g.row_h = std::max(g.art, g.title_line + m.space_1 + g.meta_line) + g.pad_y * 2.0f;
+    return g;
+}
+
 TrackRowResult ui_track_row(AppState &state, const Track &track, int index, const TrackRowOptions &opt)
 {
     TrackRowResult result;
@@ -1340,48 +1452,41 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
         return result;
     }
 
-    const float base_art = opt.art_size > 0.0f ? opt.art_size : ui_elem("list_thumb", opt.compact ? 40.0f : 48.0f);
-    const float title_base = (opt.compact ? 21.0f : 24.0f) * ui_elem_mult("list_title");
-    const float meta_base = (opt.compact ? 16.5f : 18.0f) * ui_elem_mult("list_meta");
-    const float title_line = title_base * m.text_scale * 1.22f;
-    const float meta_line = meta_base * m.text_scale * 1.24f;
-    const float row_scale = ui_elem("list_row", 1.0f);
-    const float pad_y = (opt.compact ? m.space_1 : m.row_pad_y) * row_scale;
+    const TrackRowGeom geo = compute_track_row_geom(full_w, opt, m);
+    const float title_base = geo.title_base;
+    const float meta_base = geo.meta_base;
+    const float title_line = geo.title_line;
+    const float meta_line = geo.meta_line;
+    const float rank_w = geo.rank_w;
+    const float more_w = geo.more_w;
+    const float del_w = geo.del_w;
+    const float right_text_w = geo.right_text_w;
+    const float mid_w = geo.mid_w;
+    const float row_pad_x = geo.row_pad_x;
+    const float art = geo.art;
+    const float hit_w = geo.hit_w;
+    const float text_x = row_x + geo.text_x;
+    const float text_w = geo.text_w;
+    const float row_h = geo.row_h;
+    const bool show_duration = geo.show_duration;
+    const bool show_delete_inline = geo.show_delete_inline;
+    const bool show_right_text = geo.show_right_text;
+    const bool show_album_col = geo.show_album_col;
+    const bool show_plays_col = geo.show_plays_col;
+    const float mid_left = row_x + geo.mid_left;
+    const float mid_right = row_x + geo.mid_right;
 
-    const float rank_w = opt.show_rank ? 34.0f * m.layout_scale : 0.0f;
-    const float more_w = opt.show_context_menu ? 32.0f * m.layout_scale : 0.0f;
-    const float del_w_full = opt.show_delete ? 104.0f * m.layout_scale : 0.0f;
-    const float dur_w_full = opt.show_duration ? 58.0f * m.layout_scale : 0.0f;
-    const float right_text_w_full = opt.right_text.empty()
-                                        ? 0.0f
-                                        : ui_measure_width(g_ui_fonts.body, meta_base, opt.right_text) + m.space_2;
-
-    // At narrow list widths the fixed paddings, artwork, duration and action
-    // buttons leave almost no room for the title. Switch to a tighter row:
-    // smaller thumb, less horizontal padding, and fold away the secondary
-    // columns. The context menu still exposes duration/delete actions.
-    const float normal_actions_w = more_w + del_w_full + m.space_2;
-    const float normal_hit_w = std::max(1.0f, full_w - normal_actions_w);
-    const float normal_text_x = row_x + m.row_pad_x + rank_w + base_art + m.space_3;
-    const float normal_text_w = std::max(1.0f, row_x + normal_hit_w - normal_text_x -
-                                                   std::max(dur_w_full, right_text_w_full) - m.space_2);
-    const bool tight = normal_text_w < 120.0f * m.layout_scale;
-
-    const float row_pad_x = tight ? 8.0f * m.layout_scale : m.row_pad_x;
-    const float text_gap = tight ? m.space_2 : m.space_3;
-    const float art = tight ? std::min(base_art, 40.0f * m.layout_scale) : base_art;
-    const bool show_duration = opt.show_duration && !tight;
-    const bool show_delete_inline = opt.show_delete && !tight;
-    const bool show_right_text = !tight && !opt.right_text.empty();
-    const float del_w = show_delete_inline ? del_w_full : 0.0f;
-    const float dur_w = show_duration ? dur_w_full : 0.0f;
-    const float right_text_w = show_right_text ? right_text_w_full : 0.0f;
-    const float right_w = std::max(dur_w, right_text_w);
-    const float actions_w = more_w + del_w + m.space_2;
-    const float hit_w = std::max(1.0f, full_w - actions_w);
-    const float text_x = row_x + row_pad_x + rank_w + art + text_gap;
-    const float text_w = std::max(1.0f, row_x + hit_w - text_x - right_w - m.space_2);
-    const float row_h = std::max(art, title_line + m.space_1 + meta_line) + pad_y * 2.0f;
+    // Hover action capsule (like / add to playlist / add to queue), styled
+    // like the Stats period segmented pills. It overlays the secondary columns
+    // as they fade out.
+    const float quick_btn_w = kRowQuickBtnW * m.layout_scale;
+    const float quick_btn_h = kRowQuickBtnH * m.layout_scale;
+    const float quick_tray_pad = kRowQuickTrayPad * m.layout_scale;
+    const float quick_tray_w = kRowQuickTrayW * m.layout_scale;
+    const float quick_tray_h = kRowQuickTrayH * m.layout_scale;
+    const bool show_quick_actions =
+        opt.show_context_menu && !geo.tight &&
+        (hit_w - m.space_2 > geo.text_x + quick_tray_w + 24.0f * m.layout_scale);
 
     double reveal_start = opt.reveal_start;
     bool stagger_reveal = true;
@@ -1401,16 +1506,21 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     }
 
     float appear = 1.0f;
+    float value_t = 1.0f;
     if (ui_animations_enabled() && reveal_start > 0.0)
     {
         const float dur = std::max(0.001f, ui_anim_duration(0.22f));
         const float delay = stagger_reveal
                                 ? ui_anim_delay(0.018f * (float)std::min(stagger_index, 16))
                                 : 0.0f;
-        float t = (float)((ImGui::GetTime() - reveal_start - delay) / dur);
+        const double now = ImGui::GetTime();
+        float t = (float)((now - reveal_start - delay) / dur);
         t = clampf(t, 0.0f, 1.0f);
         appear = ui_anim_ease_out(t);
-        if (t < 1.0f)
+        const float value_dur = std::max(0.001f, ui_anim_duration(0.55f));
+        const float vt = clampf((float)((now - reveal_start - delay) / value_dur), 0.0f, 1.0f);
+        value_t = ui_anim_ease_out(vt);
+        if (t < 1.0f || vt < 1.0f)
             ui_anim_request();
     }
     const float slide = (1.0f - appear) * ui_anim_offset(ui_px(7.0f));
@@ -1420,15 +1530,101 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     const float draw_y = row_y + slide;
 
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
+    if (show_quick_actions)
+        ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##track_row", ImVec2(hit_w, row_h),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    const bool hovered = ImGui::IsItemHovered();
+    const ImGuiID row_item_id = ImGui::GetItemID();
+    const bool row_hovered = ImGui::IsItemHovered();
+    const bool row_double_raw = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    const bool row_right_raw = ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    const bool row_left_raw = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+
+    // Hover actions are submitted right after the row button so their clicks
+    // take priority over the row's play gesture. They are drawn later, on top
+    // of the region whose secondary columns fade out.
+    bool quick_hovered = false;
+    bool quick_click_captured = false;
+    bool quick_hov[3] = {false, false, false};
+    bool quick_liked = false;
+    const float quick_x0 = row_x + hit_w - m.space_2 - quick_tray_w;
+    const float quick_y0 = draw_y + (row_h - quick_tray_h) * 0.5f;
+    if (show_quick_actions)
+    {
+        quick_liked = is_track_liked(state, track.id);
+        const float quick_btn_y = quick_y0 + quick_tray_pad;
+        for (int q = 0; q < 3; ++q)
+        {
+            ImGui::PushID(q);
+            ImGui::SetCursorScreenPos(
+                ImVec2(quick_x0 + quick_tray_pad + (float)q * quick_btn_w, quick_btn_y));
+            ImGui::InvisibleButton("##quick_action", ImVec2(quick_btn_w, quick_btn_h));
+            const bool qh = ImGui::IsItemHovered();
+            const bool qc = ImGui::IsItemClicked();
+            ImGui::PopID();
+            quick_hov[q] = qh;
+            if (qh)
+            {
+                quick_hovered = true;
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (q == 0)
+                    ImGui::SetTooltip(quick_liked ? "Unlike" : "Like");
+                else if (q == 1)
+                    ImGui::SetTooltip("Add to playlist");
+                else
+                    ImGui::SetTooltip("Add to queue");
+            }
+            if (qc)
+            {
+                quick_click_captured = true;
+                if (q == 0)
+                {
+                    toggle_like(state, track);
+                    quick_liked = !quick_liked;
+                }
+                else if (q == 1)
+                {
+                    g_menu_add_to_playlist = true;
+                    ImGui::OpenPopup("TrackContextMenu");
+                }
+                else
+                {
+                    if (queue_add_end(state, track))
+                        ui_notify(UiNotifyType::Success, "Added to queue",
+                                  track.title.empty() ? "Added to the queue."
+                                                      : track.title + " added to the queue.",
+                                  3.0f);
+                    else
+                        ui_notify(UiNotifyType::Info, "Already in queue",
+                                  track.title.empty() ? "This song is already in the queue."
+                                                      : track.title + " is already in the queue.",
+                                  3.0f);
+                }
+            }
+        }
+        // Treat the whole capsule (including the small tray padding and the
+        // seams between segments) as one hover target so moving between the
+        // buttons never drops and replays the row hover animation.
+        const ImVec2 mpos = ImGui::GetIO().MousePos;
+        const bool in_tray =
+            ImGui::IsWindowHovered() &&
+            mpos.x >= quick_x0 && mpos.x <= quick_x0 + quick_tray_w &&
+            mpos.y >= quick_y0 && mpos.y <= quick_y0 + quick_tray_h;
+        if (in_tray)
+        {
+            quick_hovered = true;
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+                quick_click_captured = true;
+        }
+    }
+
+    const bool hovered = row_hovered || quick_hovered;
     const bool keyboard_focused = ui_kbd::row_focused(index);
     const bool visual_range = ui_kbd::row_in_visual_range(index);
     if (visual_range && !state.selection_context.empty() && !track.id.empty())
         state.selected_track_ids.insert(track.id);
-    const bool double_clicked = hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-    const bool right_clicked = hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    const bool double_clicked = hovered && !quick_click_captured && row_double_raw;
+    const bool right_clicked = hovered && !quick_hovered && row_right_raw;
     result.hovered = hovered;
     result.keyboard_focused = keyboard_focused;
     // Pipe the hovered/focused row to the main loop: after a short dwell it
@@ -1448,7 +1644,7 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
         state.hovered_track_id.clear();
     }
     result.double_clicked = double_clicked;
-    result.clicked = hovered && ImGui::IsItemClicked(ImGuiMouseButton_Left);
+    result.clicked = hovered && !quick_click_captured && row_left_raw;
     result.ctrl_clicked = result.clicked && ImGui::GetIO().KeyCtrl;
     result.shift_clicked = result.clicked && ImGui::GetIO().KeyShift;
     if (result.clicked)
@@ -1474,7 +1670,7 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     }
 
     ui_prune_hover_map(g_row_hover);
-    float &hover_t = g_row_hover[ImGui::GetItemID()];
+    float &hover_t = g_row_hover[row_item_id];
     const bool lit = hovered || keyboard_focused;
     if (ui_animations_enabled())
     {
@@ -1497,24 +1693,18 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     const ImVec2 row_min(row_x, draw_y);
     const ImVec2 row_max(row_x + full_w, draw_y + row_h);
     ui_kbd::hint_row(index, row_min, row_max);
+    // Flat rows: transparent at rest, with a borderless tonal wash only on
+    // hover or active/selected rows. No per-row box or outline.
     if (current)
         dl->AddRectFilled(row_min, row_max,
-                          ui_accent_u32((0.125f + 0.035f * vis_hover) * appear), m.radius_md);
-    else if (opt.selected)
-        dl->AddRectFilled(row_min, row_max, ui_accent_u32(0.085f * appear), m.radius_md);
+                          ui_accent_u32((0.080f + 0.025f * vis_hover) * appear), m.radius_md);
+    else if (opt.selected || visual_range)
+        dl->AddRectFilled(row_min, row_max, ui_accent_u32(0.060f * appear), m.radius_md);
     else if (vis_hover > 0.001f)
         dl->AddRectFilled(row_min, row_max,
-                          ui_overlay_u32(0.045f * vis_hover), m.radius_md);
-    if (visual_range)
-        dl->AddRectFilled(row_min, row_max, ui_accent_u32(0.075f * appear), m.radius_md);
+                          ui_overlay_u32(0.038f * vis_hover * appear), m.radius_md);
     if (keyboard_focused)
-        dl->AddRectFilled(row_min, row_max, ui_accent_u32(0.10f * appear), m.radius_md);
-    if (current || opt.selected)
-        dl->AddRectFilled(ImVec2(row_x + 1.0f, draw_y + m.space_2 + 2.0f),
-                          ImVec2(row_x + 4.0f * m.layout_scale, draw_y + row_h - m.space_2 - 2.0f),
-                          ui_accent_u32(appear), 1.5f * m.layout_scale);
-    if (opt.selected && !current)
-        dl->AddRect(row_min, row_max, ui_accent_u32(0.22f * appear), m.radius_md, 0, 1.0f);
+        dl->AddRectFilled(row_min, row_max, ui_accent_u32(0.070f * appear), m.radius_md);
     if (keyboard_focused)
         ui_kbd::draw_ring(row_min, row_max, m.radius_md);
 
@@ -1535,11 +1725,6 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     ImVec2 amax(art_x + art, art_y + art);
     const float art_r = std::max(m.radius_sm, 7.5f * m.layout_scale);
     draw_art(dl, track.thumbnail_url, amin, amax, art_r, false, appear);
-    // Whisper specular glass rim so dark album art never disappears into dark bg
-    dl->AddRect(amin, amax,
-                ui_with_alpha(current ? ui_accent_text_u32() : ui_overlay_u32(1.0f),
-                              (current ? 0.36f : 0.11f) * appear),
-                art_r, 0, 1.0f);
     if (current && state.playing && vis_hover < 0.35f)
     {
         // Live animated 3-bar mini equalizer on the currently playing track
@@ -1580,7 +1765,7 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
         secondary = track.artist.empty() ? "Unknown Artist" : track.artist;
     if (track.is_video)
         secondary = "Video  \xC2\xB7  " + secondary;
-    if (opt.show_plays)
+    if (opt.show_plays && !show_plays_col)
     {
         int plays = play_count_for(state, track.id);
         if (plays > 0)
@@ -1601,26 +1786,111 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
                 ui_with_alpha(ui_text_dim_u32(), appear), meta_draw.c_str());
     dl->PopClipRect();
 
-    if (show_duration)
+    const float num_alpha =
+        appear * (1.0f - clampf(vis_hover, 0.0f, 1.0f));
+    if (show_album_col)
     {
-        std::string dur = fmt_duration(track);
-        if (!dur.empty())
+        const std::string album_draw =
+            ui_ellipsize(g_ui_fonts.body, meta_base, track.album.empty() ? "—" : track.album, mid_w);
+        if (!album_draw.empty())
         {
-            float fs = meta_base * m.text_scale;
-            ImVec2 ds = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0, dur.c_str());
-            float dx = row_x + hit_w - ds.x - m.space_2;
-            dl->AddText(g_ui_fonts.body, fs, ImVec2(dx, draw_y + (row_h - ds.y) * 0.5f),
-                        ui_with_alpha(ui_text_dim_u32(), appear), dur.c_str());
+            const float fs = meta_base * m.text_scale;
+            const ImVec2 asize = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0, album_draw.c_str());
+            dl->AddText(g_ui_fonts.body, fs,
+                        ImVec2(mid_left, draw_y + (row_h - asize.y) * 0.5f),
+                        ui_with_alpha(ui_text_muted_u32(), num_alpha), album_draw.c_str());
         }
+    }
+    else if (show_plays_col)
+    {
+        const int plays = play_count_for(state, track.id);
+        const int shown = (int)std::lround((double)plays * clampf(value_t, 0.0f, 1.0f));
+        const std::string ptxt = std::to_string(shown);
+        const float fs = meta_base * m.text_scale;
+        const ImVec2 psize = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0, ptxt.c_str());
+        const float icon_s = 9.0f * m.layout_scale;
+        const float icon_gap = m.space_1;
+        const float group_w = icon_s + icon_gap + psize.x;
+        const float gx = mid_right - group_w;
+        const float cy = draw_y + row_h * 0.5f;
+        // Tiny play glyph makes the number read as a play count without a
+        // column label above the list.
+        ui_draw_icon(dl, UiIcon::Play, ImVec2(gx + icon_s * 0.5f, cy), icon_s,
+                     ui_with_alpha(ui_accent_text_u32(), 0.62f * num_alpha), 1.3f);
+        dl->AddText(g_ui_fonts.body, fs,
+                    ImVec2(gx + icon_s + icon_gap, cy - psize.y * 0.5f),
+                    ui_with_alpha(ui_text_dim_u32(), num_alpha), ptxt.c_str());
+    }
+
+    if (show_duration && track.duration_sec > 0)
+    {
+        const int shown_sec = (int)std::lround((double)track.duration_sec *
+                                               clampf(value_t, 0.0f, 1.0f));
+        const std::string dur = fmt_seconds(shown_sec);
+        float fs = meta_base * m.text_scale;
+        ImVec2 ds = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0, dur.c_str());
+        float dx = row_x + hit_w - ds.x - m.space_2;
+        dl->AddText(g_ui_fonts.body, fs, ImVec2(dx, draw_y + (row_h - ds.y) * 0.5f),
+                    ui_with_alpha(ui_text_dim_u32(), num_alpha), dur.c_str());
     }
     else if (show_right_text)
     {
         float fs = meta_base * m.text_scale;
-        std::string right = ui_ellipsize(g_ui_fonts.body, meta_base, opt.right_text, right_w);
+        std::string right = ui_ellipsize(g_ui_fonts.body, meta_base, opt.right_text,
+                                         std::max(1.0f, right_text_w - m.space_2));
         ImVec2 rs = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0, right.c_str());
         float dx = row_x + hit_w - rs.x - m.space_2;
         dl->AddText(g_ui_fonts.body, fs, ImVec2(dx, draw_y + (row_h - rs.y) * 0.5f),
-                    ui_with_alpha(current ? ui_accent_text_u32() : ui_text_muted_u32(), appear), right.c_str());
+                    ui_with_alpha(current ? ui_accent_text_u32() : ui_text_muted_u32(), num_alpha), right.c_str());
+    }
+
+    if (show_quick_actions)
+    {
+        const float qa = appear * clampf(vis_hover, 0.0f, 1.0f);
+        if (qa > 0.001f)
+        {
+            const ImVec2 tray_min(quick_x0, quick_y0);
+            const ImVec2 tray_max(quick_x0 + quick_tray_w, quick_y0 + quick_tray_h);
+            const float tray_r = quick_tray_h * 0.5f;
+            const bool light = ui_theme_is_light();
+            dl->AddRectFilled(tray_min, tray_max,
+                              light ? ui_overlay_u32(0.055f * qa)
+                                    : ui_overlay_u32(0.045f * qa),
+                              tray_r);
+            dl->AddRect(tray_min, tray_max,
+                        ui_with_alpha(ui_border_u32(), 0.75f * qa),
+                        tray_r, 0, 1.0f);
+            const UiIcon icons[3] = {UiIcon::Heart, UiIcon::Playlist, UiIcon::Queue};
+            const float seg_r = quick_btn_h * 0.5f;
+            for (int q = 0; q < 3; ++q)
+            {
+                const ImVec2 bmin(quick_x0 + quick_tray_pad + (float)q * quick_btn_w,
+                                  quick_y0 + quick_tray_pad);
+                const ImVec2 bmax(bmin.x + quick_btn_w, bmin.y + quick_btn_h);
+                const bool active_heart = q == 0 && quick_liked;
+                if (active_heart)
+                {
+                    dl->AddRectFilled(bmin, bmax, ui_with_alpha(ui_accent_u32(0.95f), qa),
+                                      seg_r);
+                    const ImU32 hl = light ? IM_COL32(255, 255, 255, 75)
+                                           : IM_COL32(255, 255, 255, 42);
+                    dl->AddRect(bmin, bmax, ui_with_alpha(hl, qa), seg_r, 0, 1.0f);
+                }
+                else if (quick_hov[q])
+                {
+                    dl->AddRectFilled(bmin, bmax, ui_overlay_u32(0.07f * qa), seg_r);
+                }
+                const ImU32 qcol =
+                    active_heart
+                        ? ui_with_alpha(ui_col(ui_c().on_accent), qa)
+                        : ui_with_alpha(quick_hov[q] ? ui_text_u32() : ui_text_dim_u32(), qa);
+                const float icon_s = quick_btn_h * 0.56f;
+                ui_draw_icon(dl, icons[q],
+                             ImVec2((bmin.x + bmax.x) * 0.5f,
+                                    (bmin.y + bmax.y) * 0.5f),
+                             icon_s, qcol, 1.6f);
+            }
+        }
     }
     if (opt.progress >= 0.0f)
     {
@@ -2151,14 +2421,10 @@ MediaCardResult ui_media_card(const char *id, const std::string &title, const st
     {
         dl->AddRectFilled(ImVec2(pos.x - m.space_2, pos.y - m.space_2),
                           ImVec2(pos.x + width + m.space_2, pos.y + card_h + m.space_1),
-                          current ? ui_accent_u32(0.13f * card_alpha)
-                                  : (nav_focused ? ui_accent_u32(0.10f * card_alpha)
-                                                 : ui_overlay_u32(0.048f * card_alpha)),
+                          current ? ui_accent_u32(0.095f * card_alpha)
+                                  : (nav_focused ? ui_accent_u32(0.075f * card_alpha)
+                                                 : ui_overlay_u32(0.040f * card_alpha)),
                           m.radius_lg);
-        dl->AddRect(ImVec2(pos.x - m.space_2, pos.y - m.space_2),
-                    ImVec2(pos.x + width + m.space_2, pos.y + card_h + m.space_1),
-                    ui_with_alpha(current ? ui_accent_u32(0.32f) : ui_border_u32(), 0.65f * card_alpha),
-                    m.radius_lg, 0, 1.0f);
     }
     if (nav_focused)
         ui_kbd::draw_ring(ImVec2(pos.x - m.space_2, pos.y - m.space_2),

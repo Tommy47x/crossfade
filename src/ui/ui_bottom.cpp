@@ -54,12 +54,12 @@ static bool draw_progress_bar(const char *id, float *value01, float width, float
         dl->AddRectFilled(ImVec2(pos.x, track_y), ImVec2(pos.x + fill_w, track_y + track_h), fill_color, track_h * 0.5f);
     if (hovered || active)
     {
-        const float kr = active ? ui_px(6.0f) : ui_px(5.0f);
+        const float kr = active ? ui_px(5.6f) : ui_px(4.8f);
         const ImVec2 kc(pos.x + fill_w, track_y + track_h * 0.5f);
-        dl->AddCircleFilled(ImVec2(kc.x, kc.y + ui_px(1.0f)), kr + 0.5f,
-                            IM_COL32(0, 0, 0, ui_theme_is_light() ? 40 : 90), 18);
-        dl->AddCircleFilled(kc, kr, IM_COL32(255, 255, 255, 255), 18);
-        dl->AddCircle(kc, kr, fill_color, 18, ui_px(1.6f));
+        dl->AddCircleFilled(ImVec2(kc.x, kc.y + ui_px(1.0f)), kr + 1.0f,
+                            IM_COL32(0, 0, 0, ui_theme_is_light() ? 34 : 80), 20);
+        dl->AddCircleFilled(kc, kr, IM_COL32(250, 250, 252, 250), 20);
+        dl->AddCircle(kc, kr, fill_color, 20, ui_px(1.4f));
     }
 
     if ((hovered || active) && width > 0.0f)
@@ -609,7 +609,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     if (s_flash_timer > 0.0f)
         dl->AddRect(art_min, art_max, ui_accent_u32(s_flash_timer / kFlashDuration * 0.9f), m.radius_sm, 0, 2.0f);
 
-    const float center_w = std::min(430.0f * m.layout_scale, bar_w * 0.36f);
+    const float center_w = std::min(500.0f * m.layout_scale, bar_w * 0.40f);
     const float center_x = (bar_w - center_w) * 0.5f;
     const float info_x = art_max.x + m.space_3;
     const float info_w = std::max(0.0f, center_x - info_x - m.space_4);
@@ -786,7 +786,9 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         heart_x = std::min(heart_x, info_x + info_w - heart_size);
         if (show_heart)
         {
-            ImGui::SetCursorScreenPos(ImVec2(heart_x, wp.y + (bar_h - heart_size) * 0.5f));
+            const float block_center_y = wp.y + text_y + text_block * 0.5f + new_dy;
+            ImGui::SetCursorScreenPos(
+                ImVec2(heart_x, block_center_y - heart_size * 0.5f));
             if (ui_icon_button("##bottom_like", UiIcon::Heart, heart_size, liked, liked ? ui_accent_text_u32() : 0,
                                liked ? "Unlike" : "Like"))
             {
@@ -803,7 +805,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     const float row_h = transport_size;
     const float bar_scale = ui_elem("bottom_seekvol", 1.0f);
     const float seek_h = std::min(24.0f * m.layout_scale * bar_scale, bar_h * 0.28f);
-    const float block_h = row_h + m.space_1 + seek_h;
+    const float block_h = row_h + m.space_2 + seek_h;
     const float block_y = (bar_h - block_h) * 0.5f;
     const float controls_x = center_x + (center_w - controls_w) * 0.5f;
 
@@ -867,7 +869,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     const bool have_duration = duration > 0.0f;
     const float time_w = 44.0f * m.layout_scale;
     const float seek_bar_w = std::max(40.0f, center_w - time_w * 2.0f - m.space_2 * 2.0f);
-    const float seek_y = block_y + row_h + m.space_1;
+    const float seek_y = block_y + row_h + m.space_2;
     float seek_value01 = have_duration ? current / duration : 0.0f;
     static float seek_target = -1.0f;
 
@@ -916,141 +918,54 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     const bool lyrics_setting = state.settings.lyrics_panel_open;
     const bool lyrics_open = lyrics_setting && l.lyrics_open;
 
-    // Right-hand utility cluster (sleep / queue / video / lyrics / volume /
-    // speed). It is laid out right-to-left from the window edge: the volume
-    // slider absorbs the free space, and the secondary readouts (speed first,
-    // then the percentage) drop out when the window or the UI scale is too
-    // tight. This keeps the icons from colliding with each other and with the
-    // transport controls at every size.
+    // Right-hand cluster: three core view shortcuts, the volume slider and a
+    // compact overflow menu for utilities (sleep timer, video, playback speed,
+    // theme). Grouping them this way gives the slider far more breathing room
+    // and keeps the primary transport controls visually dominant.
     const float right_edge = bar_w - side_pad;
     const float icon_gap = m.space_2;
-    constexpr int kUtilityIcons = 5;
+    const float group_gap = m.space_3;
+    constexpr int kViewIcons = 3; // queue, lyrics panel, immersive lyrics
     float icon_size = std::min(m.control_h * ctrl_scale, bar_h * 0.52f);
-    float icons_w = icon_size * kUtilityIcons + icon_gap * (kUtilityIcons - 1);
+    const float vol_icon = 20.0f * m.layout_scale;
+    const float min_bar = 48.0f * m.layout_scale;
+    const float desired_bar = 240.0f * m.layout_scale * bar_scale;
     const float right_min_x = center_x + center_w + m.space_3;
     const float right_avail = std::max(0.0f, right_edge - right_min_x);
-
-    // Extremely narrow / over-scaled layouts: shrink the icons instead of
-    // letting them run underneath the transport controls.
-    if (right_avail < icons_w && icon_size > 0.0f)
+    auto cluster_fixed = [&](float isz)
     {
-        icon_size = std::max(8.0f * m.layout_scale,
-                             (right_avail - icon_gap * (kUtilityIcons - 1)) / (float)kUtilityIcons);
-        icons_w = icon_size * kUtilityIcons + icon_gap * (kUtilityIcons - 1);
-    }
-
-    const float vol_icon = 20.0f * m.layout_scale;
-    const float pct_w = std::max(38.0f * m.layout_scale,
-                                 ui_measure_width(g_ui_fonts.body, 15.0f, "100%") + m.space_1);
-    const float speed_text_w = ui_measure_width(g_ui_fonts.body, 14.0f, "0.75×");
-    const float speed_w = std::max(42.0f * m.layout_scale, speed_text_w + m.space_2);
-    const float min_bar = 40.0f * m.layout_scale;
-    const float desired_bar = 150.0f * m.layout_scale * bar_scale;
-    const float smallest_bar = 12.0f * m.layout_scale;
-
-    auto utility_fixed_width = [&](bool show_pct_w, bool show_speed_w_)
-    {
-        float w = icons_w + icon_gap + vol_icon + icon_gap;
-        if (show_pct_w)
-            w += icon_gap + pct_w;
-        if (show_speed_w_)
-            w += icon_gap + speed_w;
-        return w;
+        const float views_w = isz * (float)kViewIcons + icon_gap * (float)(kViewIcons - 1);
+        return views_w + group_gap + vol_icon + icon_gap + group_gap + isz;
     };
-
-    bool show_pct = true;
-    bool show_speed = true;
-    // Prefer a usable amount of slider travel over the secondary readouts:
-    // drop the speed button first, then the percentage.
-    if (right_avail < utility_fixed_width(true, true) + min_bar)
-        show_speed = false;
-    if (right_avail < utility_fixed_width(true, false) + min_bar)
-        show_pct = false;
-
-    const float utility_fixed = utility_fixed_width(show_pct, show_speed);
-    const bool show_volume = right_avail >= utility_fixed + smallest_bar;
+    while (icon_size > 10.0f * m.layout_scale &&
+           cluster_fixed(icon_size) + min_bar > right_avail)
+        icon_size = std::max(10.0f * m.layout_scale, icon_size - 0.5f * m.layout_scale);
+    const float fixed_w = cluster_fixed(icon_size);
+    const bool show_volume = right_avail >= fixed_w + min_bar;
     const float vol_bar_w =
-        show_volume ? std::clamp(right_avail - utility_fixed, smallest_bar, desired_bar) : 0.0f;
+        show_volume ? std::clamp(right_avail - fixed_w, min_bar, desired_bar) : 0.0f;
+    const float total_w = show_volume ? fixed_w + vol_bar_w
+                                      : icon_size * (float)(kViewIcons + 1) +
+                                            icon_gap * (float)kViewIcons;
+    const float cluster_x = std::max(right_min_x, right_edge - total_w);
 
-    float utility_w = icons_w;
+    float queue_x = cluster_x;
+    float lyrics_x = queue_x + icon_size + icon_gap;
+    float immersive_x = lyrics_x + icon_size + icon_gap;
+    float vol_x = 0.0f;
+    float slider_x = 0.0f;
+    float more_x = immersive_x + icon_size + group_gap;
     if (show_volume)
-        utility_w += icon_gap + vol_icon + icon_gap + vol_bar_w +
-                     (show_pct ? icon_gap + pct_w : 0.0f) +
-                     (show_speed ? icon_gap + speed_w : 0.0f);
-
-    const float sleep_x = std::max(right_min_x, right_edge - utility_w);
-    const float queue_x = sleep_x + icon_size + icon_gap;
-    const float video_x = queue_x + icon_size + icon_gap;
-    const float lyrics_x = video_x + icon_size + icon_gap;
-    const float immersive_x = lyrics_x + icon_size + icon_gap;
-    const float vol_x = immersive_x + icon_size + icon_gap;
-    const float vol_y = wp.y + (bar_h - seek_h) * 0.5f;
-
-    // Sleep timer (Moon icon): click opens the arm/disarm popup. Accent-tinted
-    // while armed; the tooltip shows the countdown or end-of-track mode.
-    char sleep_tip[96];
-    if (state.sleep_at_end_of_track)
-        snprintf(sleep_tip, sizeof(sleep_tip), "Sleep timer: end of track");
-    else if (state.sleep_armed)
     {
-        long remain = std::chrono::duration_cast<std::chrono::seconds>(
-                          state.sleep_deadline - std::chrono::steady_clock::now())
-                          .count();
-        if (remain < 0)
-            remain = 0;
-        snprintf(sleep_tip, sizeof(sleep_tip), "Sleep timer: %ld:%02ld remaining", remain / 60, remain % 60);
+        const float views_w = icon_size * (float)kViewIcons +
+                              icon_gap * (float)(kViewIcons - 1);
+        vol_x = cluster_x + views_w + group_gap;
+        slider_x = vol_x + vol_icon + icon_gap;
+        more_x = cluster_x + total_w - icon_size;
     }
-    else
-        snprintf(sleep_tip, sizeof(sleep_tip), "Sleep timer");
+    const float icon_y = wp.y + (bar_h - icon_size) * 0.5f;
 
-    ImGui::SetCursorScreenPos(ImVec2(sleep_x, wp.y + (bar_h - icon_size) * 0.5f));
-    const bool sleep_active = state.sleep_armed || state.sleep_at_end_of_track;
-    if (ui_icon_button("##sleep_toggle", UiIcon::Moon, icon_size, sleep_active, 0, sleep_tip))
-        ImGui::OpenPopup("##sleep_popup");
-    if (ImGui::BeginPopup("##sleep_popup"))
-    {
-        ui_section_header("Sleep timer");
-        bool armed = state.sleep_armed || state.sleep_at_end_of_track;
-        if (ImGui::MenuItem("Off", nullptr, !armed) && armed)
-        {
-            state.sleep_armed = false;
-            state.sleep_at_end_of_track = false;
-            state.sleep_fade_started = false;
-            if (state.sleep_volume_restore >= 0)
-                player.set_volume(state.sleep_volume_restore);
-            state.sleep_volume_restore = -1;
-        }
-        if (ImGui::MenuItem("End of track", nullptr, state.sleep_at_end_of_track))
-        {
-            state.sleep_at_end_of_track = true;
-            state.sleep_armed = false;
-        }
-        ImGui::Separator();
-        const int minute_choices[] = {15, 30, 45, 60, 90};
-        for (int minutes : minute_choices)
-        {
-            char label[24];
-            snprintf(label, sizeof(label), "%d min", minutes);
-            bool selected = state.sleep_armed &&
-                            std::chrono::duration_cast<std::chrono::seconds>(
-                                state.sleep_deadline - std::chrono::steady_clock::now())
-                                    .count() <= minutes * 60 &&
-                            std::chrono::duration_cast<std::chrono::seconds>(
-                                state.sleep_deadline - std::chrono::steady_clock::now())
-                                    .count() > (minutes - 15) * 60;
-            if (ImGui::MenuItem(label, nullptr, selected))
-            {
-                state.sleep_armed = true;
-                state.sleep_at_end_of_track = false;
-                state.sleep_fade_started = false;
-                state.sleep_deadline = std::chrono::steady_clock::now() +
-                                       std::chrono::minutes(minutes);
-            }
-        }
-        ImGui::EndPopup();
-    }
-
-    ImGui::SetCursorScreenPos(ImVec2(queue_x, wp.y + (bar_h - icon_size) * 0.5f));
+    ImGui::SetCursorScreenPos(ImVec2(queue_x, icon_y));
     const bool queue_active = state.current_tab == Tab::Queue;
     if (ui_icon_button("##queue_toggle", UiIcon::Queue, icon_size, queue_active, 0, "Up next"))
     {
@@ -1061,15 +976,8 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
             state.current_tab = Tab::Queue;
         }
     }
-    ImGui::SetCursorScreenPos(ImVec2(video_x, wp.y + (bar_h - icon_size) * 0.5f));
-    const bool video_on = state.video_active || state.video_loading.load();
-    if (ui_icon_button("##video_toggle", UiIcon::Video, icon_size, video_on, 0,
-                       state.video_active ? "Back to audio (V)"
-                       : state.video_loading.load() ? "Finding video... (V to cancel)"
-                                                    : "Watch video (V)"))
-        state.video_toggle_requested = true;
 
-    ImGui::SetCursorScreenPos(ImVec2(lyrics_x, wp.y + (bar_h - icon_size) * 0.5f));
+    ImGui::SetCursorScreenPos(ImVec2(lyrics_x, icon_y));
     if (ui_icon_button("##lyrics_toggle", UiIcon::Lyrics, icon_size, lyrics_open, 0, "Lyrics"))
     {
         state.settings.lyrics_panel_open = !lyrics_setting;
@@ -1084,7 +992,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     // Full-screen, effects-driven lyrics. Always visible; when the current
     // (or outgoing, mid-crossfade) track has no usable lyrics yet, open the
     // normal panel so its loading / none / error state explains why.
-    ImGui::SetCursorScreenPos(ImVec2(immersive_x, wp.y + (bar_h - icon_size) * 0.5f));
+    ImGui::SetCursorScreenPos(ImVec2(immersive_x, icon_y));
     const std::string immersive_tip =
         state.lyrics_immersive ? "Exit full-screen lyrics (" + shortcut_label("immersive_lyrics") + ")"
                                : "Full-screen lyrics (" + shortcut_label("immersive_lyrics") + ")";
@@ -1096,15 +1004,10 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
                         ? state.crossfade_user_volume
                         : (int)player.get_property_double("volume");
     float vol_value01 = vol / 100.0f;
-    const float pct_line = 15.0f * m.text_scale * 1.2f;
-    const float speed_line = 14.0f * m.text_scale * 1.2f;
-
     if (show_volume)
     {
-        const float bar_x = vol_x + vol_icon + icon_gap;
-        const float pct_x = bar_x + vol_bar_w + icon_gap;
-        const float speed_x = pct_x + (show_pct ? pct_w + icon_gap : 0.0f);
-
+        const float bar_x = slider_x;
+        const float vol_y = wp.y + (bar_h - seek_h) * 0.5f;
         ui_draw_icon(dl, UiIcon::Volume, ImVec2(vol_x + vol_icon * 0.5f, wp.y + bar_h * 0.5f),
                      vol_icon, ui_text_muted_u32(), 1.5f);
 
@@ -1116,10 +1019,8 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
                                bar_x + vol_bar_w + m.space_1,
                                vol_y + seek_h + touch_pad);
 
-        // Wheel / two-finger scroll over the slider nudges the volume. The
-        // readme promises this; without it the wheel only scrolled the page
-        // under the pointer, so touchpad users had no mouse volume control.
-        // Fractional touchpad deltas accumulate so slow scrolls still move.
+        // Wheel / two-finger scroll over the slider nudges the volume. Fractional
+        // touchpad deltas accumulate so slow scrolls still move.
         const ImVec2 wheel_min(vol_x, vol_y - m.space_2);
         const ImVec2 wheel_max(bar_x + vol_bar_w, vol_y + seek_h + m.space_2);
         if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(wheel_min, wheel_max) &&
@@ -1145,53 +1046,89 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
             // the user's target volume, not just the outgoing one.
             state.volume_request = (int)(vol_value01 * 100.0f);
         }
+    }
 
-        const std::string pct_label = std::to_string((int)(vol_value01 * 100.0f)) + "%";
-        if (show_pct)
-        {
-            const float pct_text_w = ui_measure_width(g_ui_fonts.body, 15.0f, pct_label);
-            dl->AddText(g_ui_fonts.body, 15.0f * m.text_scale,
-                        ImVec2(pct_x + (pct_w - pct_text_w) * 0.5f,
-                               wp.y + (bar_h - pct_line) * 0.5f),
-                        ui_text_muted_u32(), pct_label.c_str());
-        }
+    // Overflow utilities: everything secondary lives behind one quiet button,
+    // keeping the cluster uncluttered. The button tints while any mode in the
+    // menu is active (sleep timer armed, video playing, or non-1x speed).
+    const bool sleep_active = state.sleep_armed || state.sleep_at_end_of_track;
+    const bool video_on = state.video_active || state.video_loading.load();
+    const bool speed_active = std::fabs(state.settings.playback_speed - 1.0f) > 0.01f;
+    const bool more_active = sleep_active || video_on || speed_active;
+    ImGui::SetCursorScreenPos(ImVec2(more_x, icon_y));
+    if (ui_icon_button("##bottom_more", UiIcon::More, icon_size, more_active, 0, "More"))
+        ImGui::OpenPopup("##bottom_more_popup");
+    if (ImGui::BeginPopup("##bottom_more_popup"))
+    {
+        if (ImGui::MenuItem(video_on ? "Back to audio" : "Watch video", nullptr, video_on))
+            state.video_toggle_requested = true;
 
-        // Playback speed: compact "1.0×" text button with a preset popup. Accent
-        // tint while active so a non-1.0 speed is visible at a glance.
-        if (show_speed)
+        if (ImGui::BeginMenu("Sleep timer"))
         {
-            char speed_label[16];
-            snprintf(speed_label, sizeof(speed_label), "%.2g×", (double)state.settings.playback_speed);
-            const float label_w = ui_measure_width(g_ui_fonts.body, 14.0f, speed_label);
-            ImGui::SetCursorScreenPos(ImVec2(speed_x, vol_y));
-            ImGui::PushID("##speed_btn");
-            if (ImGui::InvisibleButton("##speed_hit", ImVec2(speed_w, seek_h)))
-                ImGui::OpenPopup("##speed_popup");
-            const bool speed_hovered = ImGui::IsItemHovered();
-            dl->AddText(g_ui_fonts.body, 14.0f * m.text_scale,
-                        ImVec2(speed_x + (speed_w - label_w) * 0.5f,
-                               wp.y + (bar_h - speed_line) * 0.5f),
-                        state.settings.playback_speed != 1.0f
-                            ? ui_accent_u32(speed_hovered ? 1.0f : 0.85f)
-                            : (speed_hovered ? ui_text_muted_u32() : ui_text_dim_u32()),
-                        speed_label);
-            if (ImGui::BeginPopup("##speed_popup"))
+            const bool armed = state.sleep_armed || state.sleep_at_end_of_track;
+            if (ImGui::MenuItem("Off", nullptr, !armed) && armed)
             {
-                const float speeds[] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f};
-                for (float sp : speeds)
-                {
-                    char item[16];
-                    snprintf(item, sizeof(item), "%.2g×", (double)sp);
-                    if (ImGui::MenuItem(item, nullptr, state.settings.playback_speed == sp))
-                    {
-                        state.settings.playback_speed = sp;
-                        save_settings(state.settings);
-                    }
-                }
-                ImGui::EndPopup();
+                state.sleep_armed = false;
+                state.sleep_at_end_of_track = false;
+                state.sleep_fade_started = false;
+                if (state.sleep_volume_restore >= 0)
+                    player.set_volume(state.sleep_volume_restore);
+                state.sleep_volume_restore = -1;
             }
-            ImGui::PopID();
+            if (ImGui::MenuItem("End of track", nullptr, state.sleep_at_end_of_track))
+            {
+                state.sleep_at_end_of_track = true;
+                state.sleep_armed = false;
+            }
+            ImGui::Separator();
+            const int minute_choices[] = {15, 30, 45, 60, 90};
+            for (int minutes : minute_choices)
+            {
+                char label[24];
+                snprintf(label, sizeof(label), "%d min", minutes);
+                const long long remain =
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        state.sleep_deadline - std::chrono::steady_clock::now())
+                        .count();
+                const bool selected = state.sleep_armed && remain <= minutes * 60 &&
+                                      remain > (minutes - 15) * 60;
+                if (ImGui::MenuItem(label, nullptr, selected))
+                {
+                    state.sleep_armed = true;
+                    state.sleep_at_end_of_track = false;
+                    state.sleep_fade_started = false;
+                    state.sleep_deadline = std::chrono::steady_clock::now() +
+                                           std::chrono::minutes(minutes);
+                }
+            }
+            ImGui::EndMenu();
         }
+
+        if (ImGui::BeginMenu("Playback speed"))
+        {
+            const float speeds[] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f};
+            for (float sp : speeds)
+            {
+                char item[16];
+                snprintf(item, sizeof(item), "%.2gx", (double)sp);
+                if (ImGui::MenuItem(item, nullptr,
+                                    std::fabs(state.settings.playback_speed - sp) < 0.01f))
+                {
+                    state.settings.playback_speed = sp;
+                    save_settings(state.settings);
+                }
+            }
+            ImGui::EndMenu();
+        }
+
+        ImGui::Separator();
+        if (ImGui::MenuItem(state.settings.day_mode ? "Night mode" : "Day mode"))
+        {
+            state.settings.day_mode = !state.settings.day_mode;
+            save_settings(state.settings);
+            state.repaint_requested = true;
+        }
+        ImGui::EndPopup();
     }
 
     // Right-click anywhere over the now-playing block for the same actions

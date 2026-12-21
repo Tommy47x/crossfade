@@ -106,7 +106,7 @@ std::vector<PlayEvent> load_play_log();
 void save_play_log(const std::vector<PlayEvent> &events);
 void rebuild_stats(AppState &state);
 void draw_stats_panel(AppState &state);
-void draw_queue_panel(AppState &state);
+void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact = false);
 void draw_party_panel(AppState &state);
 // Room correction: measurement flow, curve review and applying the filters.
 void draw_room_eq_panel(AppState &state);
@@ -448,6 +448,10 @@ float ui_anim_texture_alpha(const std::string &url);
 // full opacity: the fade is a backdrop-matched overlay, not per-element alpha.
 // Also draws the floating back-to-top button claimed by ui_scroll_top_begin().
 void ui_draw_scroll_edge_fades(float height);
+// Soft vertical edge dissolve painted with AddRectFilledMultiColor. The
+// gradient colour is sampled from the ambient backdrop at the panel edge.
+void ui_draw_vertical_fade(ImDrawList *dl, ImVec2 p0, ImVec2 p1, bool top_edge,
+                           float strength = 0.72f);
 
 // Claims the floating back-to-top button for the current scroll child. Must be
 // called near the start of the child (right after BeginChild), before any rows
@@ -496,6 +500,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
 // Song "About" card: metadata dialog shared by every track context menu.
 void ui_song_about_request(const Track &track);
 void draw_song_about(AppState &state);
+// Inline About content for the docked lyrics panel when a track has no lyrics.
+void ui_song_about_inline(AppState &state, const Track &track, float width, float height);
 // Full-window, effects-driven lyrics view. Drawn as a top-most modal takeover
 // so it also blocks the bottom bar / panels underneath.
 void draw_lyrics_immersive(AppState &state, MpvPlayer &player);

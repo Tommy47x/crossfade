@@ -475,6 +475,8 @@ struct AppState
     std::string nav_pending_id;
     // Set by the Queue panel to start a specific queue row now.
     int queue_play_index = -1;
+    // Docked right-panel view: 0 = Lyrics, 1 = Up Next, 2 = About.
+    int right_panel_tab = 0;
     // Set by a UI play action: rebuild the global queue from the active source
     // list, starting at this index (or this track id when index is -1).
     bool queue_replace_from_source = false;

@@ -2878,6 +2878,54 @@ static bool parse_home_feed(const std::string &json, std::vector<Track> &out,
     return true;
 }
 
+// Home's two-row song cards (UGC videos, mixes) do not carry a runtime in the
+// browse payload. Fill their missing durations from the native video metadata
+// endpoint, a few at a time, so Home rows show time immediately and the
+// hydrated list can be cached.
+static void hydrate_home_durations(std::vector<Track> &tracks)
+{
+    std::vector<std::size_t> missing;
+    for (std::size_t i = 0; i < tracks.size(); ++i)
+        if (tracks[i].duration_sec <= 0 && tracks[i].id.size() == 11 &&
+            !is_local_media_id(tracks[i].id))
+            missing.push_back(i);
+    if (missing.empty() || !native::http_available())
+        return;
+
+    auto fill_one = [&](std::size_t idx) {
+        Track &t = tracks[idx];
+        int duration = 0;
+        std::string error;
+        if (native::track_duration(t.id, duration, error) && duration > 0)
+            t.duration_sec = duration;
+    };
+
+    // Prime the shared watch session once before parallel player calls so the
+    // worker threads all reuse one visitor session.
+    fill_one(missing.front());
+    if (missing.size() == 1)
+        return;
+
+    const std::size_t worker_count = std::min<std::size_t>(4, missing.size() - 1);
+    std::atomic<std::size_t> next{1};
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
+    for (std::size_t w = 0; w < worker_count; ++w)
+    {
+        workers.emplace_back([&]() {
+            for (;;)
+            {
+                const std::size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                if (k >= missing.size())
+                    break;
+                fill_one(missing[k]);
+            }
+        });
+    }
+    for (std::thread &w : workers)
+        w.join();
+}
+
 std::vector<Track> fetch_recommendations(bool force_fresh, int limit)
 {
     if (limit <= 0)
@@ -2917,11 +2965,22 @@ std::vector<Track> fetch_recommendations(bool force_fresh, int limit)
                     // Any age is fine: startup should paint the previous
                     // session's feed immediately and let the background
                     // refresh replace it, instead of blocking on the network.
+                    // A cache whose tracks all lost their durations came from
+                    // the old two-row-card parser; refetch instead of serving
+                    // rows with a blank duration column.
                     if (parse_home_feed(json, tracks, continuation) &&
                         tracks.size() >= 5)
                     {
-                        store_home_continuation(continuation);
-                        return tracks;
+                        // Versioned marker: caches written before durations
+                        // were hydrated (or with the old zero-duration shape)
+                        // are discarded and regenerated once.
+                        const bool hydrated =
+                            json.find("\"hydrated\":3") != std::string::npos;
+                        if (hydrated)
+                        {
+                            store_home_continuation(continuation);
+                            return tracks;
+                        }
                     }
                 }
             }
@@ -2973,11 +3032,25 @@ std::vector<Track> fetch_recommendations(bool force_fresh, int limit)
         return tracks;
     }
 
+    hydrate_home_durations(tracks);
+
     mkdir(cache_dir().c_str(), 0755);
     std::ofstream out(path);
     if (out.good())
     {
-        out << response;
+        // Persist the hydrated rows (duration_sec filled in), marked hydrated
+        // so an offline launch keeps them instead of refetching forever.
+        std::string cached = "{\"hydrated\":3,\"tracks\":[";
+        for (std::size_t i = 0; i < tracks.size(); ++i)
+        {
+            if (i)
+                cached += ",";
+            cached += jsonutil::track_json(tracks[i]);
+        }
+        cached += "],\"continuation\":\"";
+        cached += jsonutil::escape(continuation);
+        cached += "\"}";
+        out << cached;
         out.close();
     }
     store_home_continuation(continuation);
@@ -3011,6 +3084,7 @@ std::vector<Track> fetch_recommendations_more(bool &has_more)
         store_home_continuation("");
         return {};
     }
+    hydrate_home_durations(tracks);
     store_home_continuation(continuation);
     has_more = !continuation.empty();
     return tracks;

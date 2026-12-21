@@ -78,21 +78,18 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
         const ImVec4 tint = ui_backdrop_tint();
         const ImVec4 pane_rgb = mix4(ImVec4(0.071f, 0.071f, 0.086f, 1.0f),
                                       ui_c().surface, day);
-        const float pane_a = (0.16f + 0.10f * strength) * (1.0f - day) +
-                             (0.52f + 0.18f * strength) * day;
+        // A faint tonal wash instead of a solid card pane: keeps the cover's
+        // colour breathing through without drawing a box around the hero.
+        const float pane_a = (0.032f + 0.028f * strength) * (1.0f - day) +
+                             (0.075f + 0.045f * strength) * day;
         dl->AddRectFilled(card_min, card_max,
                           ImGui::GetColorU32(ImVec4(pane_rgb.x, pane_rgb.y, pane_rgb.z,
                                                     pane_a * hero_t)),
                           m.radius_lg);
         dl->AddRectFilled(card_min, card_max,
                           ImGui::GetColorU32(ImVec4(tint.x, tint.y, tint.z,
-                                                    0.10f * strength * hero_t)),
+                                                    0.045f * strength * hero_t)),
                           m.radius_lg);
-        // A faint top highlight sells the glass edge.
-        const float hl = 1.0f * m.layout_scale;
-        dl->AddRectFilled(ImVec2(card_min.x + m.radius_lg * 0.5f, card_min.y + hl),
-                          ImVec2(card_max.x - m.radius_lg * 0.5f, card_min.y + hl * 2.0f),
-                          IM_COL32(255, 255, 255, (int)(0.035f * hero_t * 255.0f)), hl);
     }
     else if (backdrop_style >= 2 && !power::low_power() && !art_url.empty())
     {
@@ -102,17 +99,18 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
         const GLuint blur = ui_hero_blur_texture(art_url);
         int bw = 0, bh = 0;
         const bool have_size = blur != 0 && ui_hero_blur_size(art_url, bw, bh);
-        const ImVec4 card_base = mix4(ui_c().surface_hover, ui_c().surface, day);
         if (have_size)
         {
+            // Blurred cover as a low-opacity tonal wash rather than an opaque
+            // card: the ambient page backdrop still reads through the hero.
             dl->AddRectFilled(card_min, card_max,
-                              ui_with_alpha(ui_col(card_base), hero_t), m.radius_lg);
+                              ui_overlay_u32(0.014f * hero_t), m.radius_lg);
             // Day mode keeps the cover as a pale watercolour: a lower image
             // alpha plus a white veil, so dark artwork cannot turn the hero
             // into a black slab with black text on it.
-            const float image_a = (0.85f - 0.43f * day) * strength * hero_t;
-            const float scrim_a = 0.20f * (1.0f - day) * strength * hero_t;
-            const float veil_a = 0.50f * day * strength * hero_t;
+            const float image_a = (0.30f - 0.10f * day) * strength * hero_t;
+            const float scrim_a = 0.035f * (1.0f - day) * strength * hero_t;
+            const float veil_a = 0.12f * day * strength * hero_t;
             float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
             const TextureInfo info{blur, bw, bh};
             const ImVec2 box(card_max.x - card_min.x, card_max.y - card_min.y);
@@ -135,26 +133,16 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
         else
         {
             dl->AddRectFilled(card_min, card_max,
-                              ui_with_alpha(ui_col(card_base), hero_t), m.radius_lg);
+                              ui_overlay_u32(0.016f * hero_t), m.radius_lg);
         }
     }
     else
     {
+        // Style 0: just a quiet tonal lift, no bordered slab.
         dl->AddRectFilled(card_min, card_max,
-                          ui_with_alpha(ui_col(ui_c().surface_hover), hero_t), m.radius_lg);
+                          ui_overlay_u32(0.016f * hero_t), m.radius_lg);
     }
-    dl->AddRectFilled(card_min, card_max, ui_accent_u32(0.040f * hero_t), m.radius_lg);
-    dl->AddRect(card_min, card_max,
-                ui_with_alpha(ui_border_u32(), (0.45f + 0.55f * hero_t) * hero_t),
-                m.radius_lg, 0, 1.0f);
-
-    const float elapsed = (float)(anim.now - anim.start);
-    // Top specular glass highlight on hero container
-    dl->AddLine(ImVec2(card_min.x + m.radius_lg, card_min.y + 1.0f),
-                ImVec2(card_max.x - m.radius_lg, card_min.y + 1.0f),
-                day > 0.5f ? IM_COL32(255, 255, 255, (int)(175.0f * hero_t))
-                           : IM_COL32(255, 255, 255, (int)(26.0f * hero_t)),
-                1.0f);
+    dl->AddRectFilled(card_min, card_max, ui_accent_u32(0.018f * hero_t), m.radius_lg);
 
     // Multi-layered soft ambient shadow beneath hero artwork (no noisy ripple rings)
     dl->AddRectFilled(ImVec2(art_min.x - 1.0f * m.layout_scale, art_min.y + 8.0f * m.layout_scale),
@@ -165,10 +153,7 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
                       IM_COL32(0, 0, 0, (int)((day > 0.5f ? 44.0f : 112.0f) * hero_t)), m.radius_lg);
     ui_draw_cover(dl, art_url, art_min, art_max, m.radius_lg, 1.0f, fallback,
                   art_scope, true, true);
-    // Crisp 1px specular glass rim around hero cover artwork
-    dl->AddRect(art_min, art_max,
-                IM_COL32(255, 255, 255, (int)((day > 0.5f ? 70.0f : 38.0f) * hero_t)),
-                m.radius_lg, 0, 1.0f);
+    const float elapsed = (float)(anim.now - anim.start);
 
     const float text_right = origin.x + avail - pad;
     const float text_x = narrow ? origin.x + pad
@@ -190,7 +175,7 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
                      ImVec2(text_right + 2.0f, origin.y + hero_h), true);
 
     {
-        const float fs = 12.0f;
+        const float fs = 12.8f;
         const float dot_r = 3.2f * m.layout_scale;
         const float dot_a = !ui_animations_enabled() ? 1.0f
                             : live_dot ? 0.55f + 0.45f * (0.5f + 0.5f * std::sin(elapsed * 3.0f))
@@ -203,7 +188,7 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
                             ui_accent_u32(dot_a * hero_t), 16);
         dl->AddText(g_ui_fonts.medium, fs * m.text_scale,
                     ImVec2(ex + dot_r * 3.0f, text_top),
-                    ui_with_alpha(ui_accent_text_u32(), 0.82f * hero_t), eyebrow.c_str());
+                    ui_with_alpha(ui_accent_text_u32(), 0.96f * hero_t), eyebrow.c_str());
     }
 
     const std::string title_draw = ui_ellipsize(g_ui_fonts.semibold, title_base, title, text_w);
@@ -220,7 +205,7 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
                                                                     sub_draw) * 0.5f)
                                : text_x;
     dl->AddText(g_ui_fonts.body, sub_base * m.text_scale, ImVec2(sub_x, sub_y),
-                ui_with_alpha(ui_text_dim_u32(), 0.9f * hero_t), sub_draw.c_str());
+                ui_with_alpha(ui_text_u32(), 0.78f * hero_t), sub_draw.c_str());
 
     if (chips_y + chip_h <= buttons_y - 2.0f * m.layout_scale)
     {
@@ -232,9 +217,9 @@ int ui_hero(const std::string &eyebrow, const std::string &title,
             const float avail_w = std::max(60.0f, text_w - total_w -
                                                    (fit > 0 ? m.space_2 : 0.0f) -
                                                    20.0f * m.layout_scale);
-            fitted[i] = ui_ellipsize(g_ui_fonts.body, 13.0f, chips[i].label, avail_w);
-            const float cw = ui_measure_width(g_ui_fonts.body, 13.0f, fitted[i].c_str()) +
-                             20.0f * m.layout_scale;
+            fitted[i] = ui_ellipsize(g_ui_fonts.medium, 13.5f, chips[i].label, avail_w);
+            const float cw = ui_measure_width(g_ui_fonts.medium, 13.5f, fitted[i].c_str()) +
+                             22.0f * m.layout_scale;
             const float add = cw + (fit > 0 ? m.space_2 : 0.0f);
             if (total_w + add > text_w)
                 break;

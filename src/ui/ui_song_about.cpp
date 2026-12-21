@@ -1,4 +1,4 @@
-// Song "About" dialog: a cover-tinted card with the track's YouTube Music
+﻿// Song "About" dialog: a cover-tinted card with the track's YouTube Music
 // description, view count, publish date and category. Opened from the track
 // context menu (lists, bottom bar and immersive lyrics all share it).
 //
@@ -58,6 +58,17 @@ double g_desc_start = -1.0;
 bool g_closing = false;
 double g_close_start = -1.0;
 double g_opened_at = -1.0;
+
+// Inline "About this song" shown inside the docked lyrics panel when the
+// current track has no lyrics. Separate request/epoch state so it never
+// conflicts with the context-menu dialog.
+AboutView g_inline_view;
+std::mutex g_inline_mutex;
+uint64_t g_inline_epoch = 0;
+double g_inline_body_start = -1.0;
+double g_inline_desc_start = -1.0;
+double g_inline_comments_start = -1.0;
+size_t g_inline_seen_comments = 0;
 
 std::string format_count(const std::string &raw)
 {
@@ -419,7 +430,7 @@ void draw_song_about(AppState &state)
         open_album_from_track(state, t);
     }
 
-    // Stats line: views · likes · published · category.
+    // Stats line: views Â· likes Â· published Â· category.
     std::string stats;
     auto count_up = [&](const std::string &raw) {
         const long long v = std::atoll(raw.c_str());
@@ -438,25 +449,25 @@ void draw_song_about(AppState &state)
     if (!likes.empty())
     {
         if (!stats.empty())
-            stats += "  ·  ";
+            stats += "  Â·  ";
         stats += likes + " likes";
     }
     if (!uploaded.empty())
     {
         if (!stats.empty())
-            stats += "  ·  ";
+            stats += "  Â·  ";
         stats += "Uploaded " + uploaded;
     }
     if (!view.category.empty())
     {
         if (!stats.empty())
-            stats += "  ·  ";
+            stats += "  Â·  ";
         stats += view.category;
     }
     if (!view.track.album.empty())
     {
         if (!stats.empty())
-            stats += "  ·  ";
+            stats += "  Â·  ";
         stats += view.track.album;
     }
     ui_push_small();
@@ -667,7 +678,7 @@ void draw_song_about(AppState &state)
                 ImGui::PopTextWrapPos();
                 std::string meta = c.when;
                 if (!c.likes.empty() && c.likes != "0")
-                    meta += (meta.empty() ? "" : "  ·  ") + c.likes + " likes";
+                    meta += (meta.empty() ? "" : "  Â·  ") + c.likes + " likes";
                 if (!meta.empty())
                 {
                     ui_push_small();
@@ -795,4 +806,336 @@ void draw_song_about(AppState &state)
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(3);
     ImGui::End();
+}
+
+void ui_song_about_inline(AppState &state, const Track &track, float width,
+                          float height)
+{
+    const UiMetrics &m = ui_m();
+    const float ls = m.layout_scale;
+    const float w = std::max(1.0f, width);
+    const float h = std::max(80.0f, height);
+
+    bool start = false;
+    uint64_t epoch = 0;
+    AboutView view;
+    {
+        std::lock_guard<std::mutex> lock(g_inline_mutex);
+        if (g_inline_view.track.id != track.id)
+        {
+            g_inline_view = AboutView{};
+            g_inline_view.track = track;
+            g_inline_view.local = track.id.rfind("local:", 0) == 0;
+            g_inline_view.loading = !g_inline_view.local && track.id.size() == 11;
+            g_inline_view.extras_loading = g_inline_view.loading;
+            g_inline_view.visible_comments = 5;
+            g_inline_body_start = -1.0;
+            g_inline_desc_start = -1.0;
+            g_inline_comments_start = -1.0;
+            g_inline_seen_comments = 0;
+            epoch = ++g_inline_epoch;
+            start = g_inline_view.loading;
+        }
+        view = g_inline_view;
+    }
+
+    if (start)
+    {
+        const std::string id = track.id;
+        tasks::spawn([&state, id, epoch]() {
+            const SongAboutData data = backend_song_about(id);
+            {
+                std::lock_guard<std::mutex> lock(g_inline_mutex);
+                if (epoch != g_inline_epoch)
+                    return;
+                g_inline_view.loading = false;
+                g_inline_view.failed = !data.ok;
+                g_inline_view.error = data.error;
+                if (data.ok)
+                {
+                    g_inline_view.description = data.description;
+                    g_inline_view.view_count = data.view_count;
+                    g_inline_view.publish_date = data.publish_date;
+                    g_inline_view.category = data.category;
+                    g_inline_view.likes = data.likes;
+                    g_inline_view.upload_date = data.upload_date;
+                    g_inline_view.comments = data.comments;
+                }
+            }
+            state.repaint_requested = true;
+
+            const SongAboutData extra = backend_song_extras(id);
+            {
+                std::lock_guard<std::mutex> lock(g_inline_mutex);
+                if (epoch != g_inline_epoch)
+                    return;
+                g_inline_view.extras_loading = false;
+                if (extra.ok)
+                {
+                    if (!extra.likes.empty())
+                        g_inline_view.likes = extra.likes;
+                    if (!extra.upload_date.empty())
+                        g_inline_view.upload_date = extra.upload_date;
+                    if (!extra.comments.empty())
+                        g_inline_view.comments = extra.comments;
+                }
+            }
+            state.repaint_requested = true;
+        });
+    }
+
+    if (g_inline_body_start < 0.0 && !view.loading)
+        g_inline_body_start = ImGui::GetTime();
+    float body_t = 1.0f;
+    if (ui_animations_enabled() && g_inline_body_start >= 0.0)
+    {
+        const float bt = (float)std::min(
+            1.0, (ImGui::GetTime() - g_inline_body_start) / 1.10);
+        body_t = 1.0f - std::exp2(-10.0f * bt);
+        if (bt < 1.0f)
+        {
+            ui_anim_request();
+            state.repaint_requested = true;
+        }
+    }
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, body_t);
+    ImGui::BeginChild("##SongAboutInline", ImVec2(w, h), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
+    smooth_scroll_child();
+    const float inner_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+
+    if (view.local)
+    {
+        ui_push_small();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
+        ImGui::TextColored(ui_c().text_muted,
+                           "This is a local file, so there are no YouTube stats for it.");
+        ImGui::PopTextWrapPos();
+        ImGui::PopFont();
+    }
+    else if (view.loading)
+    {
+        ui_push_small();
+        ImGui::TextColored(ui_c().text_muted, "Reading the sleeve notes...");
+        ImGui::PopFont();
+    }
+    else if (view.failed)
+    {
+        ui_push_small();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
+        ImGui::TextColored(ui_c().text_muted, "%s",
+                           view.error.empty() ? "Couldn't load song details."
+                                              : view.error.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::PopFont();
+    }
+    else
+    {
+        std::string stats;
+        auto count_up = [&](const std::string &raw) {
+            const long long v = std::atoll(raw.c_str());
+            if (v <= 0)
+                return std::string();
+            return format_count(std::to_string((long long)((double)v * (double)body_t)));
+        };
+        const std::string views = count_up(view.view_count);
+        if (!views.empty())
+            stats = views + " views";
+        std::string uploaded = view.publish_date;
+        if (uploaded.empty() && view.upload_date.size() == 8)
+            uploaded = view.upload_date.substr(0, 4) + "-" +
+                       view.upload_date.substr(4, 2) + "-" +
+                       view.upload_date.substr(6, 2);
+        const std::string likes = count_up(view.likes);
+        if (!likes.empty())
+            stats += (stats.empty() ? "" : "  \xC2\xB7  ") + likes + " likes";
+        if (!uploaded.empty())
+            stats += (stats.empty() ? "" : "  \xC2\xB7  ") + std::string("Uploaded ") + uploaded;
+        if (!view.category.empty())
+            stats += (stats.empty() ? "" : "  \xC2\xB7  ") + view.category;
+        if (!view.track.album.empty())
+            stats += (stats.empty() ? "" : "  \xC2\xB7  ") + view.track.album;
+        if (!stats.empty())
+        {
+            ui_push_small();
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
+            ImGui::TextColored(ui_c().text_dim, "%s", stats.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0.0f, m.space_2));
+        }
+
+        if (!view.description.empty())
+        {
+            ui_section_header("About");
+            if (g_inline_desc_start < 0.0)
+                g_inline_desc_start = ImGui::GetTime();
+            const std::string &full = view.description;
+            const double dur =
+                std::max(0.45, std::min(3.5, (double)full.size() / 120.0));
+            const float dt = (float)std::min(
+                1.0, (ImGui::GetTime() - g_inline_desc_start) / dur);
+            size_t n = (size_t)((double)full.size() * dt);
+            while (n < full.size() && ((unsigned char)full[n] & 0xC0) == 0x80)
+                ++n;
+            std::string shown = full.substr(0, n);
+            const bool typing = dt < 1.0f;
+            if (typing)
+            {
+                shown += "\xE2\x96\x8C";
+                ui_anim_request();
+                state.repaint_requested = true;
+            }
+            ui_push_small();
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
+            ImGui::TextColored(ui_c().text_muted, "%s", shown.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopFont();
+            if (!typing)
+                ui_draw_text_links(full);
+        }
+        else
+        {
+            ui_section_header("About");
+            ui_push_small();
+            ImGui::TextColored(ui_c().text_muted, "No description for this track.");
+            ImGui::PopFont();
+        }
+
+        if (!view.comments.empty())
+        {
+            std::vector<const SongComment *> tops;
+            std::map<std::string, std::vector<const SongComment *>> replies;
+            for (const SongComment &c : view.comments)
+            {
+                if (c.parent.empty() || c.parent == "root")
+                    tops.push_back(&c);
+                else
+                    replies[c.parent].push_back(&c);
+            }
+            if (!tops.empty())
+            {
+                ImGui::Dummy(ImVec2(0.0f, m.space_3));
+                if (view.comments.size() != g_inline_seen_comments)
+                {
+                    g_inline_seen_comments = view.comments.size();
+                    g_inline_comments_start = ImGui::GetTime();
+                }
+                float ca = 1.0f;
+                if (ui_animations_enabled() && g_inline_comments_start >= 0.0)
+                {
+                    const float ct = (float)std::min(
+                        1.0, (ImGui::GetTime() - g_inline_comments_start) / 0.40);
+                    ca = 1.0f - std::exp2(-10.0f * ct);
+                    if (ct < 1.0f)
+                    {
+                        ui_anim_request();
+                        state.repaint_requested = true;
+                    }
+                }
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ca);
+                const std::string cmeta = std::to_string(view.comments.size()) +
+                                          (view.comments.size() == 1 ? " comment" : " comments");
+                ui_section_header("Comments", cmeta.c_str());
+
+                static std::map<std::string, int> s_reply_shown;
+                static uint64_t s_reply_epoch = 0;
+                if (s_reply_epoch != g_inline_epoch)
+                {
+                    s_reply_epoch = g_inline_epoch;
+                    s_reply_shown.clear();
+                }
+                const float av = 26.0f * ls;
+                int uid = 0;
+                auto draw_comment = [&](const SongComment &c, bool reply) {
+                    const int ci = uid++;
+                    ImGui::PushID(80000 + ci);
+                    float caa = ca;
+                    if (ui_animations_enabled() && g_inline_comments_start >= 0.0)
+                    {
+                        const float ct = (float)std::min(
+                            1.0, (ImGui::GetTime() - g_inline_comments_start - 0.06 * ci) / 0.42);
+                        const float cl = std::max(0.0f, ct);
+                        caa = ca * (1.0f - std::exp2(-10.0f * cl));
+                    }
+                    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, caa);
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (reply ? 28.0f * ls : 0.0f));
+                    const float cav = reply ? av * 0.74f : av;
+                    const ImVec2 cp = ImGui::GetCursorScreenPos();
+                    draw_cover(ImGui::GetWindowDrawList(), c.avatar, cp,
+                               ImVec2(cp.x + cav, cp.y + cav), cav * 0.5f, 1.0f);
+                    ImGui::Dummy(ImVec2(cav, cav));
+                    ImGui::SameLine(0.0f, m.space_2);
+                    ImGui::BeginGroup();
+                    ui_push_small();
+                    ImGui::TextColored(ui_c().text, "%s",
+                                       c.author.empty() ? "YouTube listener" : c.author.c_str());
+                    ImGui::PopFont();
+                    const float wrap_w = std::max(
+                        60.0f, ImGui::GetContentRegionAvail().x + (reply ? 28.0f * ls : 0.0f));
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap_w);
+                    ImGui::TextColored(ui_c().text_muted, "%s", c.text.c_str());
+                    ImGui::PopTextWrapPos();
+                    std::string meta = c.when;
+                    if (!c.likes.empty() && c.likes != "0")
+                        meta += (meta.empty() ? "" : "  \xC2\xB7  ") + c.likes + " likes";
+                    if (!meta.empty())
+                    {
+                        ui_push_small();
+                        ImGui::TextColored(ui_c().text_dim, "%s", meta.c_str());
+                        ImGui::PopFont();
+                    }
+                    ImGui::EndGroup();
+                    ImGui::Dummy(ImVec2(0.0f, m.space_2));
+                    ImGui::PopStyleVar();
+                    ImGui::PopID();
+                };
+
+                const int shown = std::min(view.visible_comments, (int)tops.size());
+                for (int i = 0; i < shown; ++i)
+                {
+                    const SongComment &c = *tops[(size_t)i];
+                    draw_comment(c, false);
+                    auto it = replies.find(c.id);
+                    if (it == replies.end())
+                        continue;
+                    int &rv = s_reply_shown[c.id];
+                    if (rv == 0)
+                        rv = 2;
+                    const int rn = std::min(rv, (int)it->second.size());
+                    for (int r = 0; r < rn; ++r)
+                        draw_comment(*it->second[(size_t)r], true);
+                    if (rn < (int)it->second.size())
+                    {
+                        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28.0f * ls);
+                        ImGui::PushID(90000 + i);
+                        if (ui_pill_button("replies_more", "Show more replies",
+                                           UiIcon::ChevronDown,
+                                           ImGui::GetCursorScreenPos(),
+                                           ImVec2(0.0f, m.control_h * 0.82f), false, 1.0f,
+                                           true))
+                        {
+                            rv += 3;
+                            state.repaint_requested = true;
+                        }
+                        ImGui::PopID();
+                    }
+                }
+                if (shown < (int)tops.size() &&
+                    ImGui::GetScrollY() + ImGui::GetWindowHeight() >=
+                        ImGui::GetScrollMaxY() - 24.0f)
+                {
+                    std::lock_guard<std::mutex> lock(g_inline_mutex);
+                    g_inline_view.visible_comments = std::min((int)tops.size(), shown + 5);
+                    state.repaint_requested = true;
+                }
+                ImGui::PopStyleVar();
+            }
+        }
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
 }
