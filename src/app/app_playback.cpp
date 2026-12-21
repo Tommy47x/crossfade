@@ -1706,6 +1706,76 @@ void consume_search_radio()
     predownload_next_track();
 }
 
+void consume_radio_queue_request()
+{
+    if (!g_state.radio_queue_apply_requested)
+        return;
+    g_state.radio_queue_apply_requested = false;
+
+    auto results = std::atomic_load(&g_state.radio_results);
+    if (!results || results->empty())
+        return;
+
+    // Keep guest party requests ahead of the fresh station queue, same as a
+    // regular source rebuild.
+    std::vector<Track> guest_items;
+    guest_items.reserve(g_state.play_queue.size());
+    for (Track &t : g_state.play_queue)
+        if (t.from_party)
+            guest_items.push_back(std::move(t));
+
+    std::vector<Track> cycle;
+    cycle.reserve(std::min<std::size_t>(results->size(), 100));
+    std::unordered_set<std::string> seen;
+    if (!g_state.current_track_id.empty())
+        seen.insert(g_state.current_track_id);
+    for (const Track &t : *results)
+    {
+        if (t.id.empty() || seen.count(t.id))
+            continue;
+        if (cycle.size() >= 100)
+            break;
+        seen.insert(t.id);
+        Track copy = t;
+        copy.from_queue_source = true;
+        cycle.push_back(std::move(copy));
+    }
+    if (cycle.empty())
+        return;
+
+    std::vector<Track> queue = cycle;
+    if (g_state.settings.shuffle_enabled && queue.size() > 1)
+    {
+        static std::mt19937 rng(
+            (unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
+        std::shuffle(queue.begin(), queue.end(), rng);
+    }
+    for (Track &t : guest_items)
+        party_queue::insert_fair(queue, std::move(t));
+
+    g_state.queue_cycle = std::move(cycle);
+    g_state.play_queue = std::move(queue);
+    g_state.current_playlist_source = PlaylistSource::RADIO;
+    g_state.current_track_index = -1;
+    if (g_state.nav_pos >= 0 &&
+        g_state.nav_pos + 1 < (int)g_state.nav_history.size())
+        g_state.nav_history.resize((std::size_t)g_state.nav_pos + 1);
+    if (!g_state.current_track_id.empty())
+    {
+        for (int i = 0; i < (int)results->size(); ++i)
+            if ((*results)[(std::size_t)i].id == g_state.current_track_id)
+            {
+                g_state.current_track_index = i;
+                break;
+            }
+    }
+    g_state.queue_dirty = true;
+    g_state.repaint_requested = true;
+    prefetch_next_track();
+    predownload_next_track();
+    maybe_start_endless_refill();
+}
+
 void consume_endless_results()
 {
     static std::chrono::steady_clock::time_point s_retry_at{};

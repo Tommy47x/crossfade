@@ -2204,6 +2204,10 @@ int app_run(int argc, char **argv)
             // track once the fetch lands, replacing the search-list fallback.
             consume_search_radio();
 
+            // Radio tab "Queue station": replace Up Next with the generated
+            // station but leave the current song playing.
+            consume_radio_queue_request();
+
             // Crossfade: when the current track is about to end, append
             // the next (cached) one to mpv's playlist so audio-crossfade
             // can overlap the two. Also applies the settings value.

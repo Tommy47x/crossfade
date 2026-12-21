@@ -124,6 +124,8 @@ bool maybe_start_endless_refill();
 void consume_endless_results();
 // Swap the search-result fallback queue for the song station when it arrives.
 void consume_search_radio();
+// Apply the visible Radio station to Up Next without interrupting playback.
+void consume_radio_queue_request();
 void refill_queue_from_cycle();
 bool select_next_track(bool allow_refill, bool consume, NextPick &out);
 void adopt_fade_track(const Track &consumed, int consumed_index);

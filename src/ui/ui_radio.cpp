@@ -6,6 +6,7 @@
 #include "ui_components.h"
 #include "ui_icons.h"
 #include "ui_kbd.h"
+#include "ui_notify.h"
 #include "ui_theme.h"
 #include "ytdlp.h"
 #include "local_audio.h"
@@ -712,8 +713,11 @@ void draw_radio_panel(AppState &state)
     }
 
     const bool can_play = tracks && !tracks->empty() && !loading;
+    const bool keep_current = !state.current_track_id.empty();
     std::vector<UiHeroAction> actions;
-    actions.push_back({"Play station", UiIcon::Play, true, can_play, "Play"});
+    actions.push_back({keep_current ? "Queue station" : "Play station",
+                       keep_current ? UiIcon::Queue : UiIcon::Play, true, can_play,
+                       keep_current ? "Queue" : "Play"});
     actions.push_back({"New seed", UiIcon::Shuffle, false, !seeds.empty(), "New"});
 
     const int clicked = ui_hero("ENDLESS STATION", station_title, seed_line,
@@ -724,8 +728,20 @@ void draw_radio_panel(AppState &state)
     ImDrawList *dl = ImGui::GetWindowDrawList();
     if (clicked == 0 && can_play)
     {
-        state.current_playlist_source = PlaylistSource::RADIO;
-        ui_play_track(state, (*tracks)[0], 0);
+        if (keep_current)
+        {
+            // Replace Up Next with the station while leaving the current song
+            // untouched. The main loop builds the queue and prefetches ahead.
+            state.radio_queue_apply_requested = true;
+            ui_notify(UiNotifyType::Success, "Station queued",
+                      "It will continue after the current song.", 5.0f);
+            state.repaint_requested = true;
+        }
+        else
+        {
+            state.current_playlist_source = PlaylistSource::RADIO;
+            ui_play_track(state, (*tracks)[0], 0);
+        }
     }
     else if (clicked == 1 && !seeds.empty())
     {

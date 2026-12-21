@@ -480,6 +480,9 @@ struct AppState
     bool queue_replace_from_source = false;
     int queue_replace_index = 0;
     std::string queue_replace_id;
+    // Radio hero "Queue station": replace Up Next with the generated station
+    // while keeping the current song playing. Consumed by the main loop.
+    bool radio_queue_apply_requested = false;
     int current_track_index = -1;
     Tab pre_queue_tab = Tab::Home;
 
