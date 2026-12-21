@@ -4,6 +4,7 @@
 #include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ui_backdrop.h"
+#include "imgui_internal.h"
 #include "ytdlp.h"
 #include "tasks.h"
 #include "texture.h"
@@ -323,7 +324,7 @@ static bool menu_row(const char *label, UiIcon icon, bool danger = false,
                      bool chevron = false, bool active = false)
 {
     const UiMetrics &m = ui_m();
-    const float h = 38.0f * m.layout_scale;
+    const float h = 32.0f * m.layout_scale;
     const ImVec2 start = ImGui::GetCursorScreenPos();
     const float w = ImGui::GetContentRegionAvail().x;
 
@@ -335,39 +336,45 @@ static bool menu_row(const char *label, UiIcon icon, bool danger = false,
     const bool hovered = ImGui::IsItemHovered();
     ImGui::PopID();
 
-    constexpr ImU32 k_danger = IM_COL32(232, 116, 116, 255);
+    constexpr ImU32 k_danger = IM_COL32(226, 126, 126, 255);
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 a = start, b(start.x + w, start.y + h);
     const float rounding = m.radius_sm;
     const float alpha = g_menu_alpha;
     if (hovered)
         dl->AddRectFilled(a, b,
-                          danger ? ui_with_alpha(IM_COL32(232, 116, 116, 34), alpha)
-                                 : ui_accent_u32(0.20f * alpha),
+                          danger ? ui_with_alpha(IM_COL32(232, 116, 116, 40), alpha)
+                                 : ui_accent_u32(0.14f * alpha),
                           rounding);
+    else if (active)
+        dl->AddRectFilled(a, b, ui_accent_u32(0.075f * alpha), rounding);
 
-    const float icon_sz = 16.0f * m.layout_scale;
+    const float icon_sz = 15.5f * m.layout_scale;
+    const float icon_gutter = m.space_3;
+    const float icon_cx = a.x + icon_gutter + 7.75f * m.layout_scale;
     const ImU32 icon_col = ui_with_alpha(
         danger ? k_danger
                : (active ? ui_accent_text_u32()
                          : (hovered ? ui_text_u32() : ui_text_dim_u32())),
-        alpha);
-    ui_draw_icon(dl, icon, ImVec2(a.x + m.space_3 + icon_sz * 0.5f, (a.y + b.y) * 0.5f),
-                 icon_sz, icon_col, 1.6f);
+        danger && !hovered ? 0.82f * alpha : alpha);
+    ui_draw_icon(dl, icon, ImVec2(icon_cx, (a.y + b.y) * 0.5f), icon_sz, icon_col,
+                 std::clamp(icon_sz * 0.102f, 1.35f, 1.8f));
 
     ImFont *font = g_ui_fonts.body;
     const float fs = 15.0f * m.text_scale;
     const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
-    const float text_x = a.x + m.space_3 * 2.0f + icon_sz;
+    const float text_x = a.x + icon_gutter + icon_sz + m.space_2 + 1.0f * m.layout_scale;
     const float text_room = b.x - m.space_3 - (chevron ? 18.0f * m.layout_scale : 0.0f) - text_x;
-    const std::string shown = ui_ellipsize(font, fs, label, text_room);
-    const ImU32 col = danger ? ui_with_alpha(k_danger, alpha)
-                             : ui_with_alpha(ui_text_u32(),
-                                             (hovered ? 1.0f : 0.94f) * alpha);
+    const std::string shown = ui_ellipsize(font, fs, label, std::max(1.0f, text_room));
+    const ImU32 col =
+        danger ? ui_with_alpha(k_danger, (hovered ? 1.0f : 0.82f) * alpha)
+               : ui_with_alpha(active ? ui_accent_text_u32()
+                                      : (hovered ? ui_text_u32() : ui_text_dim_u32()),
+                               alpha);
     dl->AddText(font, fs, ImVec2(text_x, a.y + (h - ts.y) * 0.5f), col, shown.c_str());
     if (chevron)
         ui_draw_icon(dl, UiIcon::ChevronRight,
-                     ImVec2(b.x - m.space_3 - 6.0f * m.layout_scale, (a.y + b.y) * 0.5f),
+                     ImVec2(b.x - m.space_3 - 5.0f * m.layout_scale, (a.y + b.y) * 0.5f),
                      12.0f * m.layout_scale,
                      ui_with_alpha(hovered ? ui_text_u32() : ui_text_muted_u32(), alpha),
                      1.6f);
@@ -451,126 +458,349 @@ static void ban_track_action(AppState &state, const Track &track)
               7.0f, "Undo", &bans_undo_toast_action);
 }
 
+static void menu_paint_panel(ImDrawList *dl, ImVec2 p0, ImVec2 p1, float rounding,
+                             const ImVec4 &surface, const ImVec4 &border, float alpha)
+{
+    if (!dl || alpha <= 0.001f || p1.x <= p0.x + 0.5f || p1.y <= p0.y + 0.5f)
+        return;
+    const float ls = ui_m().layout_scale;
+    dl->PushClipRectFullScreen();
+    // Layered soft shadow behind the solid elevated surface.
+    for (int i = 4; i >= 1; --i)
+    {
+        const float grow = (float)i * 2.4f * ls;
+        dl->AddRectFilled(ImVec2(p0.x - grow, p0.y - grow + 3.0f * ls),
+                          ImVec2(p1.x + grow, p1.y + grow + 4.0f * ls),
+                          IM_COL32(0, 0, 0, (int)(255.0f * 0.050f * alpha)),
+                          rounding + grow);
+    }
+    dl->AddRectFilled(p0, p1, ui_with_alpha(ui_col(surface), alpha), rounding);
+    dl->AddRect(p0, p1, ui_with_alpha(ui_col(border), alpha), rounding, 0, 1.0f);
+    dl->PopClipRect();
+}
+
 void ui_track_context_menu(AppState &state, const Track &track, bool allow_delete,
                            bool show_download, bool *download_requested,
                            bool *download_remove, bool *delete_requested)
 {
-    const UiMetrics &m = ui_m();
-    // Frosted-glass popup: transparent window background, the blurred backdrop
-    // is attached after the menu is measured (see the channel split below), and
-    // roomier, consistent item padding. The style has to be pushed before
-    // BeginPopup so it applies when the popup window is created.
-    const bool glass = ui_popup_glass_supported();
+    // Only the popup that actually belongs to this row/button should run.
+    // The helper is called from every row in a loop, so this also keeps the
+    // stored anchor/position from being disturbed by inactive rows.
+    const ImGuiID menu_key = ImGui::GetID("TrackContextMenu");
+    const bool open_for_this = ImGui::IsPopupOpen("TrackContextMenu");
+    static ImGuiID s_popup_key = 0;
+    static int s_last_open_frame = -1000;
+    static bool s_has_pos = false;
+    static ImVec2 s_anchor(0.0f, 0.0f);
+    static ImVec2 s_pos(0.0f, 0.0f);
+    static ImVec2 s_size(0.0f, 0.0f);
+    if (!open_for_this)
+    {
+        if (s_popup_key == menu_key &&
+            s_last_open_frame < ImGui::GetFrameCount() - 1)
+        {
+            s_popup_key = 0;
+            s_has_pos = false;
+        }
+        return;
+    }
+    const int frame = ImGui::GetFrameCount();
+    if (s_popup_key != menu_key || s_last_open_frame != frame - 1)
+    {
+        s_popup_key = menu_key;
+        s_has_pos = false;
+    }
+    s_last_open_frame = frame;
 
-    // Open animation: a short ease-out slide (10px up) plus a fade. The popup
-    // is pinned to the position it was auto-placed at, so the animation cannot
-    // make it drift when the cursor moves.
+    const UiMetrics &m = ui_m();
+    const ImGuiIO &io = ImGui::GetIO();
+    const bool local = track.id.rfind("local:", 0) == 0;
+    const bool liked = is_track_liked(state, track.id);
+    const bool cached = !local && !track.id.empty() &&
+                        !find_cached_audio_path(track.id).empty();
+    const bool video_cached = !local && !track.id.empty() &&
+                              !find_cached_video_path(track.id).empty();
+    const bool in_downloads = state.current_tab == Tab::Downloads;
+    const bool podcast_style = show_download;
+    const bool in_queue =
+        !track.id.empty() &&
+        std::any_of(state.play_queue.begin(), state.play_queue.end(),
+                    [&](const Track &t) { return t.id == track.id; });
+    const std::vector<std::string> artists =
+        local ? std::vector<std::string>{} : bans_split_artists(track.artist);
+    const bool can_remove_from_playlist =
+        state.current_tab == Tab::Playlists && state.selected_playlist_index >= 0 &&
+        state.selected_playlist_index < (int)state.playlists.size();
+    const bool remove_audio = !local && !track.id.empty() && cached &&
+                              !(in_downloads && allow_delete);
+    const bool remove_video = !local && !track.id.empty() && video_cached &&
+                              !podcast_style;
+    const bool has_youtube = !local && !track.id.empty();
+    const bool show_save_artist = !track.artist_id.empty();
+    const bool show_save_album = !track.album_id.empty();
+    const bool show_download_audio = !local && !track.id.empty() && !cached;
+    const bool show_download_video =
+        !local && !track.id.empty() && !podcast_style && !video_cached;
+    const bool has_danger = !local || remove_audio || remove_video ||
+                            can_remove_from_playlist || allow_delete;
+
+    // Viewport & player-bar safe clamping. Keep the menu in the usable app
+    // window and never over the fixed bottom player bar.
+    const float pad = m.space_3;
+    const float body_line = 26.0f * m.text_scale;
+    float bottom_h = std::max(m.bottom_h,
+                              std::max(m.row_art + m.space_4 * 1.6f,
+                                       body_line * 2.0f + m.space_3 * 2.0f));
+    bottom_h = std::min(bottom_h, io.DisplaySize.y * 0.28f);
+    const float bottom_safe_h = bottom_h + 8.0f * m.layout_scale;
+    const float avail_w = std::max(120.0f, io.DisplaySize.x - pad * 2.0f);
+    const float menu_w =
+        std::min(avail_w, std::clamp(250.0f * m.layout_scale, 220.0f, 260.0f));
+    const float submenu_w =
+        std::min(avail_w, std::max(220.0f, menu_w - 8.0f * m.layout_scale));
+    const float max_h = std::max(70.0f, io.DisplaySize.y - bottom_safe_h - pad);
+
+    auto clamp_menu_pos = [&](ImVec2 anchor, ImVec2 size) {
+        const float left = pad;
+        const float right = io.DisplaySize.x - pad;
+        const float top = pad;
+        const float bottom = io.DisplaySize.y - bottom_safe_h;
+        const float sx = std::min(size.x, std::max(1.0f, right - left));
+        const float sy = std::min(size.y, std::max(1.0f, bottom - top));
+        float x = anchor.x;
+        if (x + sx > right)
+            x = anchor.x - sx;
+        x = std::clamp(x, left, std::max(left, right - sx));
+        float y = anchor.y;
+        if (y + sy > bottom)
+            y = anchor.y - sy;
+        y = std::clamp(y, top, std::max(top, bottom - sy));
+        return ImVec2(std::floor(x), std::floor(y));
+    };
+
+    int playback_rows = 2 + (in_queue ? 1 : 0) + (local ? 0 : 2);
+    int library_rows = 2 + (show_save_artist ? 1 : 0) + (show_save_album ? 1 : 0) +
+                       (show_download_audio ? 1 : 0) +
+                       (show_download_video ? 1 : 0);
+    int browse_rows = 1; // Song info
+    if (!local && (!track.artist_id.empty() || !track.id.empty()))
+        ++browse_rows;
+    if (!local && (!track.album_id.empty() || !track.album.empty() ||
+                   !track.id.empty()))
+        ++browse_rows;
+    const int external_rows = has_youtube ? 1 : 0;
+    int danger_rows = 0;
+    if (!local)
+        danger_rows += 2;
+    if (remove_audio)
+        ++danger_rows;
+    if (remove_video)
+        ++danger_rows;
+    if (can_remove_from_playlist)
+        ++danger_rows;
+    if (allow_delete)
+        ++danger_rows;
+    const int dividers = 3 + (external_rows > 0 ? 1 : 0) +
+                         (danger_rows > 0 ? 1 : 0);
+
+    const float pad_x = m.space_3;
+    const float pad_y = m.space_2;
+    const float row_step = 32.0f * m.layout_scale + 2.0f * m.layout_scale;
+    const float title_fs = 17.0f * m.text_scale;
+    const float artist_fs = 13.5f * m.text_scale;
+    const float title_line = title_fs * 1.22f;
+    const float artist_line = artist_fs * 1.24f;
+    const float header_h =
+        std::max(32.0f * m.layout_scale,
+                 title_line + 2.0f * m.layout_scale + artist_line);
+    const float divider_h = (4.0f + 1.0f + 4.0f) * m.layout_scale +
+                             2.0f * m.layout_scale;
+    float est_h = pad_y * 2.0f + header_h + (float)dividers * divider_h +
+                  (float)(playback_rows + library_rows + browse_rows +
+                          external_rows + danger_rows) *
+                      row_step;
+    est_h = std::min(est_h, max_h);
+
+    if (!s_has_pos)
+    {
+        s_anchor = ImGui::IsMousePosValid(&io.MousePos) ? io.MousePos
+                                                        : ImGui::GetCursorScreenPos();
+        s_size = ImVec2(menu_w, est_h);
+        s_pos = clamp_menu_pos(s_anchor, s_size);
+        s_has_pos = true;
+    }
+    else
+    {
+        s_pos = clamp_menu_pos(s_anchor,
+                               ImVec2(menu_w, s_size.y > 1.0f ? s_size.y : est_h));
+    }
+    ImGui::SetNextWindowPos(s_pos, ImGuiCond_Always);
+
+    // Open animation: short ease-out fade + size-up. First frame is fully
+    // transparent, so the measured exact clamp below never flashes.
     static double s_open_time = -1.0;
     const double now = ImGui::GetTime();
     float anim = 1.0f;
     if (ui_animations_enabled() && s_open_time >= 0.0)
-        anim = (float)std::min(1.0, (now - s_open_time) / ui_anim_duration(0.16));
-    // Expo-out: explosive start that settles gently. A symmetric ease reads as
-    // "linear" here because the eye only notices the tail.
-    const float e = std::max(0.0f, std::min(1.0f, anim));
-    const float ease = 1.0f - std::exp2(-10.0f * e);
+    {
+        anim = (float)std::min(1.0, (now - s_open_time) / ui_anim_duration(0.16f));
+        if (anim < 1.0f)
+            ui_anim_request();
+    }
+    const float ease = 1.0f - std::exp2(-10.0f * std::max(0.0f, std::min(1.0f, anim)));
     g_menu_alpha = ease;
     float scale = 0.86f + 0.14f * ease;
-    if (anim < 1.0f)
-        ui_anim_request(); // keep the frame budget short while it eases in
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                        ImVec2(m.space_4, m.space_3 + 2.0f * m.layout_scale));
+    const bool light = ui_theme_is_light();
+    ImVec4 surface = light ? ui_c().surface : ui_c().surface;
+    if (!light)
+    {
+        surface.x = std::min(1.0f, surface.x + 0.018f);
+        surface.y = std::min(1.0f, surface.y + 0.018f);
+        surface.z = std::min(1.0f, surface.z + 0.022f);
+    }
+    surface.w = 1.0f;
+    const ImVec4 border = light ? ui_c().border : ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
+    const float panel_rounding = m.radius_md;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
-                        ImVec2(m.space_2, m.space_1 + 2.0f * m.layout_scale));
+                        ImVec2(0.0f, 2.0f * m.layout_scale));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                         ImVec2(m.space_3, m.space_1 + 2.0f * m.layout_scale));
-    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
-    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, panel_rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * m.layout_scale);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg,
-                          glass ? ImVec4(0, 0, 0, 0) : ui_popup_bg());
-    ImGui::PushStyleColor(ImGuiCol_Border,
-                          glass ? ImVec4(0, 0, 0, 0) : ui_c().border_soft);
-    const ImVec4 grab = ui_overlay_vec4(0.22f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, grab);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ui_overlay_vec4(0.22f));
     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ui_overlay_vec4(0.32f));
     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ui_overlay_vec4(0.42f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(250.0f * m.layout_scale, 0.0f),
-                                        ImVec2(430.0f * m.layout_scale, FLT_MAX));
-    if (!ImGui::BeginPopup("TrackContextMenu", ImGuiWindowFlags_NoScrollbar))
+    ImGui::SetNextWindowSizeConstraints(ImVec2(menu_w, 0.0f),
+                                        ImVec2(menu_w, max_h));
+    if (!ImGui::BeginPopup("TrackContextMenu", ImGuiWindowFlags_NoBackground))
     {
         g_menu_alpha = 1.0f;
         ImGui::PopStyleColor(6);
         ImGui::PopStyleVar(6);
         return;
     }
-
     if (ImGui::IsWindowAppearing())
     {
+        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
         s_open_time = now;
         g_menu_alpha = ui_animations_enabled() ? 0.0f : 1.0f;
         scale = ui_animations_enabled() ? 0.86f : 1.0f;
-        // The pre-Begin pass cannot know this frame is the first one, so ask
-        // for the next frames here instead of letting the loop idle on a
-        // half-faded menu.
         if (ui_animations_enabled())
             ui_anim_request();
     }
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_menu_alpha);
 
-    // Actions that navigate away from the current track should drop the
-    // full-screen lyrics takeover first; otherwise the album/artist/video page
-    // opens underneath a modal the user cannot see past.
     auto leave_immersive = [&]() {
         if (state.lyrics_immersive)
             state.lyrics_immersive = false;
     };
 
-    // Items go to channel 1; the glass background is emitted last (so it can
-    // use the final measured window size) into channel 0 and merged back
-    // underneath the items.
     ImDrawList *menu_dl = ImGui::GetWindowDrawList();
-    if (glass)
+    menu_dl->ChannelsSplit(2);
+    menu_dl->ChannelsSetCurrent(1);
+
+    // Compact header: 32px thumbnail + bold truncated title + dim artist.
     {
-        menu_dl->ChannelsSplit(2);
-        menu_dl->ChannelsSetCurrent(1);
+        const float art = 32.0f * m.layout_scale;
+        const ImVec2 hpos = ImGui::GetCursorScreenPos();
+        const float hw = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        const std::string title_src =
+            track.title.empty() ? std::string("Unknown Title") : track.title;
+        const std::string artist_src =
+            track.artist.empty() ? std::string("Unknown Artist") : track.artist;
+        const float text_x = hpos.x + art + m.space_2;
+        const float text_w = std::max(1.0f, hw - art - m.space_2);
+        const std::string title_draw =
+            ui_ellipsize(g_ui_fonts.medium, 17.0f, title_src, text_w);
+        const std::string artist_draw =
+            ui_ellipsize(g_ui_fonts.body, 13.5f, artist_src, text_w);
+        const float t_line =
+            g_ui_fonts.medium->CalcTextSizeA(title_fs, FLT_MAX, 0.0f, "Ag").y;
+        const float a_line =
+            g_ui_fonts.body->CalcTextSizeA(artist_fs, FLT_MAX, 0.0f, "Ag").y;
+        const float line_gap = 2.0f * m.layout_scale;
+        const float block_h = t_line + line_gap + a_line;
+        const float hdr_h = std::max(art, block_h);
+        const float art_y = hpos.y + (hdr_h - art) * 0.5f;
+        draw_art(menu_dl, track.thumbnail_url, ImVec2(hpos.x, art_y),
+                 ImVec2(hpos.x + art, art_y + art), m.radius_sm, false, g_menu_alpha);
+        const float text_y = hpos.y + (hdr_h - block_h) * 0.5f;
+        menu_dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(text_x, text_y),
+                         ui_with_alpha(ui_text_u32(), g_menu_alpha),
+                         title_draw.c_str());
+        menu_dl->AddText(g_ui_fonts.body, artist_fs,
+                         ImVec2(text_x, text_y + t_line + line_gap),
+                         ui_with_alpha(ui_text_dim_u32(), g_menu_alpha),
+                         artist_draw.c_str());
+        ImGui::Dummy(ImVec2(hw, hdr_h));
     }
 
-    const float s = m.scale;
-    const float art = 38.0f * s;
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    draw_art(dl, track.thumbnail_url, p, ImVec2(p.x + art, p.y + art), ui_m().radius_sm, false);
-    ImGui::Dummy(ImVec2(art, art));
-    ImGui::SameLine();
-    ImGui::BeginGroup();
-    ui_push_medium(20.0f);
-    ImGui::TextUnformatted(track.title.empty() ? "Unknown Title" : track.title.c_str());
-    ImGui::PopFont();
-    ui_push_small();
-    ImGui::TextColored(ui_c().text_dim, "%s", track.artist.c_str());
-    ImGui::PopFont();
-    ImGui::EndGroup();
+    auto menu_divider = [&]() {
+        const float gap = 4.0f * m.layout_scale;
+        const float w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        ImGui::Dummy(ImVec2(0.0f, gap));
+        const ImVec2 lp = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+        ImGui::GetWindowDrawList()->AddLine(
+            ImVec2(lp.x, lp.y + 0.5f), ImVec2(lp.x + w, lp.y + 0.5f),
+            ui_with_alpha(ui_border_u32(), 0.55f * g_menu_alpha), 1.0f);
+        ImGui::Dummy(ImVec2(0.0f, gap));
+    };
 
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
+    auto submenu_end = [&]() {
+        const ImVec2 pw = ImGui::GetWindowPos();
+        const ImVec2 sw = ImGui::GetWindowSize();
+        return ImVec2(pw.x + sw.x, pw.y + sw.y);
+    };
 
-    const bool local = track.id.rfind("local:", 0) == 0;
-    const bool liked = is_track_liked(state, track.id);
-    if (menu_row("About this song", UiIcon::Info))
-        ui_song_about_request(track);
-    if (menu_row(liked ? "Unlike" : "Like", UiIcon::Heart, false, false, liked))
-        toggle_like(state, track);
-    // Keyboard-opened menus are not initialised by ImGui's nav the way a
-    // keyboard-navigated menu is; give the first row the default focus so
-    // j/k (translated to arrow keys) have something to move from.
-    if (ImGui::IsWindowAppearing() && ui_kbd::enabled())
-        ImGui::SetItemDefaultFocus();
+    static float s_add_submenu_h = 0.0f;
+    static float s_yt_submenu_h = 0.0f;
+    static float s_ban_submenu_h = 0.0f;
+    auto place_submenu = [&](ImVec2 trigger_min, float &stored_h) {
+        const ImVec2 pp = ImGui::GetWindowPos();
+        const ImVec2 ps = ImGui::GetWindowSize();
+        const float gap = 4.0f * m.layout_scale;
+        const float right_limit = io.DisplaySize.x - pad;
+        const float bottom_limit = io.DisplaySize.y - bottom_safe_h;
+        float sx = pp.x + ps.x + gap;
+        if (sx + submenu_w > right_limit)
+        {
+            const float left_x = pp.x - submenu_w - gap;
+            if (left_x >= pad)
+                sx = left_x;
+            else
+            {
+                const float room_right = right_limit - (pp.x + ps.x);
+                const float room_left = pp.x;
+                sx = room_right >= room_left ? std::max(pad, right_limit - submenu_w)
+                                             : pad;
+            }
+        }
+        float sy = trigger_min.y;
+        float avail_h = std::max(90.0f, bottom_limit - sy);
+        if (stored_h > avail_h)
+        {
+            sy = std::max(pad, bottom_limit - stored_h);
+            avail_h = std::max(90.0f, bottom_limit - sy);
+        }
+        ImGui::SetNextWindowPos(ImVec2(std::floor(sx), std::floor(sy)),
+                                ImGuiCond_Always);
+        ImGui::SetNextWindowSizeConstraints(
+            ImVec2(submenu_w, 0.0f),
+            ImVec2(submenu_w, std::min(avail_h, max_h)));
+    };
 
-    if (menu_row("Play next", UiIcon::Next))
+    menu_divider();
+
+    // ---- Group 1: Playback ----
+    if (menu_row("Play next", UiIcon::MoveTop))
     {
         if (queue_add_next(state, track))
             ui_notify(UiNotifyType::Success, "Play next",
@@ -584,7 +814,9 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
                       3.0f);
         ImGui::CloseCurrentPopup();
     }
-    if (menu_row("Add to queue", UiIcon::Queue))
+    if (ImGui::IsWindowAppearing() && ui_kbd::enabled())
+        ImGui::SetItemDefaultFocus();
+    if (menu_row("Add to queue", UiIcon::QueueAdd))
     {
         if (queue_add_end(state, track))
             ui_notify(UiNotifyType::Success, "Added to queue",
@@ -598,107 +830,76 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
                       3.0f);
         ImGui::CloseCurrentPopup();
     }
+    if (in_queue && menu_row("Remove from queue", UiIcon::Close))
     {
         auto qit = std::find_if(state.play_queue.begin(), state.play_queue.end(),
                                 [&](const Track &t) { return t.id == track.id; });
-        if (qit != state.play_queue.end() && menu_row("Remove from queue", UiIcon::Close))
+        if (qit != state.play_queue.end())
         {
             queue_remove_at(state, (int)(qit - state.play_queue.begin()));
             ui_notify(UiNotifyType::Success, "Removed from queue",
                       track.title.empty() ? "Removed from the queue."
                                           : track.title + " removed from the queue.",
                       3.0f);
-            ImGui::CloseCurrentPopup();
         }
+        ImGui::CloseCurrentPopup();
     }
-
-    if (!local)
-    {
-        const std::vector<std::string> artists = bans_split_artists(track.artist);
-        if (artists.size() > 1)
-        {
-            if (menu_row("Ban artist", UiIcon::Close, false, true))
-                ImGui::OpenPopup("##ban_artist");
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                                ImVec2(m.space_4, m.space_3 + 2.0f * m.layout_scale));
-            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
-            ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
-            ImGui::PushStyleColor(ImGuiCol_PopupBg, ui_popup_bg());
-            ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
-            ImGui::SetNextWindowSizeConstraints(ImVec2(220.0f * m.layout_scale, 0.0f),
-                                                ImVec2(340.0f * m.layout_scale, FLT_MAX));
-            if (ImGui::BeginPopup("##ban_artist"))
-            {
-                for (std::size_t a = 0; a < artists.size(); ++a)
-                {
-                    ImGui::PushID((int)a);
-                    if (menu_row(artists[a].c_str(), UiIcon::Close))
-                    {
-                        ban_artist_action(state,
-                                          a == 0 ? track.artist_id : std::string(),
-                                          artists[a]);
-                        ImGui::CloseCurrentPopup();
-                        ImGui::CloseCurrentPopup();
-                    }
-                    ImGui::PopID();
-                }
-                ImGui::EndPopup();
-            }
-            ImGui::PopStyleColor(2);
-            ImGui::PopStyleVar(3);
-        }
-        else if (menu_row("Ban artist", UiIcon::Close))
-        {
-            ban_artist_action(state, track.artist_id,
-                              artists.empty() ? track.artist : artists.front());
-            ImGui::CloseCurrentPopup();
-        }
-        if (menu_row("Ban this song", UiIcon::Close))
-        {
-            ban_track_action(state, track);
-            ImGui::CloseCurrentPopup();
-        }    }
-
     if (!local && menu_row("Start Radio", UiIcon::Radio))
     {
         leave_immersive();
         start_radio_from_track(state, track);
+        ImGui::CloseCurrentPopup();
     }
-
     if (!local)
     {
         if (track.id == state.current_track_id)
         {
-            if (menu_row(state.video_active ? "Back to audio" : "Watch video", UiIcon::Video,
-                         false, false, state.video_active))
+            if (menu_row(state.video_active ? "Back to audio" : "Watch video",
+                         UiIcon::Video, false, false, state.video_active))
             {
                 leave_immersive();
                 state.video_toggle_requested = true;
+                ImGui::CloseCurrentPopup();
             }
         }
-        else if (menu_row("Play with video", UiIcon::Video))
+        else if (menu_row("Watch video", UiIcon::Video))
         {
             leave_immersive();
             state.video_open_on_start = true;
             ui_play_track(state, track, -1);
+            ImGui::CloseCurrentPopup();
         }
     }
 
-    if (!local &&
-        (!track.album_id.empty() || !track.album.empty() || !track.id.empty()))
+    menu_divider();
+
+    // ---- Group 2: Library ----
+    if (menu_row(liked ? "Unlike" : "Like", UiIcon::Heart, false, false, liked))
+        toggle_like(state, track);
+
+    if (show_save_artist)
     {
-        if (menu_row("View album", UiIcon::Album))
+        const bool saved = is_artist_saved(state, track.artist_id);
+        if (menu_row(saved ? "Remove saved artist" : "Save artist",
+                     UiIcon::Bookmark, false, false, saved))
         {
-            leave_immersive();
-            open_album_from_track(state, track);
+            if (saved)
+                remove_saved_artist(state, track.artist_id);
+            else
+            {
+                SavedArtist a;
+                a.browse_id = track.artist_id;
+                a.name = track.artist.empty() ? "Unknown Artist" : track.artist;
+                a.thumbnail_url = track.thumbnail_url;
+                save_artist(state, a);
+            }
         }
     }
-
-    if (!track.album_id.empty())
+    if (show_save_album)
     {
         const bool saved = is_album_saved(state, track.album_id);
-        if (menu_row(saved ? "Remove saved album" : "Save album", UiIcon::Album,
-                     false, false, saved))
+        if (menu_row(saved ? "Remove saved album" : "Save album",
+                     UiIcon::Bookmark, false, false, saved))
         {
             if (saved)
                 remove_saved_album(state, track.album_id);
@@ -714,73 +915,24 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
         }
     }
 
-    if (!local && (!track.artist_id.empty() || !track.id.empty()))
-    {
-        if (menu_row("View artist", UiIcon::Artist))
-        {
-            leave_immersive();
-            open_artist_from_track(state, track);
-        }
-    }
-
-    if (!track.artist_id.empty())
-    {
-        const bool saved = is_artist_saved(state, track.artist_id);
-        if (menu_row(saved ? "Remove saved artist" : "Save artist", UiIcon::Artist,
-                     false, false, saved))
-        {
-            if (saved)
-                remove_saved_artist(state, track.artist_id);
-            else
-            {
-                SavedArtist a;
-                a.browse_id = track.artist_id;
-                a.name = track.artist.empty() ? "Unknown Artist" : track.artist;
-                a.thumbnail_url = track.thumbnail_url;
-                save_artist(state, a);
-            }
-        }
-    }
-
-    auto menu_divider = [&]() {
-        ImGui::Dummy(ImVec2(0.0f, m.space_1));
-        ImGui::Separator();
-        ImGui::Dummy(ImVec2(0.0f, m.space_1));
-    };
-
-    if (!local && !track.id.empty())
-    {
-        menu_divider();
-        const std::string yt_url = "https://www.youtube.com/watch?v=" + track.id;
-        if (menu_row("Open on YouTube", UiIcon::Expand))
-            ui_open_external_url(yt_url);
-        if (menu_row("Copy YouTube link", UiIcon::Copy))
-            ui_copy_to_clipboard(yt_url);
-    }
-
-    menu_divider();
+    const ImVec2 add_trigger = ImGui::GetCursorScreenPos();
+    const bool open_add_playlist =
+        menu_row("Add to playlist", UiIcon::Playlist, false, true) ||
+        g_menu_add_to_playlist;
+    g_menu_add_to_playlist = false;
+    if (open_add_playlist)
+        ImGui::OpenPopup("##add_to_playlist");
     static char new_name[128] = "";
     static bool s_add_menu_open = false;
-    if (menu_row("Add to playlist", UiIcon::Playlist, false, true) ||
-        g_menu_add_to_playlist)
-    {
-        ImGui::OpenPopup("##add_to_playlist");
-        g_menu_add_to_playlist = false;
-    }
-    ImGui::SetNextWindowSizeConstraints(ImVec2(252.0f * m.layout_scale, 0.0f),
-                                        ImVec2(330.0f * m.layout_scale, FLT_MAX));
+    place_submenu(add_trigger, s_add_submenu_h);
     if (ImGui::BeginPopup("##add_to_playlist"))
     {
+        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
         ImDrawList *sub_dl = ImGui::GetWindowDrawList();
-        if (glass)
-        {
-            sub_dl->ChannelsSplit(2);
-            sub_dl->ChannelsSetCurrent(1);
-        }
+        sub_dl->ChannelsSplit(2);
+        sub_dl->ChannelsSetCurrent(1);
         if (!s_add_menu_open)
         {
-            // Start each menu session with an empty field; the old text used
-            // to linger across tracks and invocations.
             new_name[0] = '\0';
             s_add_menu_open = true;
         }
@@ -788,10 +940,11 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
         const bool has_yt = !backend_is_guest() && !state.youtube_playlists.empty();
         if (has_local || has_yt)
         {
-            const float list_h = std::min(260.0f * m.layout_scale,
-                                          ImGui::GetIO().DisplaySize.y * 0.40f);
-            if (ImGui::BeginChild("##pl_list", ImVec2(0.0f, list_h), ImGuiChildFlags_None,
-                                  ImGuiWindowFlags_NoBackground))
+            const float list_h =
+                std::min(240.0f * m.layout_scale,
+                         ImGui::GetIO().DisplaySize.y * 0.30f);
+            if (ImGui::BeginChild("##pl_list", ImVec2(0.0f, list_h),
+                                  ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
             {
                 for (int i = 0; i < (int)state.playlists.size(); ++i)
                 {
@@ -858,11 +1011,10 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
                                     }
                                     (void)name;
                                 });
-                                // Optimistically extend the open contents cache.
                                 if (state.youtube_playlist_loaded_id == pl.id)
                                 {
-                                    auto cur =
-                                        std::atomic_load(&state.youtube_playlist_tracks);
+                                    auto cur = std::atomic_load(
+                                        &state.youtube_playlist_tracks);
                                     if (cur)
                                     {
                                         auto copy = std::make_shared<std::vector<Track>>(*cur);
@@ -898,12 +1050,12 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
             ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui_overlay_vec4(0.12f));
             ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
             ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-            ImGui::InputTextWithHint("##new_playlist", "New playlist", new_name,
+            ImGui::InputTextWithHint("##new_playlist", "Playlist name", new_name,
                                      sizeof(new_name));
             ImGui::PopStyleColor(4);
             ImGui::PopStyleVar(2);
         }
-        if (menu_row("Create playlist", UiIcon::Check))
+        if (menu_row("New playlist", UiIcon::Plus))
         {
             std::string name = new_name;
             if (!name.empty())
@@ -917,17 +1069,12 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
                 new_name[0] = '\0';
             }
         }
-        if (glass)
-        {
-            sub_dl->ChannelsSetCurrent(0);
-            const ImVec2 wp = ImGui::GetWindowPos();
-            const ImVec2 ws = ImGui::GetWindowSize();
-            const ImVec2 wmax(wp.x + ws.x, wp.y + ws.y);
-            const ImTextureID tex = ui_popup_blur_attach(sub_dl, wp, wmax);
-            if (tex)
-                ui_popup_glass_paint(sub_dl, tex, wp, wmax, m.radius_md);
-            sub_dl->ChannelsMerge();
-        }
+        sub_dl->ChannelsSetCurrent(0);
+        menu_paint_panel(sub_dl, ImGui::GetWindowPos(),
+                         submenu_end(),
+                         panel_rounding, surface, border, g_menu_alpha);
+        sub_dl->ChannelsMerge();
+        s_add_submenu_h = ImGui::GetWindowSize().y;
         ImGui::EndPopup();
     }
     else
@@ -935,68 +1082,15 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
         s_add_menu_open = false;
     }
 
-    if (state.current_tab == Tab::Playlists && state.selected_playlist_index >= 0 &&
-        state.selected_playlist_index < (int)state.playlists.size())
+    if (!local && !track.id.empty() && !cached)
     {
-        menu_divider();
-        if (menu_row("Remove from playlist", UiIcon::Close))
-        {
-            auto &tracks = state.playlists[state.selected_playlist_index].tracks;
-            tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
-                                        [&](const Track &t) { return t.id == track.id; }),
-                         tracks.end());
-            save_playlist(state.playlists[state.selected_playlist_index].name, tracks);
-            wb_sync_playlist(state.playlists[state.selected_playlist_index].name, tracks);
-        }
-    }
-
-    const bool cached = !find_cached_audio_path(track.id).empty();
-    const bool video_cached = !track.id.empty() && !find_cached_video_path(track.id).empty();
-    const bool local_row = track.id.rfind("local:", 0) == 0;
-    const bool in_downloads = state.current_tab == Tab::Downloads;
-    // The Downloads tab already has "Delete download" below; every other list
-    // can download/remove the cached file from the right-click menu again.
-    if (!track.id.empty() && !local_row && !show_download)
-    {
-        if (video_cached)
-        {
-            if (menu_row("Remove downloaded video", UiIcon::Close))
-            {
-                delete_cached_video(track.id);
-                g_downloads_dirty = true;
-                ui_notify(UiNotifyType::Success, "Video removed",
-                          track.title.empty() ? "The cached video was deleted." : track.title,
-                          4.0f);
-            }
-        }
-        else if (menu_row("Download video", UiIcon::Download))
-        {
-            state.video_download_request_id = track.id;
-            state.video_download_request_title = track.title;
-        }
-    }
-
-    if (!track.id.empty() && !(cached && in_downloads))
-    {
-        menu_divider();
-        const bool podcast_style = show_download;
-        const char *label = cached ? "Remove download"
-                                   : (podcast_style ? "Download episode" : "Download");
-        if (menu_row(label, cached ? UiIcon::Close : UiIcon::Download))
+        const char *label = podcast_style ? "Download episode" : "Download audio";
+        if (menu_row(label, UiIcon::Download))
         {
             if (podcast_style)
             {
-                // Podcast callers own episode retrieval and handle these flags.
                 if (download_requested)
                     *download_requested = true;
-                if (download_remove)
-                    *download_remove = cached;
-            }
-            else if (cached)
-            {
-                delete_downloaded_track(state, track.id);
-                ui_notify(UiNotifyType::Success, "Download removed",
-                          track.title.empty() ? "The cached audio was deleted." : track.title, 4.0f);
             }
             else
             {
@@ -1006,29 +1100,211 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
             }
         }
     }
+    if (!local && !track.id.empty() && !podcast_style && !video_cached)
+    {
+        if (menu_row("Download video", UiIcon::Video))
+        {
+            state.video_download_request_id = track.id;
+            state.video_download_request_title = track.title;
+        }
+    }
 
-    if (allow_delete)
+    menu_divider();
+
+    // ---- Group 3: Browse / Info ----
+    if (!local && (!track.artist_id.empty() || !track.id.empty()))
+    {
+        if (menu_row("View artist", UiIcon::Artist))
+        {
+            leave_immersive();
+            open_artist_from_track(state, track);
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    if (!local &&
+        (!track.album_id.empty() || !track.album.empty() || !track.id.empty()))
+    {
+        if (menu_row("View album", UiIcon::Album))
+        {
+            leave_immersive();
+            open_album_from_track(state, track);
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    if (menu_row("Song info", UiIcon::Info))
+    {
+        ui_song_about_request(track);
+        ImGui::CloseCurrentPopup();
+    }
+
+    // ---- Group 4: External ----
+    if (has_youtube)
     {
         menu_divider();
-        if (menu_row("Delete download", UiIcon::Close, true) && delete_requested)
-            *delete_requested = true;
+        const ImVec2 yt_trigger = ImGui::GetCursorScreenPos();
+        if (menu_row("YouTube", UiIcon::Video, false, true))
+            ImGui::OpenPopup("##youtube_links");
+        place_submenu(yt_trigger, s_yt_submenu_h);
+        if (ImGui::BeginPopup("##youtube_links"))
+        {
+            ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+            ImDrawList *sub_dl = ImGui::GetWindowDrawList();
+            sub_dl->ChannelsSplit(2);
+            sub_dl->ChannelsSetCurrent(1);
+            const std::string yt_url = "https://www.youtube.com/watch?v=" + track.id;
+            if (menu_row("Open on YouTube", UiIcon::Expand))
+            {
+                ui_open_external_url(yt_url);
+                ImGui::CloseCurrentPopup();
+                ImGui::CloseCurrentPopup();
+            }
+            if (menu_row("Copy YouTube link", UiIcon::Copy))
+            {
+                ui_copy_to_clipboard(yt_url);
+                ImGui::CloseCurrentPopup();
+                ImGui::CloseCurrentPopup();
+            }
+            sub_dl->ChannelsSetCurrent(0);
+            menu_paint_panel(sub_dl, ImGui::GetWindowPos(), submenu_end(),
+                             panel_rounding, surface, border, g_menu_alpha);
+            sub_dl->ChannelsMerge();
+            s_yt_submenu_h = ImGui::GetWindowSize().y;
+            ImGui::EndPopup();
+        }
+    }
+
+    // ---- Group 4: Danger / hide section ----
+    if (has_danger)
+    {
+        menu_divider();
+        if (!local)
+        {
+            if (menu_row("Ban this song", UiIcon::Ban, true))
+            {
+                ban_track_action(state, track);
+                ImGui::CloseCurrentPopup();
+            }
+            if (artists.size() > 1)
+            {
+                const ImVec2 ban_trigger = ImGui::GetCursorScreenPos();
+                if (menu_row("Ban artist", UiIcon::Ban, true, true))
+                    ImGui::OpenPopup("##ban_artist");
+                place_submenu(ban_trigger, s_ban_submenu_h);
+                if (ImGui::BeginPopup("##ban_artist"))
+                {
+                    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+                    ImDrawList *sub_dl = ImGui::GetWindowDrawList();
+                    sub_dl->ChannelsSplit(2);
+                    sub_dl->ChannelsSetCurrent(1);
+                    for (std::size_t a = 0; a < artists.size(); ++a)
+                    {
+                        ImGui::PushID((int)a);
+                        if (menu_row(artists[a].c_str(), UiIcon::Ban, true))
+                        {
+                            ban_artist_action(state,
+                                              a == 0 ? track.artist_id : std::string(),
+                                              artists[a]);
+                            ImGui::CloseCurrentPopup();
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::PopID();
+                    }
+                    sub_dl->ChannelsSetCurrent(0);
+                    menu_paint_panel(sub_dl, ImGui::GetWindowPos(), submenu_end(),
+                                     panel_rounding, surface, border, g_menu_alpha);
+                    sub_dl->ChannelsMerge();
+                    s_ban_submenu_h = ImGui::GetWindowSize().y;
+                    ImGui::EndPopup();
+                }
+            }
+            else if (menu_row("Ban artist", UiIcon::Ban, true))
+            {
+                ban_artist_action(state, track.artist_id,
+                                  artists.empty() ? track.artist : artists.front());
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        if (remove_audio)
+        {
+            if (menu_row("Remove download", UiIcon::Trash, true))
+            {
+                if (podcast_style)
+                {
+                    if (download_remove)
+                        *download_remove = true;
+                }
+                else
+                {
+                    delete_downloaded_track(state, track.id);
+                    ui_notify(UiNotifyType::Success, "Download removed",
+                              track.title.empty() ? "The cached audio was deleted."
+                                                  : track.title + " was removed from disk.",
+                              4.0f);
+                }
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        if (remove_video)
+        {
+            if (menu_row("Remove video download", UiIcon::Trash, true))
+            {
+                delete_cached_video(track.id);
+                g_downloads_dirty = true;
+                ui_notify(UiNotifyType::Success, "Video removed",
+                          track.title.empty() ? "The cached video was deleted."
+                                              : track.title,
+                          4.0f);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        if (can_remove_from_playlist)
+        {
+            if (menu_row("Remove from playlist", UiIcon::Close))
+            {
+                auto &tracks = state.playlists[state.selected_playlist_index].tracks;
+                tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+                                            [&](const Track &t) { return t.id == track.id; }),
+                             tracks.end());
+                save_playlist(state.playlists[state.selected_playlist_index].name, tracks);
+                wb_sync_playlist(state.playlists[state.selected_playlist_index].name, tracks);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        if (allow_delete)
+        {
+            const char *delete_label =
+                in_downloads ? "Delete offline copy" : "Delete download";
+            if (menu_row(delete_label, UiIcon::Trash, true))
+            {
+                if (delete_requested)
+                    *delete_requested = true;
+                ImGui::CloseCurrentPopup();
+            }
+        }
     }
 
     menu_scrollbar(g_menu_alpha);
-    if (glass)
+    menu_dl->ChannelsSetCurrent(0);
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const ImVec2 ws = ImGui::GetWindowSize();
+    menu_paint_panel(menu_dl, wp, ImVec2(wp.x + ws.x, wp.y + ws.y),
+                     panel_rounding, surface, border, g_menu_alpha);
+    menu_dl->ChannelsMerge();
+
+    // Remember the measured size and the exact clamped position for the next
+    // frame; first frame's estimate can differ slightly by content height.
+    s_size = ws;
+    const ImVec2 wanted = clamp_menu_pos(s_anchor, ws);
+    if (std::fabs(wanted.x - s_pos.x) > 0.5f ||
+        std::fabs(wanted.y - s_pos.y) > 0.5f)
     {
-        menu_dl->ChannelsSetCurrent(0);
-        const ImVec2 wp = ImGui::GetWindowPos();
-        const ImVec2 ws = ImGui::GetWindowSize();
-        const ImVec2 wmax(wp.x + ws.x, wp.y + ws.y);
-        const ImTextureID tex = ui_popup_blur_attach(menu_dl, wp, wmax);
-        if (tex)
-            ui_popup_glass_paint(menu_dl, tex, wp, wmax, m.radius_md, g_menu_alpha);
-        menu_dl->ChannelsMerge();
+        s_pos = wanted;
+        state.repaint_requested = true;
+        if (ui_animations_enabled())
+            ui_anim_request();
     }
-    // Size-up intro: scale the finished popup geometry about its top-left.
-    // Done on the vertex data so hit-boxes and layout stay exactly as drawn at
-    // full size; the transform is only visible while the menu eases in.
+
+    // Size-up intro: scale finished popup geometry about its top-left.
     if (scale < 0.999f && menu_dl->VtxBuffer.Size > 0)
     {
         const ImVec2 anchor = ImGui::GetWindowPos();
@@ -1039,7 +1315,7 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
             verts[i].pos.y = anchor.y + (verts[i].pos.y - anchor.y) * scale;
         }
     }
-    ImGui::PopStyleVar(); // ImGuiStyleVar_Alpha
+    ImGui::PopStyleVar(); // Alpha
     ImGui::EndPopup();
     ImGui::PopStyleColor(6);
     ImGui::PopStyleVar(6);

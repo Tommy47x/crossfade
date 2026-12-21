@@ -152,6 +152,21 @@ void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, flo
             stroke_poly(dl, c, s, note, 3, false, col, t);
         }
         break;
+    case UiIcon::Folder:
+    {
+        // Folder silhouette with a raised tab: single closed outline with
+        // the same ±0.36 optical box and uniform stroke as the other icons.
+        const float pts[][2] = {
+            {-0.36f, -0.26f},
+            {-0.13f, -0.26f},
+            {-0.04f, -0.15f},
+            {0.36f, -0.15f},
+            {0.36f, 0.28f},
+            {-0.36f, 0.28f},
+        };
+        stroke_poly(dl, c, s, pts, 6, true, col, t);
+        break;
+    }
     case UiIcon::Download:
         stroke_line(dl, c, s, 0.0f, -0.36f, 0.0f, 0.12f, col, t);
         stroke_chevron_at(dl, c, s, 0.0f, 0.14f, 0.0f, -1.0f, 0.19f, col, t);
@@ -267,6 +282,34 @@ void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, flo
         stroke_line(dl, c, s, -0.30f, -0.28f, 0.30f, -0.28f, col, t);
         stroke_line(dl, c, s, 0.0f, 0.34f, 0.0f, -0.04f, col, t);
         stroke_chevron_at(dl, c, s, 0.0f, -0.06f, 0.0f, 1.0f, 0.17f, col, t);
+        break;
+    }
+    case UiIcon::Ban:
+        dl->AddCircle(c, s * 0.35f, col, 28, t);
+        stroke_line(dl, c, s, -0.245f, -0.245f, 0.245f, 0.245f, col, t);
+        break;
+    case UiIcon::Trash:
+        // Minimal bin: lid + handle + tapered body with two inset ribs.
+        stroke_line(dl, c, s, -0.34f, -0.24f, 0.34f, -0.24f, col, t);
+        stroke_line(dl, c, s, -0.12f, -0.24f, -0.12f, -0.34f, col, t);
+        stroke_line(dl, c, s, 0.12f, -0.24f, 0.12f, -0.34f, col, t);
+        stroke_line(dl, c, s, -0.12f, -0.34f, 0.12f, -0.34f, col, t);
+        {
+            const float body[][2] = {
+                {-0.25f, -0.15f}, {-0.19f, 0.34f}, {0.19f, 0.34f}, {0.25f, -0.15f},
+            };
+            stroke_poly(dl, c, s, body, 4, false, col, t);
+        }
+        stroke_line(dl, c, s, -0.075f, -0.03f, -0.075f, 0.20f, col, t);
+        stroke_line(dl, c, s, 0.075f, -0.03f, 0.075f, 0.20f, col, t);
+        break;
+    case UiIcon::Bookmark:
+    {
+        const float pts[][2] = {
+            {-0.24f, -0.34f}, {0.24f, -0.34f}, {0.24f, 0.36f},
+            {0.0f, 0.14f}, {-0.24f, 0.36f},
+        };
+        stroke_poly(dl, c, s, pts, 5, true, col, t);
         break;
     }
     case UiIcon::More:

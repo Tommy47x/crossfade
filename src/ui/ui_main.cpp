@@ -6,17 +6,25 @@
 #include "ui_icons.h"
 #include "ui_kbd.h"
 #include "ui_layout.h"
+#include "ui_notify.h"
 #include "ui_theme.h"
+#include "diagnostics.h"
+#include "paths.h"
 #include "mpvplayer.h"
 #include "video_surface.h"
 #include "ytdlp.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <filesystem>
+#include <random>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 static TrackListPtr source_for_tab(AppState &state)
@@ -798,6 +806,1245 @@ static void draw_guest_home_landing(AppState &state)
     }
 }
 
+
+// ----------------------------------------------------------------------
+// Downloads page
+// ----------------------------------------------------------------------
+namespace
+{
+struct DownloadFileMeta
+{
+    std::string path;
+    uintmax_t bytes = 0;
+    bool has_size = false;
+    long long mtime = 0;
+    bool has_mtime = false;
+    std::string format;
+};
+
+std::unordered_map<std::string, DownloadFileMeta> s_download_meta;
+uint64_t s_download_meta_sig = 0;
+bool s_download_meta_ready = false;
+
+uint64_t downloads_hash_mix(uint64_t h, const std::string &text)
+{
+    for (unsigned char c : text)
+    {
+        h ^= (uint64_t)c;
+        h *= 1099511628211ull;
+    }
+    h ^= 0xffu;
+    h *= 1099511628211ull;
+    return h;
+}
+
+uint64_t downloads_meta_signature(const std::vector<Track> &tracks)
+{
+    uint64_t h = 1469598103934665603ull;
+    h = downloads_hash_mix(h, std::to_string(tracks.size()));
+    for (const Track &t : tracks)
+    {
+        h = downloads_hash_mix(h, t.id);
+        h = downloads_hash_mix(h, t.url);
+        h = downloads_hash_mix(h, t.is_video ? "1" : "0");
+    }
+    return h;
+}
+
+std::string downloads_track_path(const Track &t)
+{
+    if (!t.url.empty())
+    {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(t.url, ec))
+            return t.url;
+    }
+    if (!t.id.empty())
+        return find_cached_audio_path(t.id);
+    return "";
+}
+
+void downloads_refresh_meta(const std::vector<Track> &tracks)
+{
+    const uint64_t sig = downloads_meta_signature(tracks);
+    if (s_download_meta_ready && sig == s_download_meta_sig)
+        return;
+    s_download_meta_ready = true;
+    s_download_meta_sig = sig;
+    s_download_meta.clear();
+    for (const Track &t : tracks)
+    {
+        DownloadFileMeta meta;
+        meta.path = downloads_track_path(t);
+        if (!meta.path.empty())
+        {
+            std::error_code ec;
+            const uintmax_t size = std::filesystem::file_size(meta.path, ec);
+            if (!ec)
+            {
+                meta.bytes = size;
+                meta.has_size = true;
+            }
+            ec.clear();
+            const auto mt = std::filesystem::last_write_time(meta.path, ec);
+            if (!ec)
+            {
+                meta.mtime = (long long)std::chrono::duration_cast<std::chrono::seconds>(
+                                 mt.time_since_epoch())
+                                 .count();
+                meta.has_mtime = true;
+            }
+            const size_t slash = meta.path.find_last_of("/\\");
+            const size_t dot = meta.path.find_last_of('.');
+            if (dot != std::string::npos &&
+                (slash == std::string::npos || dot > slash))
+            {
+                meta.format = meta.path.substr(dot + 1);
+                for (char &c : meta.format)
+                    c = (char)std::toupper((unsigned char)c);
+            }
+        }
+        s_download_meta[t.id] = std::move(meta);
+    }
+}
+
+float downloads_pill_width(const char *label, float height, const UiMetrics &m)
+{
+    const float text_w =
+        (label && label[0])
+            ? g_ui_fonts.medium->CalcTextSizeA(16.0f * m.text_scale, FLT_MAX, 0.0f, label).x
+            : 0.0f;
+    return 15.0f * m.layout_scale +
+           (text_w > 0.0f ? 8.0f * m.layout_scale + text_w : 0.0f) +
+           height * 0.9f;
+}
+
+std::string downloads_fmt_total(int secs)
+{
+    if (secs <= 0)
+        return {};
+    const int h = secs / 3600;
+    const int m = (secs / 60) % 60;
+    const int s = secs % 60;
+    char buf[32];
+    if (h > 0)
+    {
+        if (m > 0)
+            std::snprintf(buf, sizeof(buf), "%dh %dm", h, m);
+        else
+            std::snprintf(buf, sizeof(buf), "%dh", h);
+    }
+    else if (m > 0)
+        std::snprintf(buf, sizeof(buf), "%dm", m);
+    else
+        std::snprintf(buf, sizeof(buf), "%ds", s);
+    return buf;
+}
+
+std::string downloads_fmt_size(uintmax_t bytes)
+{
+    char buf[40];
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL)
+        std::snprintf(buf, sizeof(buf), "%.1f GB", (double)bytes / 1073741824.0);
+    else if (bytes >= 100ULL * 1024ULL * 1024ULL)
+        std::snprintf(buf, sizeof(buf), "%.0f MB", (double)bytes / 1048576.0);
+    else if (bytes >= 1024ULL * 1024ULL)
+        std::snprintf(buf, sizeof(buf), "%.1f MB", (double)bytes / 1048576.0);
+    else if (bytes >= 1024ULL)
+        std::snprintf(buf, sizeof(buf), "%.1f KB", (double)bytes / 1024.0);
+    else
+        std::snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)bytes);
+    return buf;
+}
+
+bool downloads_matches(const Track &t, const std::string &q_lower)
+{
+    if (q_lower.empty())
+        return true;
+    auto contains = [&](const std::string &text) {
+        return lower_copy(text).find(q_lower) != std::string::npos;
+    };
+    return contains(t.title) || contains(t.artist) || contains(t.album) ||
+           lower_copy(t.id).find(q_lower) != std::string::npos;
+}
+
+struct DownloadsLayout
+{
+    bool show_size = false;
+    float full_w = 0.0f;
+    float row_pad_x = 0.0f;
+    float rank_w = 0.0f;
+    float index_x = 0.0f;
+    float art = 0.0f;
+    float art_x = 0.0f;
+    float text_gap = 0.0f;
+    float text_x = 0.0f;
+    float text_w = 1.0f;
+    float title_base = 0.0f;
+    float meta_base = 0.0f;
+    float title_line = 0.0f;
+    float meta_line = 0.0f;
+    float inner_gap = 0.0f;
+    float row_h = 0.0f;
+    float pitch = 0.0f;
+    float more_w = 0.0f;
+    float more_x = 0.0f;
+    float plays_w = 0.0f;
+    float plays_right = 0.0f;
+    float size_w = 0.0f;
+    float size_right = 0.0f;
+    float size_x = 0.0f;
+    float time_w = 0.0f;
+    float time_x = 0.0f;
+    float time_right = 0.0f;
+    float action_btn = 0.0f;
+    float action_gap = 0.0f;
+    float actions_w = 0.0f;
+    float actions_left = 0.0f;
+    float actions_right = 0.0f;
+};
+
+DownloadsLayout compute_downloads_layout(float full_w, bool show_size, const UiMetrics &m)
+{
+    DownloadsLayout q;
+    q.show_size = show_size;
+    q.full_w = std::max(1.0f, full_w);
+    q.row_pad_x = 10.0f * m.layout_scale;
+    q.rank_w = 30.0f * m.layout_scale;
+    q.index_x = q.row_pad_x + q.rank_w * 0.5f;
+    q.art = ui_elem("list_thumb", 44.0f);
+    q.art_x = q.row_pad_x + q.rank_w;
+    q.text_gap = m.space_3;
+    q.text_x = q.art_x + q.art + q.text_gap;
+    q.title_base = 22.0f * ui_elem_mult("list_title");
+    q.meta_base = 16.5f * ui_elem_mult("list_meta");
+    q.title_line = q.title_base * m.text_scale * 1.22f;
+    q.meta_line = q.meta_base * m.text_scale * 1.24f;
+    q.inner_gap = m.space_1;
+    const float pad_y = ui_elem("list_row", 7.0f);
+    q.row_h = std::max(q.art, q.title_line + q.inner_gap + q.meta_line) + pad_y * 2.0f;
+    q.pitch = q.row_h + m.row_gap;
+    q.more_w = 32.0f * m.layout_scale;
+    q.more_x = q.full_w - q.row_pad_x - q.more_w;
+    q.time_w = 56.0f * m.layout_scale;
+    q.time_right = q.more_x - m.space_2;
+    q.time_x = q.time_right - q.time_w;
+    q.size_w = show_size ? 72.0f * m.layout_scale : 0.0f;
+    q.size_right = show_size ? q.time_x - m.space_3 : q.time_x;
+    q.size_x = q.size_right - q.size_w;
+    q.plays_w = 54.0f * m.layout_scale;
+    q.plays_right = show_size ? q.size_x - m.space_3 : q.time_x - m.space_3;
+    q.action_btn = 30.0f * m.layout_scale;
+    q.action_gap = 2.0f * m.layout_scale;
+    q.actions_w = q.action_btn * 3.0f + q.action_gap * 2.0f;
+    q.actions_right = q.time_x - m.space_3;
+    q.actions_left = q.actions_right - q.actions_w;
+    const float plays_x = q.plays_right - q.plays_w;
+    const float reserve_left = std::min(plays_x, q.actions_left);
+    q.text_w = std::max(1.0f, reserve_left - m.space_3 - q.text_x);
+    return q;
+}
+
+void draw_downloads_column_labels(float avail, const DownloadsLayout &ql,
+                                  const UiMetrics &m)
+{
+    const float h = 18.0f * m.layout_scale;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const float fs = 12.0f * m.text_scale;
+    ImFont *font = g_ui_fonts.medium;
+    const ImU32 col = ui_with_alpha(ui_text_dim_u32(), 0.95f);
+    auto label_left = [&](const char *text, float x) {
+        const ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text);
+        dl->AddText(font, fs, ImVec2(origin.x + x, origin.y + (h - sz.y) * 0.5f),
+                    col, text);
+    };
+    auto label_right = [&](const char *text, float x) {
+        const ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text);
+        dl->AddText(font, fs, ImVec2(origin.x + x - sz.x, origin.y + (h - sz.y) * 0.5f),
+                    col, text);
+    };
+    {
+        const char *text = "#";
+        const ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text);
+        dl->AddText(font, fs,
+                    ImVec2(origin.x + ql.index_x - sz.x * 0.5f,
+                           origin.y + (h - sz.y) * 0.5f),
+                    col, text);
+    }
+    label_left("TRACK", ql.text_x);
+    label_right("PLAYS", ql.plays_right);
+    if (ql.show_size)
+        label_right("SIZE", ql.size_right);
+    label_right("TIME", ql.time_right);
+    ImGui::Dummy(ImVec2(avail, h + m.space_1));
+}
+
+void draw_downloads_empty_state(const char *title, const char *hint)
+{
+    const UiMetrics &m = ui_m();
+    const float avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float box_h = std::clamp(ImGui::GetContentRegionAvail().y,
+                                   190.0f * m.layout_scale,
+                                   300.0f * m.layout_scale);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(avail, box_h));
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const ImVec2 centre(origin.x + avail * 0.5f, origin.y + box_h * 0.34f);
+    const float badge_r = 30.0f * m.layout_scale;
+    const bool light = ui_theme_is_light();
+    dl->AddCircleFilled(centre, badge_r,
+                        ui_overlay_u32(light ? 0.045f : 0.040f), 40);
+    dl->AddCircleFilled(centre, badge_r, ui_accent_u32(0.045f), 40);
+    dl->AddCircle(centre, badge_r, ui_with_alpha(ui_border_u32(), 0.72f), 40, 1.0f);
+    ui_draw_icon(dl, UiIcon::Download, centre, 26.0f * m.layout_scale,
+                 ui_with_alpha(ui_text_muted_u32(), 0.95f), 1.5f);
+
+    const float title_fs = 20.0f * m.text_scale;
+    const ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(title_fs, FLT_MAX, 0.0f, title);
+    const float title_y = centre.y + badge_r + m.space_3;
+    dl->AddText(g_ui_fonts.medium, title_fs,
+                ImVec2(centre.x - ts.x * 0.5f, title_y),
+                ui_with_alpha(ui_text_dim_u32(), 0.98f), title);
+
+    const float hint_fs = 16.0f * m.text_scale;
+    const std::string hint_draw =
+        ui_ellipsize(g_ui_fonts.body, 16.0f, hint, std::max(40.0f, avail - m.space_4 * 2.0f));
+    const ImVec2 hs = g_ui_fonts.body->CalcTextSizeA(hint_fs, FLT_MAX, 0.0f, hint_draw.c_str());
+    dl->AddText(g_ui_fonts.body, hint_fs,
+                ImVec2(centre.x - hs.x * 0.5f, title_y + ts.y + m.space_1),
+                ui_text_muted_u32(), hint_draw.c_str());
+}
+} // namespace
+
+static void draw_downloads_page(AppState &state)
+{
+    const UiMetrics &m = ui_m();
+    downloads_refresh_meta(state.downloaded_tracks);
+
+    if (state.selection_context != "downloads")
+    {
+        state.selected_track_ids.clear();
+        state.selection_anchor.clear();
+        state.selection_context = "downloads";
+    }
+
+    static char s_downloads_filter[128] = "";
+    static std::string s_filter_applied;
+    const std::string filter_now(s_downloads_filter);
+    if (filter_now != s_filter_applied)
+    {
+        s_filter_applied = filter_now;
+        ui_scroll_to_top();
+    }
+
+    std::string filter_lower = filter_now;
+    while (!filter_lower.empty() &&
+           std::isspace((unsigned char)filter_lower.front()))
+        filter_lower.erase(filter_lower.begin());
+    while (!filter_lower.empty() &&
+           std::isspace((unsigned char)filter_lower.back()))
+        filter_lower.pop_back();
+    filter_lower = lower_copy(filter_lower);
+
+    std::vector<Track> work;
+    if (is_local_search_list(state))
+        work = state.local_search_results;
+    else
+        work = state.downloaded_tracks;
+    if (!filter_lower.empty())
+        work.erase(std::remove_if(work.begin(), work.end(),
+                                  [&](const Track &t) {
+                                      return !downloads_matches(t, filter_lower);
+                                  }),
+                   work.end());
+
+    const int sort_mode = std::clamp(state.downloads_sort, 0, 4);
+    static const char *const kSortItems[5] = {
+        "Recently downloaded", "Title", "Artist", "Size", "Plays"};
+    static const UiIcon kSortIcons[5] = {
+        UiIcon::History, UiIcon::Lyrics, UiIcon::Artist, UiIcon::Download,
+        UiIcon::Stats};
+    const DownloadFileMeta kEmptyMeta;
+    auto meta_of = [&](const Track &t) -> const DownloadFileMeta & {
+        auto it = s_download_meta.find(t.id);
+        return it == s_download_meta.end() ? kEmptyMeta : it->second;
+    };
+    switch (sort_mode)
+    {
+    case 0:
+        std::stable_sort(work.begin(), work.end(), [&](const Track &a, const Track &b) {
+            const DownloadFileMeta &ma = meta_of(a);
+            const DownloadFileMeta &mb = meta_of(b);
+            if (ma.has_mtime != mb.has_mtime)
+                return ma.has_mtime;
+            if (ma.has_mtime && ma.mtime != mb.mtime)
+                return ma.mtime > mb.mtime;
+            return false;
+        });
+        break;
+    case 1:
+        std::stable_sort(work.begin(), work.end(), [](const Track &a, const Track &b) {
+            return lower_copy(a.title) < lower_copy(b.title);
+        });
+        break;
+    case 2:
+        std::stable_sort(work.begin(), work.end(), [](const Track &a, const Track &b) {
+            const std::string aa = lower_copy(a.artist) + "\x1f" + lower_copy(a.title);
+            const std::string bb = lower_copy(b.artist) + "\x1f" + lower_copy(b.title);
+            return aa < bb;
+        });
+        break;
+    case 3:
+        std::stable_sort(work.begin(), work.end(), [&](const Track &a, const Track &b) {
+            const DownloadFileMeta &ma = meta_of(a);
+            const DownloadFileMeta &mb = meta_of(b);
+            if (ma.has_size != mb.has_size)
+                return ma.has_size;
+            if (ma.bytes != mb.bytes)
+                return ma.bytes > mb.bytes;
+            return false;
+        });
+        break;
+    case 4:
+        std::stable_sort(work.begin(), work.end(), [&](const Track &a, const Track &b) {
+            return play_count_for(state, a.id) > play_count_for(state, b.id);
+        });
+        break;
+    default:
+        break;
+    }
+
+    const int count = (int)work.size();
+    const float avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+
+    if (state.downloaded_tracks.empty())
+    {
+        ImGui::Dummy(ImVec2(0.0f, m.space_4));
+        draw_downloads_empty_state("No offline tracks yet",
+                                   "Right-click a track and choose Download to keep it offline.");
+        ui_draw_scroll_edge_fades(0.0f);
+        return;
+    }
+
+    bool any_size = false;
+    for (const Track &t : state.downloaded_tracks)
+    {
+        if (meta_of(t).has_size)
+        {
+            any_size = true;
+            break;
+        }
+    }
+    const DownloadsLayout ql = compute_downloads_layout(avail, any_size, m);
+
+    // ---- Summary stats + actions bar (matches Up Next) ----
+    {
+        const int total_sec = ui_tracks_duration(work);
+        uintmax_t total_bytes = 0;
+        bool have_bytes = false;
+        for (const Track &t : work)
+        {
+            const DownloadFileMeta &meta = meta_of(t);
+            if (meta.has_size)
+            {
+                total_bytes += meta.bytes;
+                have_bytes = true;
+            }
+        }
+        std::string meta_txt =
+            std::to_string(count) + (count == 1 ? " track" : " tracks");
+        const std::string dur_txt = downloads_fmt_total(total_sec);
+        if (!dur_txt.empty())
+            meta_txt += "  \xC2\xB7  " + dur_txt;
+        if (have_bytes)
+            meta_txt += "  \xC2\xB7  " + downloads_fmt_size(total_bytes);
+
+        const float pill_h = 32.0f * m.layout_scale;
+        const float gap = m.space_2;
+        const float w_play = downloads_pill_width("Play", pill_h, m);
+        const float w_shuffle = downloads_pill_width("Shuffle", pill_h, m);
+        const float w_folder = downloads_pill_width("Open folder", pill_h, m);
+        const float aw = w_play + gap + w_shuffle + gap + w_folder;
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const float meta_fs = 15.0f * m.text_scale;
+        const float max_meta_w = std::max(40.0f, avail - aw - m.space_4);
+        const std::string meta_draw =
+            ui_ellipsize(g_ui_fonts.body, 15.0f, meta_txt, max_meta_w);
+        const ImVec2 meta_sz = g_ui_fonts.body->CalcTextSizeA(
+            meta_fs, FLT_MAX, 0.0f, meta_draw.c_str());
+        dl->AddText(g_ui_fonts.body, meta_fs,
+                    ImVec2(origin.x, origin.y + (pill_h - meta_sz.y) * 0.5f),
+                    ui_with_alpha(ui_text_dim_u32(), 0.90f), meta_draw.c_str());
+
+        float ax = origin.x + avail - aw;
+        bool play_clicked = false;
+        bool shuffle_clicked = false;
+        bool folder_clicked = false;
+        if (ui_pill_button("downloads_play", "Play", UiIcon::Play,
+                           ImVec2(ax, origin.y), ImVec2(w_play, pill_h), true, 1.0f,
+                           !work.empty()))
+            play_clicked = true;
+        ax += w_play + gap;
+        if (ui_pill_button("downloads_shuffle", "Shuffle", UiIcon::Shuffle,
+                           ImVec2(ax, origin.y), ImVec2(w_shuffle, pill_h), false, 1.0f,
+                           work.size() > 1))
+            shuffle_clicked = true;
+        ax += w_shuffle + gap;
+        if (ui_pill_button("downloads_open_folder", "Open folder", UiIcon::Folder,
+                           ImVec2(ax, origin.y), ImVec2(w_folder, pill_h), false, 1.0f,
+                           true))
+            folder_clicked = true;
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + pill_h));
+        ImGui::Dummy(ImVec2(avail, m.space_2));
+
+        if (play_clicked && !work.empty())
+            ui_play_track(state, work.front(), 0);
+        if (shuffle_clicked && work.size() > 1)
+        {
+            static std::mt19937 rng((unsigned)std::chrono::steady_clock::now()
+                                        .time_since_epoch()
+                                        .count());
+            const int pick = (int)(rng() % work.size());
+            ui_play_track(state, work[(size_t)pick], pick);
+        }
+        if (folder_clicked)
+        {
+            const std::string dir = p100_config_path("audio_cache");
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            diagnostics::open_folder(dir);
+        }
+    }
+
+    // ---- Compact local filter + sort control ----
+    {
+        const float field_h = 32.0f * m.layout_scale;
+        const ImVec2 row_origin = ImGui::GetCursorScreenPos();
+        std::string sort_label = std::string("Sort: ") + kSortItems[sort_mode];
+        float sort_w = 0.0f;
+        for (int i = 0; i < 5; ++i)
+        {
+            const std::string candidate = std::string("Sort: ") + kSortItems[i];
+            sort_w = std::max(sort_w, downloads_pill_width(candidate.c_str(), field_h, m));
+        }
+        const float filter_w =
+            std::max(120.0f * m.layout_scale,
+                     std::min(340.0f * m.layout_scale, avail - sort_w - m.space_2));
+        const float sort_x = row_origin.x + avail - sort_w;
+
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                            ImVec2(m.space_3, std::max(2.0f,
+                                                       (field_h - ImGui::GetFontSize()) * 0.5f)));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, m.radius_sm);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ui_c().frame_bg);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui_c().frame_bg_hovered);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui_c().frame_bg_active);
+        ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+        ImGui::PushStyleColor(ImGuiCol_Text, ui_c().text);
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, ui_c().text_muted);
+        ImGui::SetNextItemWidth(filter_w);
+        const bool filter_edited = ImGui::InputTextWithHint(
+            "##downloads_filter", "Filter downloads\xE2\x80\xA6", s_downloads_filter,
+            sizeof(s_downloads_filter));
+        ImGui::PopStyleColor(6);
+        ImGui::PopStyleVar(2);
+        if (filter_edited)
+        {
+            s_filter_applied = std::string(s_downloads_filter);
+            ui_scroll_to_top();
+            state.repaint_requested = true;
+        }
+
+        if (ui_pill_button("downloads_sort_btn", sort_label.c_str(),
+                           UiIcon::ChevronDown, ImVec2(sort_x, row_origin.y),
+                           ImVec2(sort_w, field_h), false, 1.0f, true))
+            ImGui::OpenPopup("##downloads_sort_popup");
+
+        ImGui::SetNextWindowPos(
+            ImVec2(sort_x, row_origin.y + field_h + m.space_1));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(220.0f * m.layout_scale, 0.0f),
+                                            ImVec2(340.0f * m.layout_scale, FLT_MAX));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(m.space_2, m.space_2));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ui_popup_bg());
+        ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+        if (ImGui::BeginPopup("##downloads_sort_popup"))
+        {
+            int chosen = -1;
+            for (int i = 0; i < 5; ++i)
+            {
+                if (ui_menu_row(kSortItems[i], kSortIcons[i], false, false,
+                                i == sort_mode))
+                    chosen = i;
+            }
+            if (chosen >= 0 && chosen != sort_mode)
+            {
+                state.downloads_sort = chosen;
+                ui_scroll_to_top();
+                state.repaint_requested = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(3);
+
+        ImGui::SetCursorScreenPos(ImVec2(row_origin.x, row_origin.y + field_h));
+        ImGui::Dummy(ImVec2(avail, m.space_2));
+    }
+
+    std::vector<std::string> pending_deletes;
+    ui_selection_bar(state, work, "downloads", true, true, -1, &pending_deletes);
+
+    const bool fade_enabled = state.settings.edge_fade_height > 0.5f;
+    const float fade_base =
+        fade_enabled
+            ? std::clamp(ql.row_h * 0.72f / std::max(0.001f, m.layout_scale),
+                         32.0f, 40.0f)
+            : 0.0f;
+    const float fade_px = ui_px(fade_base);
+
+    if (work.empty())
+    {
+        const bool filtered = !filter_lower.empty() || is_local_search_list(state);
+        draw_downloads_empty_state(
+            filtered ? "No downloads match your filter" : "No offline tracks yet",
+            filtered ? "Try a different title, artist, or album, or clear the filter."
+                     : "Right-click a track and choose Download to keep it offline.");
+        ImGui::Dummy(ImVec2(0.0f, m.space_4));
+        ui_draw_scroll_edge_fades(fade_base);
+        return;
+    }
+
+    draw_downloads_column_labels(avail, ql, m);
+
+    const double reveal_start = ui_anim_track_list_reveal(
+        "downloads", work, (uint64_t)(uintptr_t)&state.downloaded_tracks);
+    const float start_y = ImGui::GetCursorPosY();
+    auto kbd_list = ui_kbd::list_begin("downloads", count, ql.pitch, 1);
+    ImGuiListClipper clipper;
+    clipper.Begin(count, ql.pitch);
+    ui_kbd::list_include(clipper);
+
+    bool request_delete_popup = false;
+    static std::string s_confirm_delete_id;
+    static std::string s_confirm_delete_title;
+
+    while (clipper.Step())
+    {
+        ImGui::SetCursorPosY(start_y + clipper.DisplayStart * ql.pitch);
+        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+        {
+            const Track &track = work[(size_t)i];
+            const ImVec2 row_origin = ImGui::GetCursorScreenPos();
+            const float row_x = row_origin.x;
+            const float row_y = row_origin.y;
+
+            float appear = 1.0f;
+            if (ui_animations_enabled() && reveal_start > 0.0)
+            {
+                const float dur = std::max(0.001f, ui_anim_duration(0.22f));
+                const int stag = std::max(0, i - clipper.DisplayStart);
+                const float delay = ui_anim_delay(0.018f * (float)std::min(stag, 16));
+                const float t = std::clamp(
+                    (float)((ImGui::GetTime() - reveal_start - delay) / dur),
+                    0.0f, 1.0f);
+                appear = ui_anim_ease_out(t);
+                if (t < 1.0f)
+                    ui_anim_request();
+            }
+            const float slide = (1.0f - appear) * ui_anim_offset(ui_px(6.0f));
+            const float draw_y = row_y + slide;
+
+            const ImVec2 amin(row_x + ql.art_x,
+                              draw_y + (ql.row_h - ql.art) * 0.5f);
+            const ImVec2 amax(amin.x + ql.art, amin.y + ql.art);
+            const float text_x = row_x + ql.text_x;
+            const float more_x = row_x + ql.more_x;
+            const float more_y = draw_y + (ql.row_h - ql.more_w) * 0.5f;
+            const float action_y = draw_y + (ql.row_h - ql.action_btn) * 0.5f;
+            const float actions_left_x = row_x + ql.actions_left;
+            const float actions_right_x = actions_left_x + ql.actions_w;
+
+            ui_kbd::SuspendItems suspend_items;
+            ImGui::PushID(i);
+            const ImVec2 row_min(row_x, draw_y);
+            const ImVec2 row_max(row_x + ql.full_w, draw_y + ql.row_h);
+            ui_kbd::hint_row(i, row_min, row_max);
+
+            ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
+            ImGui::SetNextItemAllowOverlap();
+            ImGui::InvisibleButton("##download_row", ImVec2(ql.full_w, ql.row_h),
+                                   ImGuiButtonFlags_MouseButtonLeft |
+                                       ImGuiButtonFlags_MouseButtonRight);
+            const ImGuiID row_id = ImGui::GetItemID();
+            const bool row_hovered = ImGui::IsItemHovered();
+            const bool row_left_raw = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+            const bool row_right_raw = ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+            const bool row_double_raw =
+                ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+
+            ImGui::SetCursorScreenPos(ImVec2(more_x, more_y));
+            ImGui::PushID(900);
+            ImGui::InvisibleButton("##downloads_more", ImVec2(ql.more_w, ql.more_w));
+            const bool more_hov = ImGui::IsItemHovered();
+            const bool more_clicked = ImGui::IsItemClicked();
+            ImGui::PopID();
+            if (more_hov)
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("More");
+            }
+
+            const ImGuiIO &io = ImGui::GetIO();
+            const ImVec2 mouse = io.MousePos;
+            const bool window_hovered = ImGui::IsWindowHovered();
+            const bool actions_area_hovered =
+                window_hovered && mouse.x >= actions_left_x &&
+                mouse.x <= actions_right_x && mouse.y >= action_y &&
+                mouse.y <= action_y + ql.action_btn;
+            const bool hovered = row_hovered || actions_area_hovered || more_hov;
+            const bool keyboard_focused = ui_kbd::row_focused(i);
+            const float hover_t =
+                ui_pill_hover_value(row_id, hovered || keyboard_focused);
+            const float vis_hover = hover_t * appear;
+
+            if ((hovered || keyboard_focused) && !track.id.empty())
+            {
+                if (state.hovered_track_id != track.id)
+                {
+                    state.hovered_track_id = track.id;
+                    state.hovered_track_since = ImGui::GetTime();
+                }
+                state.hovered_track_frame = ImGui::GetFrameCount();
+            }
+            else if (!hovered && !keyboard_focused &&
+                     state.hovered_track_id == track.id)
+            {
+                state.hovered_track_id.clear();
+            }
+
+            bool action_created = false;
+            bool action_hov[3] = {false, false, false};
+            int action_clicked = -1;
+            if (vis_hover > 0.005f || actions_area_hovered)
+            {
+                action_created = true;
+                for (int a = 0; a < 3; ++a)
+                {
+                    ImGui::SetCursorScreenPos(
+                        ImVec2(actions_left_x +
+                                   (float)a * (ql.action_btn + ql.action_gap),
+                               action_y));
+                    ImGui::PushID(100 + a);
+                    ImGui::InvisibleButton("##download_action",
+                                           ImVec2(ql.action_btn, ql.action_btn));
+                    action_hov[a] = ImGui::IsItemHovered();
+                    if (ImGui::IsItemClicked())
+                        action_clicked = a;
+                    ImGui::PopID();
+                    if (action_hov[a])
+                    {
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        if (a == 0)
+                            ImGui::SetTooltip(is_track_liked(state, track.id)
+                                                  ? "Unlike"
+                                                  : "Like");
+                        else if (a == 1)
+                            ImGui::SetTooltip("Play next");
+                        else
+                            ImGui::SetTooltip("Add to queue");
+                    }
+                }
+            }
+
+            bool widget_click_captured = more_clicked || action_clicked >= 0;
+            const bool art_clicked =
+                row_left_raw && mouse.x >= amin.x && mouse.x <= amax.x &&
+                mouse.y >= amin.y && mouse.y <= amax.y;
+           const bool current = !state.current_track_id.empty() &&
+                                 track.id == state.current_track_id;
+            if (art_clicked && !widget_click_captured)
+            {
+                widget_click_captured = true;
+                if (current)
+                {
+                    if (state.playing.load())
+                        state.user_pause_requested = true;
+                    else
+                        state.user_play_requested = true;
+                    state.repaint_requested = true;
+                }
+                else
+                    ui_play_track(state, track, i);
+            }
+
+            if (action_clicked == 0)
+                toggle_like(state, track);
+            else if (action_clicked == 1)
+            {
+                if (queue_add_next(state, track))
+                    ui_notify(UiNotifyType::Success, "Play next",
+                              track.title.empty()
+                                  ? "Added to the queue."
+                                  : track.title + " will play next.",
+                              3.0f);
+                else
+                    ui_notify(UiNotifyType::Info, "Already in queue",
+                              track.title.empty()
+                                  ? "This song is already in the queue."
+                                  : track.title + " is already in the queue.",
+                              3.0f);
+            }
+            else if (action_clicked == 2)
+            {
+                if (queue_add_end(state, track))
+                    ui_notify(UiNotifyType::Success, "Added to queue",
+                              track.title.empty()
+                                  ? "Added to the queue."
+                                  : track.title + " added to the queue.",
+                              3.0f);
+                else
+                    ui_notify(UiNotifyType::Info, "Already in queue",
+                              track.title.empty()
+                                  ? "This song is already in the queue."
+                                  : track.title + " is already in the queue.",
+                              3.0f);
+            }
+
+            if (row_left_raw && !widget_click_captured)
+                ui_kbd::row_clicked(i);
+
+            const bool plain_click = row_left_raw && !widget_click_captured;
+            if (plain_click)
+            {
+                const bool ctrl = io.KeyCtrl;
+                const bool shift = io.KeyShift;
+                if (ctrl)
+                {
+                    if (state.selected_track_ids.count(track.id))
+                        state.selected_track_ids.erase(track.id);
+                    else
+                        state.selected_track_ids.insert(track.id);
+                    state.selection_anchor = track.id;
+                }
+                else if (shift && !state.selection_anchor.empty())
+                {
+                    int anchor_idx = -1;
+                    for (int j = 0; j < count; ++j)
+                        if (work[(size_t)j].id == state.selection_anchor)
+                        {
+                            anchor_idx = j;
+                            break;
+                        }
+                    if (anchor_idx >= 0)
+                    {
+                        const int lo = std::min(anchor_idx, i);
+                        const int hi = std::max(anchor_idx, i);
+                        for (int j = lo; j <= hi; ++j)
+                            state.selected_track_ids.insert(work[(size_t)j].id);
+                    }
+                    else
+                    {
+                        state.selected_track_ids.insert(track.id);
+                        state.selection_anchor = track.id;
+                    }
+                }
+                else
+                {
+                    state.selected_track_ids.clear();
+                    state.selection_anchor.clear();
+                }
+                if (state.settings.single_click_play && !ctrl && !shift &&
+                    !art_clicked)
+                    ui_play_track(state, track, i);
+            }
+
+            const bool row_activated = ui_kbd::row_activated(i);
+            const bool touch_play =
+                plain_click && ui_touch_tap_recent() && !art_clicked;
+            const bool dbl_play = row_double_raw && hovered && !widget_click_captured &&
+                                  !art_clicked && !state.settings.single_click_play;
+            const bool kb_play = row_activated && !widget_click_captured;
+            if (action_clicked < 0 && (touch_play || dbl_play || kb_play))
+                ui_play_track(state, track, i);
+
+            const ui_kbd::Action nav_action = ui_kbd::row_action(i);
+            if (nav_action != ui_kbd::Action::None)
+            {
+                switch (nav_action)
+                {
+                case ui_kbd::Action::Like:
+                    toggle_like(state, track);
+                    break;
+                case ui_kbd::Action::Queue:
+                    queue_add_end(state, track);
+                    break;
+                case ui_kbd::Action::Delete:
+                    s_confirm_delete_id = track.id;
+                    s_confirm_delete_title = track.title;
+                    request_delete_popup = true;
+                    break;
+                default:
+                    break;
+                }
+            }
+
+            const bool open_menu =
+                more_clicked ||
+                (row_right_raw && hovered && !actions_area_hovered && !more_hov) ||
+                ui_kbd::row_menu_requested(i);
+            if (open_menu)
+                ImGui::OpenPopup("TrackContextMenu");
+
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            if (keyboard_focused)
+                ui_kbd::draw_ring(row_min, row_max, m.radius_sm);
+            const bool selected = state.selected_track_ids.count(track.id) > 0;
+            const bool visual_range = ui_kbd::row_in_visual_range(i);
+            if (visual_range && !state.selection_context.empty() && !track.id.empty())
+                state.selected_track_ids.insert(track.id);
+            if (current)
+                dl->AddRectFilled(row_min, row_max,
+                                  ui_accent_u32((0.080f + 0.020f * vis_hover) * appear),
+                                  m.radius_sm);
+            else if (selected || visual_range)
+                dl->AddRectFilled(row_min, row_max,
+                                  ui_accent_u32(0.060f * appear), m.radius_sm);
+            else if (vis_hover > 0.001f)
+                dl->AddRectFilled(row_min, row_max,
+                                  ui_accent_u32(0.070f * vis_hover * appear),
+                                  m.radius_sm);
+
+            // Index / active-track equalizer.
+            if (current)
+            {
+                const bool playing = state.playing.load();
+                const bool eq_anim = playing && ui_animations_enabled();
+                const float eq_h = 12.0f * m.layout_scale;
+                const float bar_w = std::max(2.0f * m.layout_scale,
+                                             2.2f * m.layout_scale);
+                const float bar_gap = 2.0f * m.layout_scale;
+                const float total_w = bar_w * 3.0f + bar_gap * 2.0f;
+                const float base_x = row_x + ql.index_x - total_w * 0.5f;
+                const float base_y = draw_y + ql.row_h * 0.5f + eq_h * 0.5f;
+                const float t_eq = eq_anim ? (float)ImGui::GetTime() : 0.0f;
+                const float speeds[3] = {5.4f, 7.1f, 6.2f};
+                const float phases[3] = {0.0f, 1.9f, 3.7f};
+                for (int b = 0; b < 3; ++b)
+                {
+                    const float h01 = eq_anim
+                                          ? 0.28f + 0.72f * (0.5f + 0.5f * std::sin(
+                                                                 t_eq * speeds[b] + phases[b]))
+                                          : 0.36f;
+                    const float bh = eq_h * h01;
+                    const float bx = base_x + (float)b * (bar_w + bar_gap);
+                    dl->AddRectFilled(
+                        ImVec2(bx, base_y - bh), ImVec2(bx + bar_w, base_y),
+                        ui_with_alpha(ui_accent_u32(eq_anim ? 0.95f : 0.46f),
+                                      appear),
+                        bar_w * 0.5f);
+                }
+                if (eq_anim)
+                    ui_anim_request();
+            }
+            else
+            {
+                const std::string idx = std::to_string(i + 1);
+                const float idx_fs = 14.5f * m.text_scale;
+                const ImVec2 isz = g_ui_fonts.medium->CalcTextSizeA(
+                    idx_fs, FLT_MAX, 0.0f, idx.c_str());
+                dl->AddText(g_ui_fonts.medium, idx_fs,
+                            ImVec2(row_x + ql.index_x - isz.x * 0.5f,
+                                   draw_y + (ql.row_h - isz.y) * 0.5f),
+                            ui_with_alpha(ui_text_muted_u32(), appear * 0.92f),
+                            idx.c_str());
+            }
+
+            std::string thumb = track.thumbnail_url;
+            if (thumb.empty() && !track.id.empty() &&
+                track.id.rfind("local:", 0) != 0)
+                thumb = "https://img.youtube.com/vi/" + track.id + "/hqdefault.jpg";
+            ui_draw_cover(dl, thumb, amin, amax, m.radius_sm, appear, UiIcon::Album,
+                          "downloads_row", false, false);
+            if (vis_hover > 0.001f)
+            {
+                dl->AddRectFilled(amin, amax,
+                                  IM_COL32(0, 0, 0, (int)(112.0f * vis_hover)),
+                                  m.radius_sm);
+                const ImVec2 pc((amin.x + amax.x) * 0.5f, (amin.y + amax.y) * 0.5f);
+                const float badge_r = ql.art * 0.28f;
+                dl->AddCircleFilled(pc, badge_r,
+                                    ui_accent_u32(0.95f * vis_hover), 24);
+                const float icon_s = ql.art * 0.26f;
+                const bool show_pause = current && state.playing.load();
+                ui_draw_icon(dl, show_pause ? UiIcon::Pause : UiIcon::Play,
+                             ImVec2(pc.x + (show_pause ? 0.0f : 1.0f * m.layout_scale),
+                                    pc.y),
+                             icon_s,
+                             ui_with_alpha(ui_col(ui_c().on_accent), vis_hover),
+                             std::clamp(icon_s * 0.096f, 1.3f, 2.0f));
+            }
+
+            std::string title_str =
+                track.title.empty() ? "Unknown Title" : track.title;
+            std::string artist_str =
+                track.artist.empty() ? "Unknown Artist" : track.artist;
+            if (track.is_video)
+                artist_str = "Video  \xC2\xB7  " + artist_str;
+            const bool unknown_artist = track.artist.empty() ||
+                                        track.artist == "Unknown" ||
+                                        track.artist == "Unknown Artist";
+            const std::string title_draw = ui_ellipsize(
+                g_ui_fonts.medium, ql.title_base, title_str, ql.text_w);
+            const std::string artist_draw = ui_ellipsize(
+                g_ui_fonts.body, ql.meta_base, artist_str, ql.text_w);
+            const float title_fs = ql.title_base * m.text_scale;
+            const float meta_fs = ql.meta_base * m.text_scale;
+            const float block_h = ql.title_line + ql.inner_gap + ql.meta_line;
+            const float ty = draw_y + (ql.row_h - block_h) * 0.5f;
+            dl->PushClipRect(ImVec2(text_x - 2.0f, draw_y),
+                             ImVec2(text_x + ql.text_w + 2.0f, draw_y + ql.row_h),
+                             true);
+            dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(text_x, ty),
+                        ui_with_alpha(ui_text_u32(), appear), title_draw.c_str());
+            dl->AddText(g_ui_fonts.body, meta_fs,
+                        ImVec2(text_x, ty + ql.title_line + ql.inner_gap),
+                        ui_with_alpha(unknown_artist ? ui_text_muted_u32()
+                                                     : ui_text_dim_u32(),
+                                      unknown_artist ? 0.86f * appear : appear),
+                        artist_draw.c_str());
+            dl->PopClipRect();
+
+            const DownloadFileMeta &meta = meta_of(track);
+            auto right_text = [&](const std::string &text, float right_x, ImU32 col,
+                                  float fs) {
+                if (text.empty())
+                    return;
+                const ImVec2 sz = g_ui_fonts.body->CalcTextSizeA(
+                    fs, FLT_MAX, 0.0f, text.c_str());
+                dl->AddText(g_ui_fonts.body, fs,
+                            ImVec2(right_x - sz.x, draw_y + (ql.row_h - sz.y) * 0.5f),
+                            col, text.c_str());
+            };
+            const float col_alpha =
+                appear * (1.0f - std::clamp(vis_hover, 0.0f, 1.0f));
+            if (col_alpha > 0.01f)
+            {
+                const int plays = play_count_for(state, track.id);
+                if (plays > 0)
+                    right_text(std::to_string(plays), row_x + ql.plays_right,
+                               ui_with_alpha(ui_text_dim_u32(), col_alpha * 0.90f),
+                               meta_fs);
+                else
+                    right_text("\xE2\x80\x94", row_x + ql.plays_right,
+                               ui_with_alpha(ui_text_muted_u32(), col_alpha * 0.75f),
+                               meta_fs);
+                if (ql.show_size)
+                {
+                    if (meta.has_size)
+                        right_text(downloads_fmt_size(meta.bytes),
+                                   row_x + ql.size_right,
+                                   ui_with_alpha(ui_text_dim_u32(), col_alpha * 0.95f),
+                                   meta_fs);
+                    else
+                        right_text("\xE2\x80\x94", row_x + ql.size_right,
+                                   ui_with_alpha(ui_text_muted_u32(),
+                                                 col_alpha * 0.75f),
+                                   meta_fs);
+                }
+            }
+            if (track.duration_sec > 0)
+                right_text(ui_format_duration(track.duration_sec),
+                           row_x + ql.time_right,
+                           ui_with_alpha(ui_text_dim_u32(), appear * 0.92f), meta_fs);
+
+            if (meta.has_size && row_hovered && !actions_area_hovered && !more_hov)
+            {
+                const float sx0 = row_x + ql.size_x;
+                const float sx1 = row_x + ql.size_right;
+                if (mouse.x >= sx0 - 4.0f && mouse.x <= sx1 + 4.0f &&
+                    mouse.y >= draw_y && mouse.y <= draw_y + ql.row_h)
+                {
+                    std::string tip = meta.format.empty() ? std::string("Audio")
+                                                          : meta.format;
+                    if (track.duration_sec > 0)
+                    {
+                        const double kbps =
+                            (double)meta.bytes * 8.0 /
+                            ((double)track.duration_sec * 1000.0);
+                        const int k = (int)std::lround(kbps);
+                        if (k > 0)
+                            tip += "  \xC2\xB7  ~" + std::to_string(k) + " kbps";
+                    }
+                    ImGui::SetTooltip("%s", tip.c_str());
+                }
+            }
+
+            const float qa = appear * std::clamp(vis_hover, 0.0f, 1.0f);
+            if (action_created && qa > 0.001f)
+            {
+                const UiIcon icons[3] = {UiIcon::Heart, UiIcon::MoveTop,
+                                         UiIcon::QueueAdd};
+                const bool liked = is_track_liked(state, track.id);
+                for (int a = 0; a < 3; ++a)
+                {
+                    const ImVec2 bmin(
+                        actions_left_x +
+                            (float)a * (ql.action_btn + ql.action_gap),
+                        action_y);
+                    const ImVec2 bmax(bmin.x + ql.action_btn,
+                                      bmin.y + ql.action_btn);
+                    const bool active = a == 0 && liked;
+                    if (active)
+                        dl->AddRectFilled(bmin, bmax, ui_accent_u32(0.95f * qa),
+                                          m.radius_sm);
+                    else if (action_hov[a])
+                        dl->AddRectFilled(bmin, bmax, ui_accent_u32(0.10f * qa),
+                                          m.radius_sm);
+                    const ImU32 col =
+                        active
+                            ? ui_with_alpha(ui_col(ui_c().on_accent), qa)
+                            : ui_with_alpha(action_hov[a] ? ui_text_u32()
+                                                          : ui_text_dim_u32(),
+                                            qa);
+                    const float icon_s = ql.action_btn * 0.52f;
+                    ui_draw_icon(dl, icons[a],
+                                 ImVec2((bmin.x + bmax.x) * 0.5f,
+                                        (bmin.y + bmax.y) * 0.5f),
+                                 icon_s, col,
+                                 std::clamp(icon_s * 0.096f, 1.3f, 2.0f));
+                }
+            }
+
+            if (more_hov)
+                dl->AddRectFilled(ImVec2(more_x, more_y),
+                                  ImVec2(more_x + ql.more_w, more_y + ql.more_w),
+                                  ui_accent_u32(0.10f * appear), m.radius_sm);
+            {
+                const float icon_s = ql.more_w * 0.52f;
+                ui_draw_icon(dl, UiIcon::More,
+                             ImVec2(more_x + ql.more_w * 0.5f,
+                                    more_y + ql.more_w * 0.5f),
+                             icon_s,
+                             ui_with_alpha(more_hov ? ui_text_u32()
+                                                    : ui_text_muted_u32(),
+                                           appear),
+                             std::clamp(icon_s * 0.096f, 1.3f, 2.0f));
+            }
+
+            bool delete_requested = false;
+            ui_track_context_menu(state, track, true, false, nullptr, nullptr,
+                                  &delete_requested);
+            if (delete_requested)
+            {
+                s_confirm_delete_id = track.id;
+                s_confirm_delete_title = track.title;
+                request_delete_popup = true;
+            }
+            ImGui::PopID();
+            ImGui::SetCursorScreenPos(ImVec2(row_origin.x, row_y + ql.pitch));
+        }
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, m.space_4 + fade_px));
+
+    for (const std::string &id : pending_deletes)
+    {
+        delete_downloaded_track(state, id);
+        state.selected_track_ids.erase(id);
+        if (state.selection_anchor == id)
+            state.selection_anchor.clear();
+    }
+    if (!pending_deletes.empty())
+        state.repaint_requested = true;
+
+    if (request_delete_popup)
+        ImGui::OpenPopup("Delete offline copy?###downloads_delete");
+    ImGui::SetNextWindowSizeConstraints(ImVec2(340.0f * m.layout_scale, 0.0f),
+                                        ImVec2(500.0f * m.layout_scale, FLT_MAX));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(m.space_4, m.space_4));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, m.radius_md);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui_popup_bg());
+    ImGui::PushStyleColor(ImGuiCol_Border, ui_c().border_soft);
+    if (ImGui::BeginPopupModal("Delete offline copy?###downloads_delete", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        ui_push_medium(20.0f);
+        ImGui::TextUnformatted("Delete offline copy?");
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, m.space_2));
+        const std::string msg =
+            (s_confirm_delete_title.empty()
+                 ? std::string("This track")
+                 : "\"" + s_confirm_delete_title + "\"") +
+            " will be removed from disk. You can download it again later.";
+        ui_push_small();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 360.0f * m.layout_scale);
+        ImGui::TextColored(ui_c().text_muted, "%s", msg.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, m.space_4));
+
+        const float bh = 32.0f * m.layout_scale;
+        const float w_cancel = downloads_pill_width("Cancel", bh, m);
+        const float w_remove = downloads_pill_width("Remove offline copy", bh, m);
+        const ImVec2 bp = ImGui::GetCursorScreenPos();
+        const float modal_avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        const float bx =
+            bp.x + std::max(0.0f, modal_avail - w_cancel - m.space_2 - w_remove);
+        bool do_remove = false;
+        bool do_cancel = false;
+        if (ui_pill_button("downloads_delete_cancel", "Cancel", UiIcon::Close,
+                           ImVec2(bx, bp.y), ImVec2(w_cancel, bh), false, 1.0f,
+                           true))
+            do_cancel = true;
+        if (ui_pill_button("downloads_delete_confirm", "Remove offline copy",
+                           UiIcon::Close,
+                           ImVec2(bx + w_cancel + m.space_2, bp.y),
+                           ImVec2(w_remove, bh), true, 1.0f, true))
+            do_remove = true;
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+            do_cancel = true;
+        if (do_remove)
+        {
+            const std::string id = s_confirm_delete_id;
+            const std::string title = s_confirm_delete_title;
+            if (!id.empty())
+            {
+                delete_downloaded_track(state, id);
+                state.selected_track_ids.erase(id);
+                if (state.selection_anchor == id)
+                    state.selection_anchor.clear();
+                ui_notify(UiNotifyType::Success, "Offline copy removed",
+                          title.empty() ? "The cached file was deleted."
+                                        : title + " was removed from disk.",
+                          4.0f);
+                state.repaint_requested = true;
+            }
+            s_confirm_delete_id.clear();
+            s_confirm_delete_title.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        else if (do_cancel)
+        {
+            s_confirm_delete_id.clear();
+            s_confirm_delete_title.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+
+    ui_draw_scroll_edge_fades(fade_base);
+}
+
 static void draw_list_page(AppState &state, const AppLayout &layout, float width)
 {
     const UiMetrics &m = ui_m();
@@ -831,6 +2078,15 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
     }
 
     ui_scroll_top_begin();
+
+    if (state.current_tab == Tab::Downloads)
+    {
+        draw_downloads_page(state);
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopID();
+        return;
+    }
 
     TrackListPtr tracks = source_for_tab(state);
     std::vector<std::string> pending_deletes;

@@ -241,7 +241,7 @@ static void section_label(const char *label, bool rail)
 static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail)
 {
     const UiMetrics &m = ui_m();
-    const float h = std::max(m.control_h * 0.88f, 30.0f * m.layout_scale);
+    const float h = std::max(m.control_h * 0.88f, 31.0f * m.layout_scale);
     const float w = ImGui::GetContentRegionAvail().x;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     std::string id = "##pl_" + std::to_string(index);
@@ -270,13 +270,17 @@ static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail
         ImGui::OpenPopup("##sidebar_playlist_ctx");
     ImDrawList *dl = ImGui::GetWindowDrawList();
     if (active)
-        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.11f), m.radius_sm);
+        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.13f), m.radius_sm);
     else if (hovered)
-        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_overlay_u32(0.04f), m.radius_sm);
+        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h),
+                          ui_overlay_u32(kb.focused ? 0.09f : 0.055f), m.radius_sm);
     if (rail)
     {
         ui_draw_icon(dl, UiIcon::Playlist, ImVec2(pos.x + w * 0.5f, pos.y + h * 0.5f),
-                     18.0f * m.layout_scale, active ? ui_accent_text_u32() : ui_text_muted_u32(), 1.5f);
+                     18.0f * m.layout_scale,
+                     active ? ui_accent_text_u32()
+                            : (hovered ? ui_text_u32() : ui_text_dim_u32()),
+                     1.65f);
         if (hovered)
             ImGui::SetTooltip("%s", pl.name.c_str());
         ui_playlist_context_menu(state, index, "##sidebar_playlist_ctx");
@@ -284,10 +288,12 @@ static void sidebar_playlist(AppState &state, Playlist &pl, int index, bool rail
         return;
     }
     const float fs = 18.0f * m.text_scale;
-    std::string txt = ui_ellipsize(g_ui_fonts.body, 18.0f, pl.name, w - m.space_4 * 2.0f);
-    ImVec2 ts = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt.c_str());
-    dl->AddText(g_ui_fonts.body, fs, ImVec2(pos.x + m.space_4, pos.y + (h - ts.y) * 0.5f),
-                active ? ui_accent_text_u32() : ui_text_dim_u32(), txt.c_str());
+    std::string txt = ui_ellipsize(g_ui_fonts.medium, 18.0f, pl.name, w - m.space_4 * 2.0f);
+    ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt.c_str());
+    const ImU32 col = active ? ui_accent_text_u32()
+                             : (hovered ? ui_text_u32() : ui_text_dim_u32());
+    dl->AddText(g_ui_fonts.medium, fs, ImVec2(pos.x + m.space_4, pos.y + (h - ts.y) * 0.5f),
+                col, txt.c_str());
     ui_playlist_context_menu(state, index, "##sidebar_playlist_ctx");
     ImGui::PopID();
 }
@@ -299,15 +305,16 @@ static void sidebar_youtube_playlist(AppState &state, const YouTubePlaylist &pl,
                                      int index)
 {
     const UiMetrics &m = ui_m();
-    const float h = std::max(m.control_h * 0.88f, 30.0f * m.layout_scale);
+    const float h = std::max(m.control_h * 0.88f, 31.0f * m.layout_scale);
     const float w = ImGui::GetContentRegionAvail().x;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::PushID(600000 + index);
     ImGui::InvisibleButton("##sidebar_yt_playlist", ImVec2(w, h),
                            ImGuiButtonFlags_MouseButtonLeft |
                                ImGuiButtonFlags_MouseButtonRight);
-    const bool hovered = ImGui::IsItemHovered();
-    const bool clicked = ImGui::IsItemClicked();
+    const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_sm);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
+    const bool clicked = ImGui::IsItemClicked() || kb.activated;
     const bool active = state.current_tab == Tab::Playlists &&
                         state.playlists_youtube_id == pl.id;
     if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
@@ -333,34 +340,40 @@ static void sidebar_youtube_playlist(AppState &state, const YouTubePlaylist &pl,
     }
     ImDrawList *dl = ImGui::GetWindowDrawList();
     if (active)
-        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.11f),
+        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_accent_u32(0.13f),
                           m.radius_sm);
     else if (hovered)
-        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), ui_overlay_u32(0.04f),
-                          m.radius_sm);
+        dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h),
+                          ui_overlay_u32(kb.focused ? 0.09f : 0.055f), m.radius_sm);
+    const float icon_s = std::min(20.0f * m.layout_scale, h * 0.54f);
     ui_draw_icon(dl, UiIcon::Video,
-                 ImVec2(pos.x + m.space_3 + 7.0f * m.layout_scale, pos.y + h * 0.5f),
-                 14.0f * m.layout_scale,
-                 active ? ui_accent_text_u32() : ui_text_muted_u32(), 1.4f);
-    const float tx = pos.x + m.space_3 + 18.0f * m.layout_scale;
+                 ImVec2(pos.x + m.space_3 + icon_s * 0.5f, pos.y + h * 0.5f),
+                 icon_s,
+                 active ? ui_accent_text_u32()
+                        : (hovered ? ui_text_u32() : ui_text_dim_u32()),
+                 1.65f);
+    const float tx = pos.x + m.space_3 + icon_s + m.space_2;
     const float count_w = 34.0f * m.layout_scale;
-    std::string txt = ui_ellipsize(g_ui_fonts.body, 18.0f,
+    std::string txt = ui_ellipsize(g_ui_fonts.medium, 18.0f,
                                    pl.title.empty() ? "Untitled" : pl.title,
                                    w - (tx - pos.x) - count_w - m.space_2);
     const float fs = 18.0f * m.text_scale;
-    ImVec2 ts = g_ui_fonts.body->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt.c_str());
-    dl->AddText(g_ui_fonts.body, fs,
-                ImVec2(tx, pos.y + (h - ts.y) * 0.5f),
-                active ? ui_accent_text_u32() : ui_text_dim_u32(), txt.c_str());
+    ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt.c_str());
+    const ImU32 col = active ? ui_accent_text_u32()
+                             : (hovered ? ui_text_u32() : ui_text_dim_u32());
+    dl->AddText(g_ui_fonts.medium, fs,
+                ImVec2(tx, pos.y + (h - ts.y) * 0.5f), col, txt.c_str());
     if (pl.count > 0)
     {
         const std::string count = std::to_string(pl.count);
-        ImVec2 cs = g_ui_fonts.body->CalcTextSizeA(14.0f * m.text_scale, FLT_MAX,
-                                                   0.0f, count.c_str());
-        dl->AddText(g_ui_fonts.body, 14.0f * m.text_scale,
+        ImVec2 cs = g_ui_fonts.medium->CalcTextSizeA(14.0f * m.text_scale, FLT_MAX,
+                                                     0.0f, count.c_str());
+        dl->AddText(g_ui_fonts.medium, 14.0f * m.text_scale,
                     ImVec2(pos.x + w - cs.x - m.space_2,
                            pos.y + (h - cs.y) * 0.5f),
-                    ui_text_muted_u32(), count.c_str());
+                    active ? ui_with_alpha(ui_accent_text_u32(), 0.90f)
+                           : ui_with_alpha(ui_text_muted_u32(), 0.95f),
+                    count.c_str());
     }
     ui_youtube_playlist_context_menu(state, pl.id, "##sidebar_yt_ctx");
     ImGui::PopID();
@@ -605,10 +618,8 @@ void draw_sidebar(AppState &state)
 
     if (!rail && !backend_is_guest() && !state.youtube_playlists.empty())
     {
-        ImGui::Dummy(ImVec2(0, m.space_2));
-        ui_push_micro();
-        ImGui::TextColored(ui_c().text_muted, "YOUTUBE MUSIC");
-        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, m.space_3));
+        section_label("YOUTUBE MUSIC", rail);
         for (int i = 0; i < (int)state.youtube_playlists.size(); ++i)
         {
             if (i >= 6)
@@ -619,10 +630,8 @@ void draw_sidebar(AppState &state)
 
     if (!rail && !state.playlists.empty())
     {
-        ImGui::Dummy(ImVec2(0, m.space_1));
-        ui_push_micro();
-        ImGui::TextColored(ui_c().text_muted, "MY PLAYLISTS");
-        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, m.space_2));
+        section_label("MY PLAYLISTS", rail);
         for (int i = 0; i < (int)state.playlists.size(); ++i)
         {
             if (i >= 8)
@@ -630,6 +639,11 @@ void draw_sidebar(AppState &state)
             sidebar_playlist(state, state.playlists[i], i, rail);
         }
     }
+
+    // Keep breathing room after the last playlist/section before the fixed
+    // Settings footer divider, even when the sidebar list is scrolling.
+    if (!rail)
+        ImGui::Dummy(ImVec2(0, m.space_5));
 
     if (state.settings.edge_fade_height > 0.5f && ImGui::GetScrollMaxY() > 1.0f)
     {
@@ -1572,7 +1586,8 @@ void draw_content_header(AppState &state)
     const UiMetrics &m = ui_m();
     const double now = ImGui::GetTime();
     const bool detail = state.current_tab == Tab::Album || state.current_tab == Tab::Artist ||
-                        state.current_tab == Tab::Queue || state.current_tab == Tab::Settings;
+                        state.current_tab == Tab::Queue || state.current_tab == Tab::Settings ||
+                        state.current_tab == Tab::Downloads;
 
     ScopedNoMinSize no_min_size;
     ImGui::SetNextWindowPos(l.header_pos);
@@ -1618,7 +1633,7 @@ void draw_content_header(AppState &state)
                            "Forward"))
             ui_go_forward(state);
         left += m.control_h + m.space_3;
-        if (state.current_tab == Tab::Queue)
+        if (state.current_tab == Tab::Queue || state.current_tab == Tab::Downloads)
             left += m.space_2;
     }
 
@@ -1728,7 +1743,8 @@ void draw_content_header(AppState &state)
     // Accent marker beside the title (skipped in detail views where the
     // back/forward buttons already anchor the block; the queue page keeps it
     // so it matches Home/Radio).
-    if (!detail || state.current_tab == Tab::Queue)
+    if (!detail || state.current_tab == Tab::Queue ||
+        state.current_tab == Tab::Downloads)
     {
         const float marker_w = 3.0f * m.layout_scale;
         const float marker_x = wp.x + left - m.space_2 - marker_w;

@@ -451,7 +451,7 @@ void draw_queue_empty(AppState &state, float avail, bool compact, const UiMetric
         else
             ui_activate_tab(state, Tab::Radio);
     }
-    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + box_h));
+    (void)origin;
 }
 
 void draw_queue_column_labels(float avail, const QueueLayout &ql, const UiMetrics &m,
@@ -639,7 +639,6 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
                                ImVec2(bx + bw_save + m.space_2, bp.y),
                                ImVec2(bw_cancel, bh), false, 1.0f, true))
                 ImGui::CloseCurrentPopup();
-            ImGui::SetCursorScreenPos(ImVec2(bp.x, bp.y + bh));
             if (do_save)
             {
                 const std::string name = trim_copy(s_queue_playlist_name);
