@@ -4,355 +4,522 @@
 
 #include <cmath>
 
-static ImVec2 p(ImVec2 c, float s, float x, float y)
+namespace
+{
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kTwoPi = 6.28318530717958647692f;
+
+inline float clampf(float v, float lo, float hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline ImVec2 p(ImVec2 c, float s, float x, float y)
 {
     return ImVec2(c.x + x * s, c.y + y * s);
 }
 
+void stroke_line(ImDrawList *dl, ImVec2 c, float s,
+                 float x0, float y0, float x1, float y1,
+                 ImU32 col, float t)
+{
+    dl->AddLine(p(c, s, x0, y0), p(c, s, x1, y1), col, t);
+}
+
+void stroke_poly(ImDrawList *dl, ImVec2 c, float s,
+                 const float (*pts)[2], int count, bool closed,
+                 ImU32 col, float t)
+{
+    dl->PathClear();
+    for (int i = 0; i < count; ++i)
+        dl->PathLineTo(p(c, s, pts[i][0], pts[i][1]));
+    dl->PathStroke(col, closed ? ImDrawFlags_Closed : 0, t);
+}
+
+void path_arc(ImDrawList *dl, ImVec2 c, float s,
+              float cx, float cy, float r,
+              float a0, float a1, int segs = 10)
+{
+    dl->PathArcTo(p(c, s, cx, cy), r * s, a0, a1, segs);
+}
+
+void stroke_arc(ImDrawList *dl, ImVec2 c, float s,
+                float cx, float cy, float r,
+                float a0, float a1, ImU32 col, float t, int segs = 14)
+{
+    dl->PathClear();
+    dl->PathArcTo(p(c, s, cx, cy), r * s, a0, a1, segs);
+    dl->PathStroke(col, 0, t);
+}
+
+// Open 90-degree chevron arrowhead whose tip sits at (tip_x, tip_y).
+// (dx, dy) is the unit vector pointing FROM the tip back along the shaft.
+void stroke_chevron_at(ImDrawList *dl, ImVec2 c, float s,
+                       float tip_x, float tip_y,
+                       float dx, float dy, float size,
+                       ImU32 col, float t)
+{
+    const float pts[3][2] = {
+        {tip_x + (dx - dy) * size, tip_y + (dy + dx) * size},
+        {tip_x, tip_y},
+        {tip_x + (dx + dy) * size, tip_y + (dy - dx) * size},
+    };
+    stroke_poly(dl, c, s, pts, 3, false, col, t);
+}
+
+// Appends cubic Bezier samples to the active path, skipping u = 0 to avoid
+// duplicate vertices when chaining segments.
+void path_cubic(ImDrawList *dl, ImVec2 c, float s,
+                float x0, float y0, float x1, float y1,
+                float x2, float y2, float x3, float y3,
+                int segs = 14, bool include_end = true)
+{
+    const int last = include_end ? segs : (segs - 1);
+    for (int i = 1; i <= last; ++i)
+    {
+        const float u = (float)i / (float)segs;
+        const float inv = 1.0f - u;
+        const float b0 = inv * inv * inv;
+        const float b1 = 3.0f * inv * inv * u;
+        const float b2 = 3.0f * inv * u * u;
+        const float b3 = u * u * u;
+        dl->PathLineTo(p(c, s,
+                         b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3,
+                         b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3));
+    }
+}
+} // namespace
+
 void ui_draw_icon(ImDrawList *dl, UiIcon icon, ImVec2 c, float s, ImU32 col, float thick, float rotation)
 {
-    const float h = s * 0.5f;
-    const float t = thick;
+    const float t = (thick > 0.0f) ? thick : clampf(s * 0.096f, 1.25f, 2.2f);
     switch (icon)
     {
     case UiIcon::Home:
-        dl->AddLine(p(c, s, -0.42f, -0.04f), p(c, s, 0.0f, -0.42f), col, t);
-        dl->AddLine(p(c, s, 0.0f, -0.42f), p(c, s, 0.42f, -0.04f), col, t);
-        dl->AddLine(p(c, s, -0.32f, -0.08f), p(c, s, -0.32f, 0.42f), col, t);
-        dl->AddLine(p(c, s, 0.32f, -0.08f), p(c, s, 0.32f, 0.42f), col, t);
-        dl->AddLine(p(c, s, -0.32f, 0.42f), p(c, s, 0.32f, 0.42f), col, t);
-        dl->AddLine(p(c, s, -0.10f, 0.42f), p(c, s, -0.10f, 0.14f), col, t);
-        dl->AddLine(p(c, s, 0.10f, 0.42f), p(c, s, 0.10f, 0.14f), col, t);
+    {
+        // Single closed outline with an open doorway arch (no overlapping joints).
+        const float pts[][2] = {
+            {-0.11f, 0.36f},
+            {-0.34f, 0.36f},
+            {-0.34f, -0.04f},
+            {0.00f, -0.36f},
+            {0.34f, -0.04f},
+            {0.34f, 0.36f},
+            {0.11f, 0.36f},
+            {0.11f, 0.08f},
+            {-0.11f, 0.08f},
+        };
+        stroke_poly(dl, c, s, pts, 9, true, col, t);
         break;
+    }
     case UiIcon::Radio:
-        dl->AddCircle(c, h * 0.72f, col, 20, t);
-        dl->AddCircleFilled(c, h * 0.18f, col, 12);
-        dl->AddLine(p(c, s, 0.10f, -0.32f), p(c, s, 0.42f, -0.50f), col, t);
+        // Symmetric broadcast waves around a center dot.
+        dl->AddCircleFilled(c, s * 0.065f, col, 12);
+        stroke_arc(dl, c, s, 0.0f, 0.0f, 0.21f, -0.78f, 0.78f, col, t, 12);
+        stroke_arc(dl, c, s, 0.0f, 0.0f, 0.21f, kPi - 0.78f, kPi + 0.78f, col, t, 12);
+        stroke_arc(dl, c, s, 0.0f, 0.0f, 0.37f, -0.86f, 0.86f, col, t, 16);
+        stroke_arc(dl, c, s, 0.0f, 0.0f, 0.37f, kPi - 0.86f, kPi + 0.86f, col, t, 16);
         break;
     case UiIcon::Heart:
-        dl->PathLineTo(p(c, s, 0.0f, 0.40f));
-        dl->PathBezierCubicCurveTo(p(c, s, -0.54f, 0.02f), p(c, s, -0.46f, -0.38f), p(c, s, -0.18f, -0.38f));
-        dl->PathBezierCubicCurveTo(p(c, s, -0.02f, -0.38f), p(c, s, 0.0f, -0.20f), p(c, s, 0.0f, -0.12f));
-        dl->PathBezierCubicCurveTo(p(c, s, 0.0f, -0.20f), p(c, s, 0.02f, -0.38f), p(c, s, 0.18f, -0.38f));
-        dl->PathBezierCubicCurveTo(p(c, s, 0.46f, -0.38f), p(c, s, 0.54f, 0.02f), p(c, s, 0.0f, 0.40f));
-        dl->PathStroke(col, 0, t);
+        dl->PathClear();
+        dl->PathLineTo(p(c, s, 0.0f, 0.36f));
+        path_cubic(dl, c, s, 0.0f, 0.36f, -0.46f, 0.06f, -0.48f, -0.32f, -0.20f, -0.32f);
+        path_cubic(dl, c, s, -0.20f, -0.32f, -0.07f, -0.32f, 0.0f, -0.23f, 0.0f, -0.15f);
+        path_cubic(dl, c, s, 0.0f, -0.15f, 0.0f, -0.23f, 0.07f, -0.32f, 0.20f, -0.32f);
+        path_cubic(dl, c, s, 0.20f, -0.32f, 0.48f, -0.32f, 0.46f, 0.06f, 0.0f, 0.36f, 14, false);
+        dl->PathStroke(col, ImDrawFlags_Closed, t);
         break;
     case UiIcon::Album:
-        dl->AddRect(p(c, s, -0.40f, -0.40f), p(c, s, 0.40f, 0.40f), col, s * 0.10f, 0, t);
-        dl->AddCircle(c, h * 0.42f, col, 18, t);
-        dl->AddCircleFilled(c, h * 0.09f, col, 10);
+        dl->AddRect(p(c, s, -0.36f, -0.36f), p(c, s, 0.36f, 0.36f), col, s * 0.08f, 0, t);
+        dl->AddCircle(c, s * 0.21f, col, 24, t);
+        dl->AddCircleFilled(c, s * 0.055f, col, 12);
         break;
     case UiIcon::Artist:
-        dl->AddCircle(p(c, s, 0.0f, -0.18f), h * 0.30f, col, 18, t);
-        dl->PathClear();
-        dl->PathArcTo(p(c, s, 0.0f, 0.48f), h * 0.56f, 3.65f, 5.77f, 16);
-        dl->PathStroke(col, 0, t);
+        dl->AddCircle(p(c, s, 0.0f, -0.15f), s * 0.17f, col, 20, t);
+        stroke_arc(dl, c, s, 0.0f, 0.40f, 0.29f, kPi + 0.14f, kTwoPi - 0.14f, col, t, 18);
         break;
     case UiIcon::Playlist:
-        dl->AddLine(p(c, s, -0.42f, -0.25f), p(c, s, 0.18f, -0.25f), col, t);
-        dl->AddLine(p(c, s, -0.42f, 0.02f), p(c, s, 0.18f, 0.02f), col, t);
-        dl->AddLine(p(c, s, -0.42f, 0.29f), p(c, s, 0.02f, 0.29f), col, t);
-        dl->AddCircleFilled(p(c, s, 0.29f, 0.10f), h * 0.13f, col, 10);
-        dl->AddLine(p(c, s, 0.42f, 0.10f), p(c, s, 0.42f, -0.34f), col, t);
-        dl->AddLine(p(c, s, 0.42f, -0.34f), p(c, s, 0.22f, -0.42f), col, t);
+        stroke_line(dl, c, s, -0.38f, -0.24f, 0.10f, -0.24f, col, t);
+        stroke_line(dl, c, s, -0.38f, 0.00f, 0.10f, 0.00f, col, t);
+        stroke_line(dl, c, s, -0.38f, 0.24f, -0.04f, 0.24f, col, t);
+        dl->AddCircleFilled(p(c, s, 0.18f, 0.24f), s * 0.09f, col, 12);
+        {
+            const float note[][2] = {
+                {0.24f, 0.24f},
+                {0.24f, -0.32f},
+                {0.39f, -0.20f},
+            };
+            stroke_poly(dl, c, s, note, 3, false, col, t);
+        }
         break;
     case UiIcon::Download:
-        dl->AddLine(p(c, s, 0.0f, -0.44f), p(c, s, 0.0f, 0.18f), col, t);
-        dl->AddLine(p(c, s, -0.24f, -0.04f), p(c, s, 0.0f, 0.20f), col, t);
-        dl->AddLine(p(c, s, 0.24f, -0.04f), p(c, s, 0.0f, 0.20f), col, t);
-        dl->AddLine(p(c, s, -0.34f, 0.42f), p(c, s, 0.34f, 0.42f), col, t);
+        stroke_line(dl, c, s, 0.0f, -0.36f, 0.0f, 0.12f, col, t);
+        stroke_chevron_at(dl, c, s, 0.0f, 0.14f, 0.0f, -1.0f, 0.19f, col, t);
+        dl->PathClear();
+        dl->PathLineTo(p(c, s, -0.36f, 0.18f));
+        path_arc(dl, c, s, -0.28f, 0.28f, 0.08f, kPi, kPi * 0.5f, 6);
+        path_arc(dl, c, s, 0.28f, 0.28f, 0.08f, kPi * 0.5f, 0.0f, 6);
+        dl->PathLineTo(p(c, s, 0.36f, 0.18f));
+        dl->PathStroke(col, 0, t);
         break;
     case UiIcon::History:
-        dl->AddCircle(c, h * 0.72f, col, 20, t);
-        dl->AddLine(c, p(c, s, 0.0f, -0.12f), col, t);
-        dl->AddLine(c, p(c, s, 0.24f, 0.12f), col, t);
+        dl->AddCircle(c, s * 0.37f, col, 28, t);
+        {
+            const float hands[][2] = {
+                {0.0f, -0.22f},
+                {0.0f, 0.0f},
+                {0.16f, 0.09f},
+            };
+            stroke_poly(dl, c, s, hands, 3, false, col, t);
+        }
         break;
     case UiIcon::Stats:
-        dl->AddLine(p(c, s, -0.36f, 0.40f), p(c, s, -0.36f, 0.02f), col, t);
-        dl->AddLine(p(c, s, -0.02f, 0.40f), p(c, s, -0.02f, -0.30f), col, t);
-        dl->AddLine(p(c, s, 0.32f, 0.40f), p(c, s, 0.32f, -0.10f), col, t);
+        stroke_line(dl, c, s, -0.36f, 0.34f, 0.36f, 0.34f, col, t);
+        stroke_line(dl, c, s, -0.24f, 0.34f, -0.24f, 0.04f, col, t);
+        stroke_line(dl, c, s, 0.00f, 0.34f, 0.00f, -0.32f, col, t);
+        stroke_line(dl, c, s, 0.24f, 0.34f, 0.24f, -0.14f, col, t);
         break;
     case UiIcon::Settings:
-        dl->AddCircle(c, h * 0.32f, col, 18, t);
-        for (int i = 0; i < 8; ++i)
+    {
+        // Closed 6-tooth gear profile (stays crisp at 14-20 px).
+        const int teeth = 6;
+        const float r0 = 0.29f;
+        const float r1 = 0.41f;
+        const float w0 = 0.19f;
+        const float w1 = 0.135f;
+        dl->PathClear();
+        for (int i = 0; i < teeth; ++i)
         {
-            float a = (float)i * 0.785398f;
-            dl->AddLine(p(c, s, cosf(a) * 0.42f, sinf(a) * 0.42f),
-                        p(c, s, cosf(a) * 0.62f, sinf(a) * 0.62f), col, t);
+            const float a = (float)i * (kTwoPi / (float)teeth) - kPi * 0.5f;
+            dl->PathLineTo(p(c, s, cosf(a - w0) * r0, sinf(a - w0) * r0));
+            dl->PathLineTo(p(c, s, cosf(a - w1) * r1, sinf(a - w1) * r1));
+            dl->PathLineTo(p(c, s, cosf(a + w1) * r1, sinf(a + w1) * r1));
+            dl->PathLineTo(p(c, s, cosf(a + w0) * r0, sinf(a + w0) * r0));
         }
-        dl->AddCircle(c, h * 0.70f, col, 18, t);
+        dl->PathStroke(col, ImDrawFlags_Closed, t);
+        dl->AddCircle(c, s * 0.12f, col, 20, t);
         break;
+    }
     case UiIcon::Search:
-        dl->AddCircle(p(c, s, -0.08f, -0.08f), h * 0.46f, col, 18, t);
-        dl->AddLine(p(c, s, 0.22f, 0.22f), p(c, s, 0.48f, 0.48f), col, t + 0.4f);
+        dl->AddCircle(p(c, s, -0.07f, -0.07f), s * 0.27f, col, 24, t);
+        stroke_line(dl, c, s, 0.121f, 0.121f, 0.36f, 0.36f, col, t);
         break;
     case UiIcon::Close:
-        dl->AddLine(p(c, s, -0.30f, -0.30f), p(c, s, 0.30f, 0.30f), col, t);
-        dl->AddLine(p(c, s, 0.30f, -0.30f), p(c, s, -0.30f, 0.30f), col, t);
+        stroke_line(dl, c, s, -0.26f, -0.26f, 0.26f, 0.26f, col, t);
+        stroke_line(dl, c, s, 0.26f, -0.26f, -0.26f, 0.26f, col, t);
         break;
     case UiIcon::ChevronLeft:
-        dl->AddLine(p(c, s, 0.16f, -0.34f), p(c, s, -0.18f, 0.0f), col, t);
-        dl->AddLine(p(c, s, -0.18f, 0.0f), p(c, s, 0.16f, 0.34f), col, t);
+    {
+        const float pts[][2] = {{0.12f, -0.26f}, {-0.14f, 0.0f}, {0.12f, 0.26f}};
+        stroke_poly(dl, c, s, pts, 3, false, col, t);
         break;
+    }
     case UiIcon::ChevronRight:
-        dl->AddLine(p(c, s, -0.16f, -0.34f), p(c, s, 0.18f, 0.0f), col, t);
-        dl->AddLine(p(c, s, 0.18f, 0.0f), p(c, s, -0.16f, 0.34f), col, t);
+    {
+        const float pts[][2] = {{-0.12f, -0.26f}, {0.14f, 0.0f}, {-0.12f, 0.26f}};
+        stroke_poly(dl, c, s, pts, 3, false, col, t);
         break;
+    }
     case UiIcon::ChevronUp:
-        dl->AddLine(p(c, s, -0.34f, 0.16f), p(c, s, 0.0f, -0.18f), col, t);
-        dl->AddLine(p(c, s, 0.0f, -0.18f), p(c, s, 0.34f, 0.16f), col, t);
+    {
+        const float pts[][2] = {{-0.26f, 0.12f}, {0.0f, -0.14f}, {0.26f, 0.12f}};
+        stroke_poly(dl, c, s, pts, 3, false, col, t);
         break;
+    }
     case UiIcon::ChevronDown:
-        dl->AddLine(p(c, s, -0.34f, -0.16f), p(c, s, 0.0f, 0.18f), col, t);
-        dl->AddLine(p(c, s, 0.0f, 0.18f), p(c, s, 0.34f, -0.16f), col, t);
+    {
+        const float pts[][2] = {{-0.26f, -0.12f}, {0.0f, 0.14f}, {0.26f, -0.12f}};
+        stroke_poly(dl, c, s, pts, 3, false, col, t);
         break;
+    }
     case UiIcon::Plus:
-        dl->AddLine(p(c, s, -0.34f, 0.0f), p(c, s, 0.34f, 0.0f), col, t);
-        dl->AddLine(p(c, s, 0.0f, -0.34f), p(c, s, 0.0f, 0.34f), col, t);
+        stroke_line(dl, c, s, -0.32f, 0.0f, 0.32f, 0.0f, col, t);
+        stroke_line(dl, c, s, 0.0f, -0.32f, 0.0f, 0.32f, col, t);
         break;
     case UiIcon::Play:
-        dl->AddTriangleFilled(p(c, s, -0.26f, -0.40f), p(c, s, -0.26f, 0.40f), p(c, s, 0.40f, 0.0f), col);
+    {
+        const float pts[][2] = {{-0.22f, -0.32f}, {0.34f, 0.0f}, {-0.22f, 0.32f}};
+        stroke_poly(dl, c, s, pts, 3, true, col, t);
         break;
+    }
     case UiIcon::Pause:
-        dl->AddRectFilled(p(c, s, -0.28f, -0.38f), p(c, s, -0.07f, 0.38f), col, s * 0.035f);
-        dl->AddRectFilled(p(c, s, 0.07f, -0.38f), p(c, s, 0.28f, 0.38f), col, s * 0.035f);
+        dl->AddRect(p(c, s, -0.28f, -0.32f), p(c, s, -0.08f, 0.32f), col, s * 0.045f, 0, t);
+        dl->AddRect(p(c, s, 0.08f, -0.32f), p(c, s, 0.28f, 0.32f), col, s * 0.045f, 0, t);
         break;
     case UiIcon::Prev:
-        dl->AddRectFilled(p(c, s, -0.38f, -0.34f), p(c, s, -0.26f, 0.34f), col, s * 0.03f);
-        dl->AddTriangleFilled(p(c, s, 0.34f, -0.36f), p(c, s, 0.34f, 0.36f), p(c, s, -0.24f, 0.0f), col);
+    {
+        stroke_line(dl, c, s, -0.32f, -0.28f, -0.32f, 0.28f, col, t);
+        const float pts[][2] = {{0.32f, -0.28f}, {-0.14f, 0.0f}, {0.32f, 0.28f}};
+        stroke_poly(dl, c, s, pts, 3, true, col, t);
         break;
+    }
     case UiIcon::Next:
-        dl->AddRectFilled(p(c, s, 0.26f, -0.34f), p(c, s, 0.38f, 0.34f), col, s * 0.03f);
-        dl->AddTriangleFilled(p(c, s, -0.34f, -0.36f), p(c, s, -0.34f, 0.36f), p(c, s, 0.24f, 0.0f), col);
+    {
+        const float pts[][2] = {{-0.32f, -0.28f}, {0.14f, 0.0f}, {-0.32f, 0.28f}};
+        stroke_poly(dl, c, s, pts, 3, true, col, t);
+        stroke_line(dl, c, s, 0.32f, -0.28f, 0.32f, 0.28f, col, t);
         break;
+    }
     case UiIcon::More:
-        dl->AddCircleFilled(p(c, s, 0.0f, -0.28f), h * 0.075f, col, 8);
-        dl->AddCircleFilled(c, h * 0.075f, col, 8);
-        dl->AddCircleFilled(p(c, s, 0.0f, 0.28f), h * 0.075f, col, 8);
+        dl->AddCircleFilled(p(c, s, 0.0f, -0.26f), s * 0.068f, col, 12);
+        dl->AddCircleFilled(c, s * 0.068f, col, 12);
+        dl->AddCircleFilled(p(c, s, 0.0f, 0.26f), s * 0.068f, col, 12);
         break;
     case UiIcon::Volume:
-        dl->AddTriangleFilled(p(c, s, -0.40f, -0.18f), p(c, s, -0.40f, 0.18f), p(c, s, -0.10f, 0.38f), col);
-        dl->AddRectFilled(p(c, s, -0.18f, -0.18f), p(c, s, -0.02f, 0.18f), col);
-        dl->PathArcTo(p(c, s, -0.02f, 0.0f), h * 0.52f, -0.82f, 0.82f, 12);
-        dl->PathStroke(col, 0, t);
-        dl->PathArcTo(p(c, s, -0.02f, 0.0f), h * 0.78f, -0.72f, 0.72f, 14);
-        dl->PathStroke(col, 0, t);
+    {
+        const float speaker[][2] = {
+            {-0.38f, -0.14f},
+            {-0.22f, -0.14f},
+            {-0.04f, -0.32f},
+            {-0.04f, 0.32f},
+            {-0.22f, 0.14f},
+            {-0.38f, 0.14f},
+        };
+        stroke_poly(dl, c, s, speaker, 6, true, col, t);
+        stroke_arc(dl, c, s, 0.02f, 0.0f, 0.17f, -0.82f, 0.82f, col, t, 12);
+        stroke_arc(dl, c, s, 0.02f, 0.0f, 0.33f, -0.85f, 0.85f, col, t, 14);
         break;
+    }
     case UiIcon::Lyrics:
-        dl->AddRect(p(c, s, -0.36f, -0.38f), p(c, s, 0.36f, 0.30f), col, s * 0.08f, 0, t);
-        dl->AddLine(p(c, s, -0.20f, -0.16f), p(c, s, 0.20f, -0.16f), col, t);
-        dl->AddLine(p(c, s, -0.20f, 0.04f), p(c, s, 0.08f, 0.04f), col, t);
-        dl->AddLine(p(c, s, 0.0f, 0.30f), p(c, s, 0.12f, 0.48f), col, t);
-        dl->AddLine(p(c, s, 0.12f, 0.48f), p(c, s, 0.12f, 0.30f), col, t);
+        // Single closed speech bubble with integrated tail + two lyric lines.
+        dl->PathClear();
+        dl->PathLineTo(p(c, s, -0.36f, 0.36f));
+        dl->PathLineTo(p(c, s, -0.18f, 0.22f));
+        path_arc(dl, c, s, 0.28f, 0.14f, 0.08f, kPi * 0.5f, 0.0f, 6);
+        path_arc(dl, c, s, 0.28f, -0.26f, 0.08f, 0.0f, -kPi * 0.5f, 6);
+        path_arc(dl, c, s, -0.28f, -0.26f, 0.08f, -kPi * 0.5f, -kPi, 6);
+        dl->PathStroke(col, ImDrawFlags_Closed, t);
+        stroke_line(dl, c, s, -0.18f, -0.14f, 0.18f, -0.14f, col, t);
+        stroke_line(dl, c, s, -0.18f, 0.03f, 0.06f, 0.03f, col, t);
         break;
     case UiIcon::Equalizer:
-        dl->AddRectFilled(p(c, s, -0.34f, 0.02f), p(c, s, -0.24f, 0.38f), col, s * 0.02f);
-        dl->AddRectFilled(p(c, s, -0.08f, -0.30f), p(c, s, 0.02f, 0.38f), col, s * 0.02f);
-        dl->AddRectFilled(p(c, s, 0.18f, -0.08f), p(c, s, 0.28f, 0.38f), col, s * 0.02f);
+    {
+        // Three vertical fader sliders (distinct from Stats bar chart).
+        const float kr = 0.085f;
+        const float sliders[3][2] = {
+            {-0.30f, 0.12f},
+            {0.00f, -0.14f},
+            {0.30f, 0.06f},
+        };
+        for (const auto &sl : sliders)
+        {
+            stroke_line(dl, c, s, sl[0], -0.34f, sl[0], sl[1] - kr, col, t);
+            stroke_line(dl, c, s, sl[0], sl[1] + kr, sl[0], 0.34f, col, t);
+            dl->AddCircleFilled(p(c, s, sl[0], sl[1]), s * kr, col, 12);
+        }
         break;
+    }
     case UiIcon::Shuffle:
-        dl->AddLine(p(c, s, -0.42f, -0.26f), p(c, s, -0.08f, -0.26f), col, t);
-        dl->AddLine(p(c, s, -0.08f, -0.26f), p(c, s, 0.30f, 0.28f), col, t);
-        dl->AddLine(p(c, s, 0.30f, 0.28f), p(c, s, 0.44f, 0.28f), col, t);
-        dl->AddLine(p(c, s, 0.44f, 0.28f), p(c, s, 0.28f, 0.14f), col, t);
-        dl->AddLine(p(c, s, 0.44f, 0.28f), p(c, s, 0.28f, 0.42f), col, t);
-        dl->AddLine(p(c, s, -0.42f, 0.28f), p(c, s, -0.08f, 0.28f), col, t);
-        dl->AddLine(p(c, s, -0.08f, 0.28f), p(c, s, 0.02f, 0.12f), col, t);
-        dl->AddLine(p(c, s, 0.18f, -0.12f), p(c, s, 0.30f, -0.28f), col, t);
-        dl->AddLine(p(c, s, 0.30f, -0.28f), p(c, s, 0.44f, -0.28f), col, t);
-        dl->AddLine(p(c, s, 0.44f, -0.28f), p(c, s, 0.28f, -0.42f), col, t);
-        dl->AddLine(p(c, s, 0.44f, -0.28f), p(c, s, 0.28f, -0.14f), col, t);
+    {
+        // Over-stroke (top-left -> bottom-right).
+        const float over[][2] = {
+            {-0.38f, -0.22f}, {-0.16f, -0.22f}, {0.16f, 0.22f}, {0.38f, 0.22f},
+        };
+        stroke_poly(dl, c, s, over, 4, false, col, t);
+        // Under-stroke split symmetrically around the (0, 0) crossing.
+        const float under_a[][2] = {
+            {-0.38f, 0.22f}, {-0.16f, 0.22f}, {-0.072f, 0.099f},
+        };
+        const float under_b[][2] = {
+            {0.072f, -0.099f}, {0.16f, -0.22f}, {0.38f, -0.22f},
+        };
+        stroke_poly(dl, c, s, under_a, 3, false, col, t);
+        stroke_poly(dl, c, s, under_b, 3, false, col, t);
+        stroke_chevron_at(dl, c, s, 0.38f, -0.22f, -1.0f, 0.0f, 0.12f, col, t);
+        stroke_chevron_at(dl, c, s, 0.38f, 0.22f, -1.0f, 0.0f, 0.12f, col, t);
         break;
+    }
     case UiIcon::Repeat:
     case UiIcon::RepeatOne:
-        dl->AddLine(p(c, s, -0.38f, -0.22f), p(c, s, 0.28f, -0.22f), col, t);
-        dl->AddLine(p(c, s, 0.28f, -0.22f), p(c, s, 0.28f, 0.08f), col, t);
-        dl->AddLine(p(c, s, 0.28f, 0.08f), p(c, s, 0.42f, -0.06f), col, t);
-        dl->AddLine(p(c, s, -0.38f, 0.22f), p(c, s, 0.24f, 0.22f), col, t);
-        dl->AddLine(p(c, s, -0.38f, 0.22f), p(c, s, -0.38f, -0.08f), col, t);
-        dl->AddLine(p(c, s, -0.38f, -0.08f), p(c, s, -0.24f, 0.06f), col, t);
+        // Top arrow (left -> right).
+        dl->PathClear();
+        dl->PathLineTo(p(c, s, -0.36f, -0.04f));
+        path_arc(dl, c, s, -0.22f, -0.12f, 0.14f, kPi, kPi * 1.5f, 8);
+        dl->PathLineTo(p(c, s, 0.36f, -0.26f));
+        dl->PathStroke(col, 0, t);
+        stroke_chevron_at(dl, c, s, 0.36f, -0.26f, -1.0f, 0.0f, 0.12f, col, t);
+
+        // Bottom arrow (right -> left).
+        dl->PathClear();
+        dl->PathLineTo(p(c, s, 0.36f, 0.04f));
+        path_arc(dl, c, s, 0.22f, 0.12f, 0.14f, 0.0f, kPi * 0.5f, 8);
+        dl->PathLineTo(p(c, s, -0.36f, 0.26f));
+        dl->PathStroke(col, 0, t);
+        stroke_chevron_at(dl, c, s, -0.36f, 0.26f, 1.0f, 0.0f, 0.12f, col, t);
+
         if (icon == UiIcon::RepeatOne)
         {
-            dl->AddLine(p(c, s, 0.04f, -0.04f), p(c, s, 0.04f, -0.24f), col, t);
-            dl->AddLine(p(c, s, -0.04f, -0.16f), p(c, s, 0.04f, -0.24f), col, t);
+            const float one[][2] = {
+                {-0.055f, -0.04f},
+                {0.015f, -0.10f},
+                {0.015f, 0.10f},
+            };
+            stroke_poly(dl, c, s, one, 3, false, col, t);
         }
         break;
     case UiIcon::Queue:
-        dl->AddLine(p(c, s, -0.38f, -0.28f), p(c, s, 0.16f, -0.28f), col, t);
-        dl->AddLine(p(c, s, -0.38f, 0.00f), p(c, s, 0.16f, 0.00f), col, t);
-        dl->AddLine(p(c, s, -0.38f, 0.28f), p(c, s, -0.04f, 0.28f), col, t);
-        dl->AddTriangleFilled(p(c, s, 0.22f, 0.12f), p(c, s, 0.22f, 0.40f), p(c, s, 0.44f, 0.26f), col);
+        stroke_line(dl, c, s, -0.38f, -0.24f, 0.12f, -0.24f, col, t);
+        stroke_line(dl, c, s, -0.38f, 0.00f, 0.12f, 0.00f, col, t);
+        stroke_line(dl, c, s, -0.38f, 0.24f, -0.06f, 0.24f, col, t);
+        dl->AddTriangleFilled(p(c, s, 0.16f, 0.12f), p(c, s, 0.16f, 0.36f), p(c, s, 0.38f, 0.24f), col);
         break;
     case UiIcon::Check:
-        dl->AddLine(p(c, s, -0.36f, 0.0f), p(c, s, -0.08f, 0.28f), col, t + 0.3f);
-        dl->AddLine(p(c, s, -0.08f, 0.28f), p(c, s, 0.38f, -0.28f), col, t + 0.3f);
+    {
+        const float pts[][2] = {{-0.34f, 0.02f}, {-0.10f, 0.26f}, {0.34f, -0.24f}};
+        stroke_poly(dl, c, s, pts, 3, false, col, t);
         break;
+    }
     case UiIcon::Refresh:
     {
-        // Circular arrow: a near-full arc with a filled arrowhead at the end.
-        // `rotation` lets callers spin it while a refresh is in flight.
-        const float r = h * 0.68f;
-        const float a0 = 1.15f + rotation;
-        const float a1 = a0 + 5.15f;
-        const int seg = 26;
-        dl->PathClear();
-        for (int i = 0; i <= seg; ++i)
-        {
-            const float a = a0 + (a1 - a0) * (float)i / (float)seg;
-            dl->PathLineTo(ImVec2(c.x + cosf(a) * r, c.y + sinf(a) * r));
-        }
-        dl->PathStroke(col, 0, t);
+        // Circular arc with matching open chevron arrowhead; `rotation` spins it.
+        const float r = 0.31f;
+        const float a0 = 0.35f + rotation;
+        const float a1 = a0 + 5.10f;
+        stroke_arc(dl, c, s, 0.0f, 0.0f, r, a0, a1, col, t, 26);
 
-        const ImVec2 tip(c.x + cosf(a1) * r, c.y + sinf(a1) * r);
-        const ImVec2 tang(-sinf(a1), cosf(a1));
-        const ImVec2 rad(cosf(a1), sinf(a1));
-        const float ah = s * 0.16f;
-        dl->AddTriangleFilled(
-            tip,
-            ImVec2(tip.x - tang.x * ah + rad.x * ah * 0.72f,
-                   tip.y - tang.y * ah + rad.y * ah * 0.72f),
-            ImVec2(tip.x - tang.x * ah - rad.x * ah * 0.72f,
-                   tip.y - tang.y * ah - rad.y * ah * 0.72f),
-            col);
+        const float tip_x = cosf(a1) * r;
+        const float tip_y = sinf(a1) * r;
+        const float back_a = a1 - kPi * 0.5f - 0.18f;
+        stroke_chevron_at(dl, c, s, tip_x, tip_y, cosf(back_a), sinf(back_a), 0.105f, col, t);
         break;
     }
     case UiIcon::Sun:
-    {
-        const float r = h * 0.30f;
-        dl->AddCircleFilled(c, r, col, 20);
+        dl->AddCircle(c, s * 0.16f, col, 20, t);
         for (int i = 0; i < 8; ++i)
         {
-            const float a = (float)i * 3.14159265f * 0.25f + rotation;
-            const ImVec2 p1(c.x + cosf(a) * r * 1.45f, c.y + sinf(a) * r * 1.45f);
-            const ImVec2 p2(c.x + cosf(a) * r * 2.05f, c.y + sinf(a) * r * 2.05f);
-            dl->AddLine(p1, p2, col, t);
+            const float a = (float)i * (kPi * 0.25f) + rotation;
+            const float cs = cosf(a), sn = sinf(a);
+            stroke_line(dl, c, s, cs * 0.27f, sn * 0.27f, cs * 0.38f, sn * 0.38f, col, t);
         }
         break;
-    }
     case UiIcon::Moon:
     {
-        const float r = h * 0.72f;
-        dl->AddCircleFilled(c, r, col, 24);
-        const float cs = cosf(rotation), sn = sinf(rotation);
-        const float ox = r * 0.42f, oy = -r * 0.30f;
-        const ImVec2 off(c.x + ox * cs - oy * sn, c.y + ox * sn + oy * cs);
-        dl->AddCircleFilled(off, r * 0.78f, ImGui::GetColorU32(ui_c().bg), 24);
+        // True transparent crescent path (no background-color cutout).
+        const float ang_gap = -kPi * 0.25f + rotation;
+        const float cg = cosf(ang_gap), sg = sinf(ang_gap);
+        const float ocx = cg * 0.05f, ocy = sg * 0.05f;
+        const float r_out = 0.34f;
+        const float half_span = 1.15f;
+        const float d_in = 0.25f;
+        const float icx = ocx + cg * d_in, icy = ocy + sg * d_in;
+        const float dx_rel = d_in - r_out * cosf(half_span);
+        const float dy_rel = r_out * sinf(half_span);
+        const float r_in = sqrtf(dx_rel * dx_rel + dy_rel * dy_rel);
+        const float phi = atan2f(dy_rel, dx_rel);
+
+        dl->PathClear();
+        const int out_segs = 20;
+        const float oa0 = ang_gap + half_span;
+        const float oa1 = ang_gap + kTwoPi - half_span;
+        for (int i = 0; i <= out_segs; ++i)
+        {
+            const float a = oa0 + (oa1 - oa0) * (float)i / (float)out_segs;
+            dl->PathLineTo(p(c, s, ocx + cosf(a) * r_out, ocy + sinf(a) * r_out));
+        }
+        const int in_segs = 14;
+        const float ia0 = ang_gap + kPi + phi;
+        const float ia1 = ang_gap + kPi - phi;
+        for (int i = 1; i < in_segs; ++i)
+        {
+            const float a = ia0 + (ia1 - ia0) * (float)i / (float)in_segs;
+            dl->PathLineTo(p(c, s, icx + cosf(a) * r_in, icy + sinf(a) * r_in));
+        }
+        dl->PathStroke(col, ImDrawFlags_Closed, t);
         break;
     }
     case UiIcon::Podcast:
-        // Microphone: capsule, grille, stand.
-        dl->AddRect(p(c, s, -0.22f, -0.44f), p(c, s, 0.22f, 0.08f), col, s * 0.18f, 0, t);
-        dl->AddLine(p(c, s, -0.14f, -0.20f), p(c, s, 0.14f, -0.20f), col, t);
-        dl->AddLine(p(c, s, -0.14f, -0.08f), p(c, s, 0.14f, -0.08f), col, t);
-        dl->PathClear();
-        dl->PathArcTo(p(c, s, 0.0f, 0.04f), h * 0.52f, 0.35f, 2.79f, 18);
-        dl->PathStroke(col, 0, t);
-        dl->AddLine(p(c, s, 0.0f, 0.56f), p(c, s, 0.0f, 0.40f), col, t);
-        dl->AddLine(p(c, s, -0.24f, 0.56f), p(c, s, 0.24f, 0.56f), col, t);
+        // Pill microphone capsule, cradle, stem, base.
+        dl->AddRect(p(c, s, -0.12f, -0.36f), p(c, s, 0.12f, 0.04f), col, s * 0.12f, 0, t);
+        stroke_arc(dl, c, s, 0.0f, -0.06f, 0.24f, 0.0f, kPi, col, t, 18);
+        stroke_line(dl, c, s, 0.0f, 0.18f, 0.0f, 0.34f, col, t);
+        stroke_line(dl, c, s, -0.16f, 0.34f, 0.16f, 0.34f, col, t);
         break;
     case UiIcon::Qr:
     {
-        // Three finder patterns and a few data modules.
-        const float q = 0.26f;
-        const float finders[3][2] = {{-0.26f, -0.26f}, {0.26f, -0.26f}, {-0.26f, 0.26f}};
-        for (const auto &f : finders)
-        {
-            dl->AddRect(p(c, s, f[0] - q * 0.5f, f[1] - q * 0.5f),
-                        p(c, s, f[0] + q * 0.5f, f[1] + q * 0.5f), col, s * 0.035f, 0, t);
-            dl->AddRectFilled(p(c, s, f[0] - 0.075f, f[1] - 0.075f),
-                              p(c, s, f[0] + 0.075f, f[1] + 0.075f), col, s * 0.02f);
-        }
-        const float m = 0.06f;
-        const float mods[4][2] = {{0.10f, 0.10f}, {0.28f, 0.10f}, {0.10f, 0.28f}, {0.28f, 0.28f}};
-        for (const auto &mo : mods)
-            dl->AddRectFilled(p(c, s, mo[0], mo[1]), p(c, s, mo[0] + m, mo[1] + m), col);
+        const float r = s * 0.045f;
+        dl->AddRect(p(c, s, -0.36f, -0.36f), p(c, s, -0.07f, -0.07f), col, r, 0, t);
+        dl->AddRect(p(c, s, 0.07f, -0.36f), p(c, s, 0.36f, -0.07f), col, r, 0, t);
+        dl->AddRect(p(c, s, -0.36f, 0.07f), p(c, s, -0.07f, 0.36f), col, r, 0, t);
+        dl->AddRectFilled(p(c, s, 0.08f, 0.08f), p(c, s, 0.19f, 0.19f), col, s * 0.02f);
+        const float corner[][2] = {{0.10f, 0.36f}, {0.36f, 0.36f}, {0.36f, 0.10f}};
+        stroke_poly(dl, c, s, corner, 3, false, col, t);
         break;
     }
     case UiIcon::Party:
     {
-        // Confetti / sparkle burst: a central dot with a few rays and dots.
-        dl->AddCircleFilled(c, h * 0.16f, col, 12);
-        const float rays[][2] = {
-            {0.00f, -0.46f}, {0.00f, 0.46f}, {-0.46f, 0.00f}, {0.46f, 0.00f},
-            {-0.34f, -0.34f}, {0.34f, -0.34f}, {-0.34f, 0.34f}, {0.34f, 0.34f}};
-        for (const auto &ray : rays)
-        {
-            const float len = (ray[0] == 0.0f || ray[1] == 0.0f) ? 0.72f : 0.58f;
-            dl->AddLine(p(c, s, ray[0] * len, ray[1] * len),
-                        p(c, s, ray[0], ray[1]), col, t);
-        }
+        // Four-point sparkle + small accent cross (distinct from Sun).
+        const float star[][2] = {
+            {-0.06f, -0.24f},
+            {0.032f, -0.032f},
+            {0.24f, 0.06f},
+            {0.032f, 0.152f},
+            {-0.06f, 0.36f},
+            {-0.152f, 0.152f},
+            {-0.36f, 0.06f},
+            {-0.152f, -0.032f},
+        };
+        stroke_poly(dl, c, s, star, 8, true, col, t);
+        stroke_line(dl, c, s, 0.14f, -0.24f, 0.34f, -0.24f, col, t);
+        stroke_line(dl, c, s, 0.24f, -0.34f, 0.24f, -0.14f, col, t);
         break;
     }
     case UiIcon::Video:
-    {
-        // A screen with a play badge: "watch the video".
-        dl->AddRect(p(c, s, -0.48f, -0.32f), p(c, s, 0.48f, 0.32f), col, s * 0.10f, 0, t);
-        dl->AddTriangleFilled(p(c, s, -0.11f, -0.15f), p(c, s, -0.11f, 0.15f),
-                              p(c, s, 0.17f, 0.0f), col);
+        dl->AddRect(p(c, s, -0.38f, -0.26f), p(c, s, 0.38f, 0.26f), col, s * 0.09f, 0, t);
+        dl->AddTriangleFilled(p(c, s, -0.08f, -0.12f), p(c, s, -0.08f, 0.12f), p(c, s, 0.14f, 0.0f), col);
         break;
-    }
     case UiIcon::Pencil:
     case UiIcon::Studio:
     {
-        // Pencil: shaft, nib and tail — "write lyrics" / rename.
-        dl->AddLine(p(c, s, -0.30f, 0.18f), p(c, s, 0.24f, -0.36f), col, t);
-        dl->AddLine(p(c, s, -0.12f, 0.36f), p(c, s, 0.42f, -0.18f), col, t);
-        dl->AddLine(p(c, s, 0.24f, -0.36f), p(c, s, 0.42f, -0.18f), col, t);
-        dl->AddTriangle(p(c, s, -0.30f, 0.18f), p(c, s, -0.12f, 0.36f),
-                        p(c, s, -0.46f, 0.46f), col, t);
+        const float body[][2] = {
+            {-0.34f, 0.34f},
+            {-0.30f, 0.14f},
+            {0.16f, -0.32f},
+            {0.32f, -0.16f},
+            {-0.14f, 0.30f},
+        };
+        stroke_poly(dl, c, s, body, 5, true, col, t);
+        stroke_line(dl, c, s, -0.30f, 0.14f, -0.14f, 0.30f, col, t);
         break;
     }
     case UiIcon::Expand:
     {
-        // Four corner brackets opening outward: "go full screen".
-        dl->AddLine(p(c, s, -0.42f, -0.42f), p(c, s, -0.16f, -0.42f), col, t);
-        dl->AddLine(p(c, s, -0.42f, -0.42f), p(c, s, -0.42f, -0.16f), col, t);
-        dl->AddLine(p(c, s, 0.42f, -0.42f), p(c, s, 0.16f, -0.42f), col, t);
-        dl->AddLine(p(c, s, 0.42f, -0.42f), p(c, s, 0.42f, -0.16f), col, t);
-        dl->AddLine(p(c, s, -0.42f, 0.42f), p(c, s, -0.16f, 0.42f), col, t);
-        dl->AddLine(p(c, s, -0.42f, 0.42f), p(c, s, -0.42f, 0.16f), col, t);
-        dl->AddLine(p(c, s, 0.42f, 0.42f), p(c, s, 0.16f, 0.42f), col, t);
-        dl->AddLine(p(c, s, 0.42f, 0.42f), p(c, s, 0.42f, 0.16f), col, t);
+        const float tl[][2] = {{-0.36f, -0.16f}, {-0.36f, -0.36f}, {-0.16f, -0.36f}};
+        const float tr[][2] = {{0.16f, -0.36f}, {0.36f, -0.36f}, {0.36f, -0.16f}};
+        const float br[][2] = {{0.36f, 0.16f}, {0.36f, 0.36f}, {0.16f, 0.36f}};
+        const float bl[][2] = {{-0.16f, 0.36f}, {-0.36f, 0.36f}, {-0.36f, 0.16f}};
+        stroke_poly(dl, c, s, tl, 3, false, col, t);
+        stroke_poly(dl, c, s, tr, 3, false, col, t);
+        stroke_poly(dl, c, s, br, 3, false, col, t);
+        stroke_poly(dl, c, s, bl, 3, false, col, t);
         break;
     }
     case UiIcon::Copy:
-    {
-        // Two offset frames: "copy to clipboard".
-        const float r = s * 0.12f;
-        dl->AddRect(p(c, s, -0.42f, -0.42f), p(c, s, 0.18f, 0.18f), col, r, 0, t);
+        dl->AddRect(p(c, s, -0.36f, -0.36f), p(c, s, 0.12f, 0.12f), col, s * 0.075f, 0, t);
         dl->PathClear();
-        dl->PathLineTo(p(c, s, 0.42f, -0.12f));
-        dl->PathLineTo(p(c, s, 0.42f, 0.42f));
-        dl->PathLineTo(p(c, s, -0.12f, 0.42f));
+        dl->PathLineTo(p(c, s, 0.22f, -0.12f));
+        path_arc(dl, c, s, 0.285f, -0.045f, 0.075f, -kPi * 0.5f, 0.0f, 6);
+        path_arc(dl, c, s, 0.285f, 0.285f, 0.075f, 0.0f, kPi * 0.5f, 6);
+        path_arc(dl, c, s, -0.045f, 0.285f, 0.075f, kPi * 0.5f, kPi, 6);
+        dl->PathLineTo(p(c, s, -0.12f, 0.22f));
         dl->PathStroke(col, 0, t);
         break;
-    }
     case UiIcon::CloudUp:
-    {
-        // Cloud outline with an upward arrow: "send to the account".
+        // Open-bottom cloud outline framing the upward arrow.
         dl->PathClear();
-        dl->PathLineTo(p(c, s, -0.30f, 0.20f));
-        dl->PathBezierCubicCurveTo(p(c, s, -0.52f, 0.20f), p(c, s, -0.54f, -0.08f),
-                                   p(c, s, -0.30f, -0.10f));
-        dl->PathBezierCubicCurveTo(p(c, s, -0.28f, -0.38f), p(c, s, 0.06f, -0.46f),
-                                   p(c, s, 0.14f, -0.22f));
-        dl->PathBezierCubicCurveTo(p(c, s, 0.40f, -0.26f), p(c, s, 0.50f, 0.02f),
-                                   p(c, s, 0.30f, 0.20f));
-        dl->PathLineTo(p(c, s, -0.30f, 0.20f));
+        dl->PathLineTo(p(c, s, -0.20f, 0.16f));
+        path_arc(dl, c, s, -0.25f, 0.02f, 0.14f, kPi * 0.5f, kPi * 1.48f, 10);
+        path_arc(dl, c, s, -0.04f, -0.09f, 0.22f, 3.278f, 6.08f, 14);
+        path_arc(dl, c, s, 0.22f, 0.01f, 0.15f, 4.42f, kPi * 2.5f, 10);
+        dl->PathLineTo(p(c, s, 0.20f, 0.16f));
         dl->PathStroke(col, 0, t);
-        dl->AddLine(p(c, s, 0.0f, 0.34f), p(c, s, 0.0f, -0.02f), col, t);
-        dl->AddLine(p(c, s, -0.14f, 0.12f), p(c, s, 0.0f, -0.02f), col, t);
-        dl->AddLine(p(c, s, 0.14f, 0.12f), p(c, s, 0.0f, -0.02f), col, t);
+        stroke_line(dl, c, s, 0.0f, 0.34f, 0.0f, 0.00f, col, t);
+        stroke_chevron_at(dl, c, s, 0.0f, -0.02f, 0.0f, 1.0f, 0.11f, col, t);
         break;
-    }
     case UiIcon::Info:
-    {
-        // Circled "i".
-        dl->AddCircle(c, s * 0.42f, col, 24, t);
-        dl->AddCircleFilled(p(c, s, 0.0f, -0.20f), s * 0.045f, col, 8);
-        dl->AddLine(p(c, s, 0.0f, -0.06f), p(c, s, 0.0f, 0.22f), col, t);
+        dl->AddCircle(c, s * 0.37f, col, 28, t);
+        dl->AddCircleFilled(p(c, s, 0.0f, -0.17f), s * 0.055f, col, 12);
+        stroke_line(dl, c, s, 0.0f, 0.00f, 0.0f, 0.20f, col, t);
         break;
-    }
     }
 }
 
@@ -362,15 +529,17 @@ bool ui_icon_button(const char *id, UiIcon icon, float hit_size, bool active, Im
     ImGui::InvisibleButton(id, ImVec2(hit_size, hit_size));
     const ui_kbd::ItemResult kb = ui_kbd::item(ui_m().radius_sm);
     const bool hovered = ImGui::IsItemHovered() || kb.focused;
-    bool clicked = ImGui::IsItemClicked() || kb.activated;
+    const bool clicked = ImGui::IsItemClicked() || kb.activated;
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 max(pos.x + hit_size, pos.y + hit_size);
     if (active)
         dl->AddRectFilled(pos, max, ui_accent_u32(0.18f), ui_m().radius_sm);
-    else if (hovered || kb.focused)
+    else if (hovered)
         dl->AddRectFilled(pos, max, ui_accent_u32(kb.focused ? 0.14f : 0.06f), ui_m().radius_sm);
-    const ImU32 col = color ? color : (active ? ui_accent_text_u32() : ((hovered || kb.focused) ? ui_text_u32() : ui_text_dim_u32()));
-    ui_draw_icon(dl, icon, ImVec2(pos.x + hit_size * 0.5f, pos.y + hit_size * 0.5f), hit_size * 0.46f, col, 1.6f);
+    const ImU32 col = color ? color : (active ? ui_accent_text_u32() : (hovered ? ui_text_u32() : ui_text_dim_u32()));
+    const float icon_s = hit_size * 0.52f;
+    const float thick = clampf(icon_s * 0.096f, 1.3f, 2.0f);
+    ui_draw_icon(dl, icon, ImVec2(pos.x + hit_size * 0.5f, pos.y + hit_size * 0.5f), icon_s, col, thick);
     if (tooltip && ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", tooltip);
     return clicked;
