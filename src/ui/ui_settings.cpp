@@ -192,10 +192,11 @@ void save_settings(const Settings &settings)
         << std::max(0, std::min(1, settings.lyrics_effect_style)) << ","
         << "\"lyrics_panel_open\":" << (settings.lyrics_panel_open ? "true" : "false") << ","
         << "\"lyrics_panel_width\":" << settings.lyrics_panel_width << ","
+        << "\"lyrics_line_bar\":" << (settings.lyrics_line_bar ? "true" : "false") << ","
         << "\"lyrics_immersive_translations\":"
         << (settings.lyrics_immersive_translations ? "true" : "false") << ","
         << "\"lyrics_immersive_align\":"
-        << std::max(0, std::min(1, settings.lyrics_immersive_align)) << ","
+        << std::max(0, std::min(2, settings.lyrics_immersive_align)) << ","
         << "\"lyrics_immersive_scale\":"
         << std::max(0.75f, std::min(1.35f, settings.lyrics_immersive_scale)) << ","
         << "\"lyrics_immersive_zen\":"
@@ -566,7 +567,7 @@ Settings load_settings()
                 get_bool("lyrics_immersive_translations");
         if (json.find("\"lyrics_immersive_align\"") != std::string::npos)
             s.lyrics_immersive_align =
-                std::max(0, std::min(1, (int)std::lround(get_float("lyrics_immersive_align"))));
+                std::max(0, std::min(2, (int)std::lround(get_float("lyrics_immersive_align"))));
         if (json.find("\"lyrics_immersive_scale\"") != std::string::npos)
         {
             const float sc = get_float("lyrics_immersive_scale");
@@ -591,6 +592,9 @@ Settings load_settings()
             if (w > 0.0f)
                 s.lyrics_panel_width = w;
         }
+        // Off when absent from older settings files.
+        if (json.find("\"lyrics_line_bar\"") != std::string::npos)
+            s.lyrics_line_bar = get_bool("lyrics_line_bar");
         // ui_scale: keep the struct default (1.0) when the key is absent
         // from an older settings file, and clamp to the slider's range.
         if (json.find("\"ui_scale\"") != std::string::npos)
@@ -3090,6 +3094,10 @@ void draw_settings_panel(AppState &state)
                                 &state.settings.lyrics_offset, -5.0f, 5.0f, "%+.2f s",
                                 "Positive shows lyrics later, negative earlier. Takes effect immediately."))
             save = true;
+        if (settings_toggle_row("##lyrics_line_bar", "Vertical bar indicator",
+                                &state.settings.lyrics_line_bar,
+                                "Show a vertical accent bar beside the active lyric line in the docked lyrics panel. Off by default."))
+            save = true;
 
         settings_group_label("Immersive lyrics");
         if (settings_toggle_row("##lyrics_translations", "Line translations",
@@ -3098,14 +3106,15 @@ void draw_settings_panel(AppState &state)
             save = true;
         settings_gap();
         {
-            static const char *align_modes[] = {"Centered stage", "Editorial left"};
-            const int am = std::max(0, std::min(1, state.settings.lyrics_immersive_align));
+            static const char *align_modes[] = {"Centered stage", "Editorial left",
+                                                "Editorial right"};
+            const int am = std::max(0, std::min(2, state.settings.lyrics_immersive_align));
             settings_row_label("Lyrics alignment", align_modes[am],
                                "Alignment for solo tracks in immersive mode. Multi-singer duets automatically split left and right.");
             ImGui::SetNextItemWidth(field_w);
             if (ImGui::Combo("##lyrics_immersive_align",
                              &state.settings.lyrics_immersive_align,
-                             align_modes, 2))
+                             align_modes, 3))
                 save = true;
         }
         settings_gap();

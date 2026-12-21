@@ -707,12 +707,14 @@ bool ui_touch_drag_zone_contains(float x, float y)
     return false;
 }
 
-void smooth_scroll_child()
+bool smooth_scroll_child_ex(float *applied_target)
 {
+    if (applied_target)
+        *applied_target = 0.0f;
     if (g_frame_scroll_consumed || g_frame_scroll_pixels == 0.0f)
-        return;
+        return false;
     if (!ImGui::IsWindowHovered())
-        return;
+        return false;
     g_frame_scroll_consumed = true;
 
     // Continuous consumption: same child received pixels on the previous
@@ -735,8 +737,16 @@ void smooth_scroll_child()
     const float applied = std::max(0.0f, std::min(requested, max_scroll));
     g_scroll_applied = applied;
     ImGui::SetScrollY(applied);
+    if (applied_target)
+        *applied_target = applied;
     if (applied != requested)
         scroll_clamp_feedback(applied - requested);
+    return true;
+}
+
+void smooth_scroll_child()
+{
+    (void)smooth_scroll_child_ex();
 }
 
 // Lyrics panel animation flag (see ui.h). Set by draw_lyrics_panel while its

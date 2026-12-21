@@ -310,6 +310,9 @@ void scroll_clamp_feedback(float unapplied);
 float take_scroll_clamp_feedback();
 void smooth_scroll_begin_frame();
 void smooth_scroll_child();
+// Same, but reports whether this child consumed this frame's wheel/touch
+// pixels and returns the scroll target it just scheduled.
+bool smooth_scroll_child_ex(float *applied_target = nullptr);
 // Cancels any in-flight wheel/touch fling (defined in the input layer).
 void reset_wheel_scroll();
 // Jump the current scroll child back to the top immediately. Drops the

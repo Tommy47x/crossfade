@@ -240,6 +240,9 @@ struct Settings
     // shown later), negative advances it. Applied to both the active-line
     // search and click-to-seek.
     float lyrics_offset = 0.0f;
+    // Vertical accent bar shown beside the active lyric line in the docked
+    // lyrics panel. Off by default.
+    bool lyrics_line_bar = false;
     // Immersive-lyrics intro/gap loader: 0 = clockwise progress ring,
     // 1 = disabled.
     int lyrics_effect_style = 0;
@@ -247,8 +250,9 @@ struct Settings
     // immersive lyrics view. Off keeps only the original lyric; the docked
     // panel is unaffected.
     bool lyrics_immersive_translations = true;
-    // Immersive-lyrics solo alignment: 0 = Centered stage, 1 = Editorial left.
-    // Multi-singer duet tracks automatically use Left/Right split alignment.
+    // Immersive-lyrics solo alignment: 0 = Centered stage, 1 = Editorial left,
+    // 2 = Editorial right. Multi-singer duet tracks automatically use
+    // Left/Right split alignment.
     int lyrics_immersive_align = 0;
     // Immersive-lyrics font size multiplier (0.75 .. 1.35).
     float lyrics_immersive_scale = 1.0f;
@@ -454,6 +458,7 @@ struct Settings
                endless_radio == o.endless_radio && ytdl_browser == o.ytdl_browser &&
                auth_mode == o.auth_mode && lyrics_panel_open == o.lyrics_panel_open &&
                lyrics_offset == o.lyrics_offset &&
+               lyrics_line_bar == o.lyrics_line_bar &&
                lyrics_effect_style == o.lyrics_effect_style &&
                lyrics_immersive_translations == o.lyrics_immersive_translations &&
                lyrics_immersive_align == o.lyrics_immersive_align &&
