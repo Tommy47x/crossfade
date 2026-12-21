@@ -2,6 +2,45 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.7.8 - 2026-12-21
+
+### New
+
+- **Top bar, sidebar and page-title redesign.** The toolbar is slimmer and
+  borderless, with centered Search + compact circular Refresh controls,
+  Back/Forward in a fixed left slot, and the Lyrics / Up Next / About tabs
+  lifted into the top-right slot. Page headings now live in the scrolling
+  content instead of the toolbar.
+- **Smooth sidebar morph.** Collapsing and expanding the sidebar (S, Ctrl+B,
+  or click the Crossfade logo) animates the width, centered icons and active
+  pill, fading section labels, folding playlist sections and gliding the
+  footer toggle/settings controls. Scrolled rails reset cleanly to the top.
+- **Browser-style navigation history.** Back/Forward track a 50-entry cursor
+  history with scroll restoration, Alt+Left/Right shortcuts and mouse
+  side-button support; search edits update the active entry in place.
+- **Richer lyrics.** Multi-source timed lyrics with duets, echo vocals and
+  cache v7; redesigned immersive stage, glass HUD, unified toolbar, energy
+  circle and sidebar sync controls.
+- **UI polish across the app.** Refreshed desktop theme, cards, stats and the
+  Infinity Blend app icon; refreshed vector icon set; restyled queue, context
+  menus, downloads filter/sort controls and sidebar sections; About tab gains
+  padded layout, cleaner high-contrast descriptions, clickable inline links,
+  scroll edge fades and a Retry lyrics action.
+- **Radio queueing.** Queue a generated radio station without interrupting the
+  currently playing song.
+
+### Fixes
+
+- Native stream resolution now recovers from stale or rejected URLs by
+  falling back through the resolver chain.
+- YouTube playlist playback resolves the correct source.
+- Lyrics parsing keeps trailing parenthetical echoes and preserves background
+  text across providers.
+- Sidebar collapse/expand no longer clips icons or jumps rows when the rail is
+  scrolled or section labels fade.
+- Download page filter, album/artist context actions, row actions, and About
+  tab metadata handle missing data and narrow widths more cleanly.
+
 ## 0.7.7 - 2026-12-11
 
 ### New
