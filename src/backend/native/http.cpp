@@ -201,6 +201,34 @@ HttpResult http_get(const std::string &url, const std::vector<HttpHeader> &heade
     return out;
 }
 
+bool probe_stream_url(const std::string &url)
+{
+    Url u;
+    if (!split_url(url, u))
+        return false;
+#if !defined(P100_HAVE_OPENSSL)
+    if (u.scheme == "https")
+        return false;
+#endif
+    // Dedicated short-timeout client: a probe must never hold up the
+    // foreground play path or inherit a stale keep-alive socket from another
+    // request thread.
+    httplib::Client cli((u.scheme == "https" ? "https://" : "http://") + u.host +
+                        ":" + std::to_string(u.port));
+    cli.set_connection_timeout(3, 0);
+    cli.set_read_timeout(6, 0);
+    cli.set_write_timeout(6, 0);
+    cli.set_follow_location(true);
+    httplib::Headers headers;
+    headers.emplace("Range", "bytes=0-2047");
+    headers.emplace("User-Agent",
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+    headers.emplace("Referer", "https://www.youtube.com/");
+    auto res = cli.Get(u.path.c_str(), headers);
+    return res && (res->status == 206 || res->status == 200) && !res->body.empty();
+}
+
 HttpResult http_post_json(const std::string &url, const std::string &body,
                           const std::vector<HttpHeader> &headers,
                           std::string &cookie_jar)

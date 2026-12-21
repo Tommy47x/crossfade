@@ -2763,6 +2763,12 @@ def _throttle_remaining():
         return max(0.0, _rate_limit_until - time.time())
 
 
+def _clear_throttle():
+    global _rate_limit_until
+    with _rate_limit_lock:
+        _rate_limit_until = 0.0
+
+
 def _note_throttle(message):
     global _rate_limit_until
     if not _is_throttle_error(message):
@@ -2936,6 +2942,10 @@ def get_stream_url(video_id, fresh=False):
         with _stream_lock:
             _stream_cache.pop(video_id, None)
         _drop_fallback_id(video_id)
+        # `fresh` is the user-facing retry after mpv rejected a URL. Do not
+        # stay pinned to a single throttled client: allow the full cascade
+        # again (a real 429/bot-check on this attempt re-arms the cooldown).
+        _clear_throttle()
     else:
         _load_stream_disk()
         with _stream_lock:
@@ -2988,6 +2998,7 @@ def get_stream_url(video_id, fresh=False):
             _cache_stream_url(video_id, url)
             _warm_client = _client_from_url(url) or client_arg
             _save_stream_disk()
+            _clear_throttle()
             return {'url': url, 'id': video_id}
         last_url = url
         last_error = ("resolved URL rejected at fetch "
@@ -3003,6 +3014,7 @@ def get_stream_url(video_id, fresh=False):
     if fallback:
         _cache_stream_url(video_id, fallback)
         _save_stream_disk()
+        _clear_throttle()
         return {'url': fallback, 'id': video_id}
     if not js_available:
         last_error = _missing_runtime_hint(last_error)

@@ -5178,6 +5178,19 @@ static std::string try_native_stream(const std::string &video_id)
     }
 }
 
+// Drop every native resolver cooldown and the cached watch-page session. A
+// session that has started handing out URLs googlevideo later rejects (403)
+// keeps doing so on every retry; refreshing it is what makes a restart fix
+// playback, so a fresh resolve after a player load failure does the same.
+static void reset_native_resolver_state()
+{
+    g_native_stream_failures.store(0, std::memory_order_relaxed);
+    g_native_stream_cooldown_ms.store(0, std::memory_order_relaxed);
+    g_web_failures.store(0, std::memory_order_relaxed);
+    g_web_cooldown_ms.store(0, std::memory_order_relaxed);
+    native::reset_session();
+}
+
 static thread_local bool g_fetch_native_fallback = false;
 
 std::string fetch_stream_url(const std::string &video_id)
@@ -5295,12 +5308,30 @@ std::string fetch_stream_url_fresh(const std::string &video_id)
     g_fetch_native_fallback = false;
     if (is_local_media_id(video_id))
         return "";
+    // A fresh resolve follows an mpv load failure, so the URL it was handed
+    // was refused at playback. Keep the fast native path first, but rotate
+    // the watch-page session and verify the resolved URL with a cheap range
+    // probe before handing it to mpv again. The old session can keep issuing
+    // googlevideo URLs that 403; one retry with a new session usually yields a
+    // playable one without touching the slow yt-dlp path. Python is only the
+    // last resort if native still cannot produce a playable URL.
+    reset_native_resolver_state();
     if (native_backend_enabled() && native::http_available())
     {
-        if (std::string native_url = try_native_stream(video_id); !native_url.empty())
-            return native_url;
-        g_fetch_native_fallback = true;
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            std::string native_url = try_native_stream(video_id);
+            if (native_url.empty())
+                break;
+            if (native::probe_stream_url(native_url))
+                return native_url;
+            fprintf(stderr,
+                    "[native] fresh %s: resolved URL rejected by probe (attempt %d)\n",
+                    video_id.c_str(), attempt + 1);
+            reset_native_resolver_state();
+        }
     }
+    g_fetch_native_fallback = true;
     const auto t0 = std::chrono::steady_clock::now();
     std::string response = send_play_command("play_fresh " + video_id);
     const long long py_ms = (long long)std::chrono::duration_cast<

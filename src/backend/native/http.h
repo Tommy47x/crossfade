@@ -36,6 +36,11 @@ HttpResult http_post_json(const std::string &url, const std::string &body,
                           const std::vector<HttpHeader> &headers,
                           std::string &cookie_jar);
 
+// Cheap playability check for a resolved media URL: open-ended range request
+// with the same headers mpv uses, succeed on 200/206 with any body bytes.
+// Never returns or buffers the whole stream (the request asks for 2 KB).
+bool probe_stream_url(const std::string &url);
+
 // True when the build has a TLS client (OpenSSL). The native resolver cannot
 // talk to YouTube without it.
 bool http_available();

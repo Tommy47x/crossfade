@@ -625,7 +625,15 @@ bool player_call(const std::string &video_id, bool refresh, jsonv::Value &root,
     const auto total_start = std::chrono::steady_clock::now();
 
     const std::string account = account_cookies();
-    if (refresh || !session_fresh(g_session) || account != g_session.account)
+    bool reuse_session = false;
+    bool session_account = false;
+    {
+        std::lock_guard<std::mutex> lock(g_session_mutex);
+        reuse_session = !refresh && session_fresh(g_session) &&
+                        account == g_session.account;
+        session_account = !g_session.account.empty();
+    }
+    if (!reuse_session)
     {
         trace.session_hit = false;
         trace.session_refreshed = refresh;
@@ -635,7 +643,7 @@ bool player_call(const std::string &video_id, bool refresh, jsonv::Value &root,
     else
     {
         trace.session_hit = true;
-        trace.account = !g_session.account.empty();
+        trace.account = session_account;
     }
 
     std::string cookies, visitor;
@@ -781,8 +789,15 @@ WebStreamResult resolve_web_stream(const std::string &video_id)
         return out;
     }
     const std::string account = account_cookies();
-    if (!session_fresh(g_session) || account != g_session.account ||
-        g_session.player_js_url.empty() || g_session.client_version.empty())
+    bool reuse_session = false;
+    {
+        std::lock_guard<std::mutex> lock(g_session_mutex);
+        reuse_session = session_fresh(g_session) &&
+                        account == g_session.account &&
+                        !g_session.player_js_url.empty() &&
+                        !g_session.client_version.empty();
+    }
+    if (!reuse_session)
     {
         if (!refresh_session(out.trace))
         {
@@ -1011,7 +1026,12 @@ bool search_root(const std::string &query, const std::string &params,
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
     const auto start = std::chrono::steady_clock::now();
-    if (!session_fresh(g_session) && !refresh_session(trace))
+    bool reuse_session = false;
+    {
+        std::lock_guard<std::mutex> lock(g_session_mutex);
+        reuse_session = session_fresh(g_session);
+    }
+    if (!reuse_session && !refresh_session(trace))
     {
         error = trace.error;
         record(trace);
@@ -1230,7 +1250,12 @@ bool watch_next(const std::string &video_id, std::string &json, std::string &err
     }
     ResolveTrace trace;
     trace.video_id = video_id;
-    if (!session_fresh(g_session) && !refresh_session(trace))
+    bool reuse_session = false;
+    {
+        std::lock_guard<std::mutex> lock(g_session_mutex);
+        reuse_session = session_fresh(g_session);
+    }
+    if (!reuse_session && !refresh_session(trace))
     {
         error = trace.error;
         return false;
@@ -1485,7 +1510,12 @@ std::vector<ResolveTrace> recent_traces()
 
 bool get_session(std::string &cookies, std::string &visitor, std::string &error)
 {
-    if (!session_fresh(g_session))
+    bool reuse_session = false;
+    {
+        std::lock_guard<std::mutex> lock(g_session_mutex);
+        reuse_session = session_fresh(g_session);
+    }
+    if (!reuse_session)
     {
         ResolveTrace trace;
         if (!refresh_session(trace))
