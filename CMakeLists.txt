@@ -93,6 +93,8 @@ if(CROSSFADE_ENABLE_ONNX_SYNC)
     # cache (build/onnxruntime) and a source-tree third_party folder. The
     # versioned release archive nests headers under onnxruntime-<os>-<arch>-<ver>.
     file(GLOB _ORT_HEADER_CANDIDATES
+        "${CMAKE_SOURCE_DIR}/build/onnxruntime-dml/*/include/onnxruntime_cxx_api.h"
+        "${CMAKE_SOURCE_DIR}/build/onnxruntime-dml/include/onnxruntime_cxx_api.h"
         "${CMAKE_BINARY_DIR}/onnxruntime/include/onnxruntime_cxx_api.h"
         "${CMAKE_BINARY_DIR}/onnxruntime/*/include/onnxruntime_cxx_api.h"
         "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/include/onnxruntime_cxx_api.h"
@@ -207,6 +209,7 @@ add_library(crossfade_align_core STATIC
     src/align/align_onnx.cpp
     src/align/align_audio.cpp
     src/align/align_cache.cpp
+    src/align/align_profile.cpp
     src/align/align_pipeline.cpp
     src/playback/automix.cpp
 )

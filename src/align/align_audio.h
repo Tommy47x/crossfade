@@ -27,7 +27,8 @@ bool separate_vocals_to_16k_mono(const std::string &audio_path,
                                  const std::string &tmp_dir,
                                  std::vector<float> &samples_16k,
                                  const std::function<void(int)> &progress,
-                                 std::string &error, int device_id = 0);
+                                 std::string &error, int device_id = 0,
+                                 const std::string &profile_prefix = "stage1");
 
 // Stage 1b: run the same MDX runner on an already-isolated 16 kHz mono vocal
 // stem to produce a lead-only 16 kHz mono stem (caller subtracts for backing).
@@ -38,7 +39,8 @@ bool separate_stem_to_16k_mono(const std::vector<float> &stem_16k,
                                const std::string &tmp_dir,
                                std::vector<float> &lead_16k,
                                const std::function<void(int)> &progress,
-                               std::string &error, int device_id = 0);
+                               std::string &error, int device_id = 0,
+                               const std::string &profile_prefix = "stage1b");
 
 void compute_rms_envelope(const std::vector<float> &samples, int hop_samples,
                           std::vector<float> &rms);

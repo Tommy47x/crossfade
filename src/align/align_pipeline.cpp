@@ -6,6 +6,7 @@
 #include "align_diarize.h"
 #endif
 #include "align_onnx.h"
+#include "align_profile.h"
 #include "align_text.h"
 #include "paths.h"
 
@@ -104,9 +105,16 @@ bool run_emissions_window(const std::vector<float> &audio_all, double win_start_
         error = "Alignment audio window is empty";
         return false;
     }
-    const int64_t win_samples = 25 * kAlignSampleRate;
-    const int64_t step_samples = 20 * kAlignSampleRate; // 5 s overlap
-    const double overlap_trim = 2.5;
+    // Fixed-shape DML runs one 12 s chunk without overlap so the whole graph
+    // fuses on GPU (much faster than the dynamic 25 s/20 s overlap path);
+    // CPU and anchored runs keep the dynamic 25 s window with 5 s overlap.
+    const int64_t model_fixed = model.fixed_sequence_samples();
+    const double win_sec =
+        model_fixed > 0 ? (double)model_fixed / (double)kAlignSampleRate : 25.0;
+    const double step_sec = model_fixed > 0 ? win_sec : 20.0;
+    const int64_t win_samples = (int64_t)std::llround(win_sec * kAlignSampleRate);
+    const int64_t step_samples = (int64_t)std::llround(step_sec * kAlignSampleRate);
+    const double overlap_trim = step_sec < win_sec ? (win_sec - step_sec) * 0.5 : 0.0;
     const int64_t total = end_sample - start_sample;
     const int chunks = (int)((total + step_samples - 1) / step_samples);
     if (work_total < 0)
@@ -123,6 +131,12 @@ bool run_emissions_window(const std::vector<float> &audio_all, double win_start_
             error = "Audio chunk is empty";
             return false;
         }
+        const size_t fixed_len = model_fixed > 0 ? (size_t)model_fixed : chunk.size();
+        const bool padded_fixed = model_fixed > 0 && chunk.size() < fixed_len;
+        const double model_input_dur =
+            padded_fixed ? (double)fixed_len / (double)kAlignSampleRate : 0.0;
+        if (padded_fixed)
+            chunk.resize(fixed_len, 0.0f);
         std::vector<float> logits;
         int model_frames = 0;
         int model_vocab = 0;
@@ -143,8 +157,11 @@ bool run_emissions_window(const std::vector<float> &audio_all, double win_start_
         const double chunk_start = (double)cs / sr;
         const double chunk_end = (double)ce / sr;
         const double chunk_dur = chunk_end - chunk_start;
-        // Dynamic frame duration; never assume a fixed 20 ms stride.
-        const double frame_dur = chunk_dur / (double)model_frames;
+        // Dynamic frame duration; never assume a fixed 20 ms stride. With a
+        // fixed-shape DML input the padded length defines the frame grid while
+        // keep ranges still clip to the real audio end.
+        const double frame_grid_dur = padded_fixed ? model_input_dur : chunk_dur;
+        const double frame_dur = frame_grid_dur / (double)model_frames;
         if (!(frame_dur > 0.0) || !std::isfinite(frame_dur))
         {
             error = "CTC model produced an invalid frame duration";
@@ -386,6 +403,7 @@ bool choose_stem(const AlignOptions &opt, const std::string &cache_dir,
     if (use_vocal_sep)
     {
         const std::string tmp_dir = cache_dir + "/tmp";
+        ProfileScope stage1_total("stage1_total");
         if (!separate_vocals_to_16k_mono(
                 audio_path, vocal_model, mdx_meta, opt.ep, opt.threads, tmp_dir,
                 samples,
@@ -393,12 +411,13 @@ bool choose_stem(const AlignOptions &opt, const std::string &cache_dir,
                     progress.emit("Separating vocals", std::clamp(pct * 55 / 100, 0, 55),
                                   "Separating vocals");
                 },
-                error, opt.device_id))
+                error, opt.device_id, "stage1"))
             return false;
         progress.emit("Separating vocals", 55, "Separating vocals");
     }
     else
     {
+        ProfileScope decode_scope("decode");
         progress.emit("Loading audio", 10, "Loading audio");
         if (!decode_mono_16k(audio_path, samples, error))
             return false;
@@ -929,6 +948,7 @@ bool align_backing_parts(const std::vector<RawLyricLine> &raw_lines,
 bool run_alignment(const AlignOptions &options, const ProgressCallback &progress,
                    AlignmentResult &out)
 {
+    ProfileScope total_scope("total");
     out = AlignmentResult{};
     const std::string cache_dir = options.cache_dir.empty() ? default_align_cache_dir()
                                                             : options.cache_dir;
@@ -1127,6 +1147,7 @@ bool run_alignment(const AlignOptions &options, const ProgressCallback &progress
     std::vector<float> backing_rms;
     if (use_karaoke_sep)
     {
+        ProfileScope stage1b_total("stage1b_total");
         MdxMeta karaoke_meta;
         if (!load_mdx_meta(karaoke_model, karaoke_meta, error))
         {
@@ -1167,7 +1188,7 @@ bool run_alignment(const AlignOptions &options, const ProgressCallback &progress
                                       std::clamp(30 + pct * 25 / 100, 0, 55),
                                       "Separating lead/backing");
                     },
-                    error, options.device_id))
+                    error, options.device_id, "stage1b"))
             {
                 out.error = error;
                 return false;
@@ -1193,16 +1214,9 @@ bool run_alignment(const AlignOptions &options, const ProgressCallback &progress
         }
     }
 
-    CtcOnnxModel ctc_model;
-    if (!ctc_model.load(align_model, options.ep, options.threads, error,
-                        options.device_id))
-    {
-        out.error = error;
-        return false;
-    }
-
-    // Decide anchor strategy: valid line timestamps on every sung line, else
-    // fall back to full-song alignment.
+    // Decide anchor strategy before loading the CTC session: DML uses a
+    // fixed 12 s sequence shape for full-song runs (single fused graph,
+    // lower dispatch overhead); line-anchored windows stay dynamic.
     bool use_anchors = effective_anchors;
     if (use_anchors)
     {
@@ -1218,8 +1232,21 @@ bool run_alignment(const AlignOptions &options, const ProgressCallback &progress
                 use_anchors = false;
         }
     }
+    CtcOnnxModel ctc_model;
+    std::string ep_lower = options.ep;
+    for (char &c : ep_lower)
+        c = (char)std::tolower((unsigned char)c);
+    const bool wants_dml = ep_lower.empty() || ep_lower == "auto" || ep_lower == "dml";
+    const int64_t fixed_ctc_samples =
+        (!use_anchors && wants_dml && dml_compiled()) ? (int64_t)12 * kAlignSampleRate : 0;
+    if (!ctc_model.load(align_model, options.ep, options.threads, error,
+                        options.device_id, fixed_ctc_samples))
+    {
+        out.error = error;
+        return false;
+    }
+
     // Re-check the cache key with the effective anchor mode (a timestamp
-    // mismatch could not happen here, but keeping schema/key exact is cheap).
     progress.emit("Aligning lyrics", 56, "Aligning lyrics");
     std::vector<LineTiming> timings;
     if (!align_all_lines(raw_lines, prepared, vocab, align_samples, align_rms,
@@ -1272,6 +1299,7 @@ bool run_alignment(const AlignOptions &options, const ProgressCallback &progress
 #endif
 
     // Strict monotonic sanitization after centisecond rounding.
+    ProfileScope clamp_write_scope("clamp_write");
     sanitize_and_round_timings(timings);
 
     out = AlignmentResult{};

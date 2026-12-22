@@ -1,6 +1,7 @@
 #include "align_audio.h"
 #include "align_cache.h"
 #include "align_fft.h"
+#include "align_profile.h"
 #include "paths.h"
 
 #include <algorithm>
@@ -410,11 +411,13 @@ static bool run_mdx_on_raw_stereo(const std::string &raw_in, uint64_t input_fram
                                   int threads,
                                   std::vector<float> &samples_16k,
                                   const std::function<void(int)> &progress,
-                                  std::string &error, int device_id)
+                                  std::string &error, int device_id,
+                                  const std::string &profile_prefix)
 {
     samples_16k.clear();
     error.clear();
     MdxVocalModel model;
+    model.set_profile_prefix(profile_prefix);
     if (!model.load(vocal_model_path, meta, ep, threads, error, device_id))
     {
         return false;
@@ -612,7 +615,8 @@ bool separate_vocals_to_16k_mono(const std::string &audio_path,
                                  const std::string &tmp_dir,
                                  std::vector<float> &samples_16k,
                                  const std::function<void(int)> &progress,
-                                 std::string &error, int device_id)
+                                 std::string &error, int device_id,
+                                 const std::string &profile_prefix)
 {
     samples_16k.clear();
     error.clear();
@@ -632,9 +636,13 @@ bool separate_vocals_to_16k_mono(const std::string &audio_path,
         std::filesystem::remove(raw_stem, ec);
     };
     const std::string ffmpeg = find_ffmpeg();
+    const auto dec_t0 = std::chrono::steady_clock::now();
     const int dec_code = run_silent({
         ffmpeg, "-v", "error", "-y", "-i", audio_path, "-vn", "-map_metadata", "-1",
         "-acodec", "pcm_f32le", "-f", "f32le", "-ac", "2", "-ar", "44100", raw_in});
+    profile_add("decode",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - dec_t0)
+                    .count());
     if (dec_code != 0)
     {
         cleanup();
@@ -655,7 +663,8 @@ bool separate_vocals_to_16k_mono(const std::string &audio_path,
     }
     const bool ok = run_mdx_on_raw_stereo(raw_in, input_frames, raw_stem,
                                           vocal_model_path, meta, ep, threads,
-                                          samples_16k, progress, error, device_id);
+                                          samples_16k, progress, error, device_id,
+                                          profile_prefix);
     cleanup();
     return ok;
 }
@@ -667,7 +676,8 @@ bool separate_stem_to_16k_mono(const std::vector<float> &stem_16k,
                                const std::string &tmp_dir,
                                std::vector<float> &lead_16k,
                                const std::function<void(int)> &progress,
-                               std::string &error, int device_id)
+                               std::string &error, int device_id,
+                               const std::string &profile_prefix)
 {
     lead_16k.clear();
     error.clear();
@@ -720,7 +730,8 @@ bool separate_stem_to_16k_mono(const std::vector<float> &stem_16k,
     }
     const bool ok = run_mdx_on_raw_stereo(raw_in, input_frames, raw_stem,
                                           stem_model_path, meta, ep, threads,
-                                          lead_16k, progress, error, device_id);
+                                          lead_16k, progress, error, device_id,
+                                          profile_prefix);
     cleanup();
     return ok;
 }

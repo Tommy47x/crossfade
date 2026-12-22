@@ -50,6 +50,12 @@ struct AnalyzeOptions
     std::string audio_path;
     std::string out_path;
     std::string beat_model;
+    std::string beat_backend = "auto"; // auto | dsp | beat-this | onnx
+    std::string key_model;             // optional ONNX key detector slot
+    std::string ep = "auto";
+    int threads = 0;
+    int device_id = 0;
+    bool require_gpu = false;
     bool force = false;
 };
 

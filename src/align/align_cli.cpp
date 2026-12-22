@@ -1,4 +1,6 @@
+#include "align_onnx.h"
 #include "align_pipeline.h"
+#include "align_profile.h"
 #include "playback/automix.h"
 #include "json_value.h"
 
@@ -25,8 +27,11 @@ namespace
 {
 bool g_daemon_requested = false;
 bool g_background_requested = false;
+bool g_require_gpu = false;
 std::string g_mode = "auto-sync";
 std::string g_beat_model;
+std::string g_beat_backend = "auto";
+std::string g_key_model;
 
 void apply_background_priority()
 {
@@ -153,7 +158,9 @@ void print_usage()
         "                  [--enable-diarization] [--seg-model <onnx>]\n"
         "                  [--embed-model <onnx>] [--num-speakers auto|N]\n"
         "                  [--device-id N] [--daemon] [--background]\n"
-        "                  [--mode auto-sync|mix-analyze] [--beat-model <onnx>]\n");
+        "                  [--mode auto-sync|mix-analyze] [--beat-model <onnx>]\n"
+        "                  [--beat-backend auto|dsp|beat-this] [--key-model <onnx>]\n"
+        "                  [--require-gpu]\n");
 }
 
 int run_daemon()
@@ -343,6 +350,14 @@ int main(int argc, char **argv)
         {
             if (!value(g_beat_model)) { std::fprintf(stderr, "Missing --beat-model value\n"); return 2; }
         }
+        else if (a == "--beat-backend")
+        {
+            if (!value(g_beat_backend)) { std::fprintf(stderr, "Missing --beat-backend value\n"); return 2; }
+        }
+        else if (a == "--key-model")
+        {
+            if (!value(g_key_model)) { std::fprintf(stderr, "Missing --key-model value\n"); return 2; }
+        }
         else if (a == "--align-model")
         {
             if (!value(opt.align_model)) { std::fprintf(stderr, "Missing --align-model value\n"); return 2; }
@@ -365,6 +380,8 @@ int main(int argc, char **argv)
             opt.no_vocal_sep = true;
         else if (a == "--progress-json")
             opt.progress_json = true;
+        else if (a == "--require-gpu")
+            g_require_gpu = true;
         else if (a == "--track-id")
         {
             if (!value(opt.track_id)) { std::fprintf(stderr, "Missing --track-id value\n"); return 2; }
@@ -414,10 +431,18 @@ int main(int argc, char **argv)
                 std::fprintf(stderr, "Missing --audio\n");
             return 2;
         }
+        align::profile_reset();
+        align::set_require_gpu(g_require_gpu);
         automix::AnalyzeOptions mo;
         mo.audio_path = opt.audio_path;
         mo.out_path = opt.out_path;
         mo.beat_model = g_beat_model;
+        mo.beat_backend = g_beat_backend;
+        mo.key_model = g_key_model;
+        mo.ep = opt.ep;
+        mo.threads = opt.threads;
+        mo.device_id = opt.device_id;
+        mo.require_gpu = g_require_gpu;
         mo.force = opt.force;
         automix::AnalyzeProgress progress;
         progress = [&](const std::string &stage, int percent) {
@@ -432,6 +457,7 @@ int main(int argc, char **argv)
         std::string err;
         if (!automix::analyze_audio(mo, analysis, progress, err))
         {
+            align::profile_log("timing");
             if (opt.progress_json)
                 std::printf("{\"status\":\"error\",\"error\":\"%s\"}\n",
                             json_escape(err).c_str());
@@ -439,6 +465,7 @@ int main(int argc, char **argv)
                 std::fprintf(stderr, "Mix analysis failed: %s\n", err.c_str());
             return 1;
         }
+        align::profile_log("timing");
         if (opt.progress_json)
             std::printf("{\"status\":\"ok\",\"out\":\"%s\",\"bpm\":%.2f,\"key\":\"%s\",\"camelot\":\"%s\"}\n",
                         json_escape(opt.out_path).c_str(), analysis.bpm,
@@ -481,8 +508,25 @@ int main(int argc, char **argv)
         }
     };
 
+    align::profile_reset();
+    align::set_require_gpu(g_require_gpu);
     align::AlignmentResult result;
     const bool ok = align::run_alignment(opt, progress, result);
+    const std::string provider = align::onnx_last_provider();
+    std::fprintf(stderr, "[crossfade-align] provider=%s\n", provider.c_str());
+    align::profile_log("timing");
+    if (ok && g_require_gpu &&
+        provider.rfind("DirectML", 0) != 0)
+    {
+        if (opt.progress_json)
+            std::printf("{\"status\":\"error\",\"error\":\"GPU required but "
+                        "provider is %s\"}\n",
+                        json_escape(provider).c_str());
+        else
+            std::fprintf(stderr, "GPU required but provider is %s\n",
+                         provider.c_str());
+        return 1;
+    }
     if (!ok)
     {
         if (opt.progress_json)

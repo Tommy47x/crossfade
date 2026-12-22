@@ -1,4 +1,5 @@
 #include "align_onnx.h"
+#include "align_profile.h"
 #include "json_value.h"
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -14,6 +16,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include <chrono>
 #ifdef CROSSFADE_ENABLE_ONNX_SYNC
 #include <onnxruntime_cxx_api.h>
 #endif
@@ -50,10 +53,19 @@ std::string read_text_file(const std::string &path)
 
 std::mutex g_provider_mutex;
 std::string g_last_provider = "CPU";
+std::atomic<bool> g_require_gpu{false};
 void set_last_provider(const std::string &p)
 {
     std::lock_guard<std::mutex> lock(g_provider_mutex);
     g_last_provider = p;
+}
+void set_require_gpu(bool strict)
+{
+    g_require_gpu.store(strict, std::memory_order_release);
+}
+bool require_gpu()
+{
+    return g_require_gpu.load(std::memory_order_acquire);
 }
 std::string get_last_provider()
 {
@@ -194,9 +206,19 @@ bool load_mdx_meta(const std::string &model_path, MdxMeta &out, std::string &err
 #ifdef CROSSFADE_ENABLE_ONNX_SYNC
 namespace
 {
+bool ort_verbose()
+{
+    const char *v = std::getenv("CROSSFADE_ORT_VERBOSE");
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
 struct OrtSessionState
 {
-    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "crossfade-align"};
+    static OrtLoggingLevel env_log_level()
+    {
+        return ort_verbose() ? ORT_LOGGING_LEVEL_VERBOSE : ORT_LOGGING_LEVEL_WARNING;
+    }
+    Ort::Env env{env_log_level(), "crossfade-align"};
     std::unique_ptr<Ort::Session> session;
     std::vector<std::string> input_names_storage;
     std::vector<std::string> output_names_storage;
@@ -204,6 +226,8 @@ struct OrtSessionState
     std::vector<const char *> output_names;
     std::vector<std::vector<int64_t>> input_shapes;
     std::vector<ONNXTensorElementDataType> input_types;
+    bool used_dml = false;
+    int64_t fixed_sequence_length = 0;
 };
 
 void try_append_ep(Ort::SessionOptions &opts, const std::string &ep, bool &used,
@@ -282,8 +306,8 @@ bool try_append_dml(Ort::SessionOptions &opts, int device_id, std::string &reaso
 
 bool configure_session_options(Ort::SessionOptions &opts, const std::string &ep,
                                int threads, int device_id, bool allow_dml,
-                               std::string &error, bool &used_dml,
-                               bool &used_xnnpack)
+                               int64_t fixed_sequence_length, std::string &error,
+                               bool &used_dml, bool &used_xnnpack)
 {
     used_dml = false;
     used_xnnpack = false;
@@ -291,6 +315,18 @@ bool configure_session_options(Ort::SessionOptions &opts, const std::string &ep,
     opts.SetIntraOpNumThreads(n_threads);
     opts.SetInterOpNumThreads(1);
     opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    if (const char *v = std::getenv("CROSSFADE_ORT_PROFILE"))
+    {
+        if (*v)
+        {
+#ifdef _WIN32
+            const std::wstring wprof = std::filesystem::u8path(v).wstring();
+            opts.EnableProfiling(wprof.c_str());
+#else
+            opts.EnableProfiling(v);
+#endif
+        }
+    }
     std::string want = ep;
     for (char &c : want)
         c = (char)std::tolower((unsigned char)c);
@@ -303,6 +339,19 @@ bool configure_session_options(Ort::SessionOptions &opts, const std::string &ep,
         if (try_append_dml(opts, device_id, reason))
         {
             used_dml = true;
+            if (fixed_sequence_length > 0)
+            {
+                try
+                {
+                    opts.AddFreeDimensionOverrideByName("batch_size", 1);
+                    opts.AddFreeDimensionOverrideByName("sequence_length",
+                                                        fixed_sequence_length);
+                }
+                catch (const std::exception &e)
+                {
+                    log_line(std::string("Fixed-shape override failed: ") + e.what());
+                }
+            }
             const std::string adapter = dml_adapter_name(device_id);
             log_line("DirectML execution provider selected: " + adapter);
             set_last_provider("DirectML " + adapter);
@@ -315,17 +364,32 @@ bool configure_session_options(Ort::SessionOptions &opts, const std::string &ep,
 #else
     (void)device_id;
     (void)allow_dml;
+    (void)fixed_sequence_length;
 #endif
 
+    const bool strict = require_gpu();
     if (want == "auto")
     {
 #if defined(CROSSFADE_USE_DML) && defined(_WIN32)
         if (allow_dml && select_dml())
             return true;
+        if (strict)
+        {
+            error = "DirectML execution provider could not be initialized "
+                    "(--require-gpu)";
+            return false;
+        }
 #else
 #if defined(_WIN32)
         log_line("DirectML not compiled in this build; using CPU execution provider");
+#else
+        log_line("DirectML not available on this platform/build; using CPU execution provider");
 #endif
+        if (strict)
+        {
+            error = "DirectML support is not compiled in this build (--require-gpu)";
+            return false;
+        }
 #endif
         set_last_provider("CPU");
         log_line("CPU execution provider selected");
@@ -333,6 +397,11 @@ bool configure_session_options(Ort::SessionOptions &opts, const std::string &ep,
     }
     if (want == "cpu")
     {
+        if (strict)
+        {
+            error = "--require-gpu rejects --ep cpu";
+            return false;
+        }
         set_last_provider("CPU");
         log_line("CPU execution provider selected");
         return true;
@@ -342,11 +411,21 @@ bool configure_session_options(Ort::SessionOptions &opts, const std::string &ep,
 #if defined(CROSSFADE_USE_DML) && defined(_WIN32)
         if (allow_dml && select_dml())
             return true;
+        if (strict)
+        {
+            error = "DirectML execution provider unavailable (--require-gpu)";
+            return false;
+        }
         log_line("Warning: DirectML was requested but could not be initialized; "
                  "falling back to CPU");
         set_last_provider("CPU");
         return true;
 #else
+        if (strict)
+        {
+            error = "DirectML provider is not compiled in this build (--require-gpu)";
+            return false;
+        }
         log_line("Warning: DirectML was requested but this build has no DirectML "
                  "provider; falling back to CPU");
         set_last_provider("CPU");
@@ -401,7 +480,8 @@ std::wstring session_path_wide(const std::string &path)
 }
 
 bool create_session(const std::string &model_path, const std::string &ep, int threads,
-                    int device_id, OrtSessionState &st, std::string &error)
+                    int device_id, OrtSessionState &st, std::string &error,
+                    int64_t fixed_sequence_length = 0)
 {
     if (!file_exists(model_path))
     {
@@ -423,7 +503,8 @@ bool create_session(const std::string &model_path, const std::string &ep, int th
         const bool allow_dml = attempt == 0;
         std::string cfg_error;
         if (!configure_session_options(opts, ep, threads, device_id, allow_dml,
-                                       cfg_error, used_dml, used_xnnpack))
+                                       fixed_sequence_length, cfg_error, used_dml,
+                                       used_xnnpack))
         {
             error = cfg_error;
             return false;
@@ -459,6 +540,18 @@ bool create_session(const std::string &model_path, const std::string &ep, int th
                 auto tensor_info = info.GetTensorTypeAndShapeInfo();
                 st.input_shapes.push_back(tensor_info.GetShape());
                 st.input_types.push_back(tensor_info.GetElementType());
+                if (ort_verbose())
+                {
+                    std::string shape_str;
+                    for (int64_t d : st.input_shapes.back())
+                        shape_str += (shape_str.empty() ? "" : ",") + std::to_string(d);
+                    std::string sym_str;
+                    for (const char *s : tensor_info.GetSymbolicDimensions())
+                        sym_str += (sym_str.empty() ? "" : ",") + std::string(s ? s : "");
+                    std::fprintf(stderr, "[onnx] input %s shape=[%s] symbolic=[%s]\n",
+                                 st.input_names_storage.back().c_str(),
+                                 shape_str.c_str(), sym_str.c_str());
+                }
             }
             for (size_t i = 0; i < nout; ++i)
             {
@@ -469,6 +562,8 @@ bool create_session(const std::string &model_path, const std::string &ep, int th
                 st.input_names.push_back(s.c_str());
             for (const std::string &s : st.output_names_storage)
                 st.output_names.push_back(s.c_str());
+            st.used_dml = used_dml;
+            st.fixed_sequence_length = used_dml ? fixed_sequence_length : 0;
             return true;
         }
         catch (const std::exception &e)
@@ -483,6 +578,11 @@ bool create_session(const std::string &model_path, const std::string &ep, int th
 #if defined(CROSSFADE_USE_DML) && defined(_WIN32)
             if (used_dml && attempt == 0)
             {
+                if (require_gpu())
+                {
+                    error = std::string("DirectML session creation failed: ") + e.what();
+                    return false;
+                }
                 log_line(std::string("DirectML session creation failed (") + e.what() +
                          "); falling back to CPU/XNNPACK");
                 error.clear();
@@ -510,13 +610,22 @@ bool MdxVocalModel::load(const std::string &model_path, const MdxMeta &meta,
                          const std::string &ep, int threads, std::string &error,
                          int device_id)
 {
+    const auto t0 = std::chrono::steady_clock::now();
     auto impl = std::make_unique<Impl>();
     impl->meta = meta;
     impl->scale = meta.compensate > 0.01f ? meta.compensate : 1.0f;
     if (!create_session(model_path, ep, threads, device_id, *impl, error))
         return false;
     impl_ = std::move(impl);
+    profile_add(profile_prefix_ + "_load",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+                    .count());
     return true;
+}
+
+void MdxVocalModel::set_profile_prefix(const std::string &prefix)
+{
+    profile_prefix_ = prefix.empty() ? std::string("stage1") : prefix;
 }
 
 void MdxVocalModel::unload()
@@ -527,6 +636,8 @@ void MdxVocalModel::unload()
 bool MdxVocalModel::run(const std::vector<float> &input, std::vector<float> &output,
                         std::string &error)
 {
+    const auto t0 = std::chrono::steady_clock::now();
+    profile_count(profile_prefix_ + "_infer_calls");
     if (!impl_)
     {
         error = "Vocal separation model is not loaded";
@@ -602,6 +713,9 @@ bool MdxVocalModel::run(const std::vector<float> &input, std::vector<float> &out
         error = std::string("Vocal separation inference failed: ") + e.what();
         return false;
     }
+    profile_add(profile_prefix_ + "_infer",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+                    .count());
     return true;
 }
 
@@ -613,13 +727,24 @@ CtcOnnxModel::CtcOnnxModel() = default;
 CtcOnnxModel::~CtcOnnxModel() = default;
 
 bool CtcOnnxModel::load(const std::string &model_path, const std::string &ep, int threads,
-                        std::string &error, int device_id)
+                        std::string &error, int device_id,
+                        int64_t fixed_sequence_samples)
 {
+    const auto t0 = std::chrono::steady_clock::now();
     auto impl = std::make_unique<Impl>();
-    if (!create_session(model_path, ep, threads, device_id, *impl, error))
+    if (!create_session(model_path, ep, threads, device_id, *impl, error,
+                        fixed_sequence_samples))
         return false;
     impl_ = std::move(impl);
+    profile_add("stage2_load",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+                    .count());
     return true;
+}
+
+int64_t CtcOnnxModel::fixed_sequence_samples() const
+{
+    return impl_ ? impl_->fixed_sequence_length : 0;
 }
 
 void CtcOnnxModel::unload()
@@ -630,6 +755,9 @@ void CtcOnnxModel::unload()
 bool CtcOnnxModel::infer(const std::vector<float> &samples_16k, std::vector<float> &logits,
                          int &frames, int &vocab_size, std::string &error)
 {
+    const auto t0 = std::chrono::steady_clock::now();
+    profile_count("stage2_infer_calls");
+    const size_t input_samples = samples_16k.size();
     logits.clear();
     frames = 0;
     vocab_size = 0;
@@ -708,6 +836,16 @@ bool CtcOnnxModel::infer(const std::vector<float> &samples_16k, std::vector<floa
         error = std::string("CTC inference failed: ") + e.what();
         return false;
     }
+    const double call_sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    profile_add("stage2_infer", call_sec);
+    if (ort_verbose())
+    {
+        std::fprintf(stderr,
+                     "[timing] stage2_infer_call samples=%zu frames=%d vocab=%d sec=%.3f\n",
+                     input_samples, frames, vocab_size, call_sec);
+        std::fflush(stderr);
+    }
     return true;
 }
 #else // !CROSSFADE_ENABLE_ONNX_SYNC
@@ -719,6 +857,10 @@ struct CtcOnnxModel::Impl
 };
 MdxVocalModel::MdxVocalModel() = default;
 MdxVocalModel::~MdxVocalModel() = default;
+void MdxVocalModel::set_profile_prefix(const std::string &prefix)
+{
+    profile_prefix_ = prefix.empty() ? std::string("stage1") : prefix;
+}
 bool MdxVocalModel::load(const std::string &, const MdxMeta &, const std::string &, int,
                          std::string &error, int)
 {
@@ -737,11 +879,15 @@ bool MdxVocalModel::run(const std::vector<float> &, std::vector<float> &, std::s
 CtcOnnxModel::CtcOnnxModel() = default;
 CtcOnnxModel::~CtcOnnxModel() = default;
 bool CtcOnnxModel::load(const std::string &, const std::string &, int, std::string &error,
-                        int)
+                        int, int64_t)
 {
     error = "ONNX Runtime support is not enabled in this build (configure with "
             "-DCROSSFADE_ENABLE_ONNX_SYNC=ON)";
     return false;
+}
+int64_t CtcOnnxModel::fixed_sequence_samples() const
+{
+    return 0;
 }
 void CtcOnnxModel::unload()
 {
