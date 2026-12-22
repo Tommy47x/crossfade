@@ -5,6 +5,7 @@
 #include "tunables.h"
 #include "json_util.h"
 #include "json_value.h"
+#include "lyrics_clock.h"
 #include "paths.h"
 #include "bans.h"
 #include "atomic_file.h"
@@ -2030,6 +2031,86 @@ static void split_trailing_parenthetical_bg(RichLyricLine &rich)
     rich.bg_text = std::move(inside);
 }
 
+static void sanitize_lyric_word_array(std::vector<LyricWord> &words,
+                                      int parent_start_ms, int parent_end_ms)
+{
+    if (parent_end_ms < parent_start_ms)
+        parent_end_ms = parent_start_ms;
+    int prev_start = parent_start_ms;
+    for (LyricWord &w : words)
+    {
+        int ws = std::clamp(w.start_ms, parent_start_ms, parent_end_ms);
+        if (ws < prev_start)
+            ws = prev_start;
+        ws = std::clamp(ws, parent_start_ms, parent_end_ms);
+        const int we = std::clamp(w.end_ms, ws, parent_end_ms);
+        w.start_ms = ws;
+        w.end_ms = we;
+        int s_prev = ws;
+        for (LyricSyllable &s : w.syllables)
+        {
+            int ss = std::clamp(s.start_ms, ws, we);
+            if (ss < s_prev)
+                ss = s_prev;
+            ss = std::clamp(ss, ws, we);
+            const int se = std::clamp(s.end_ms, ss, we);
+            s.start_ms = ss;
+            s.end_ms = se;
+            s_prev = ss;
+        }
+        prev_start = ws;
+    }
+}
+
+void sanitize_lyrics_timestamps(Lyrics &out)
+{
+    int prev_line_start = 0;
+    for (RichLyricLine &line : out.rich)
+    {
+        int start = std::max(0, line.start_ms);
+        if (start < prev_line_start)
+            start = prev_line_start;
+        line.start_ms = start;
+        prev_line_start = start;
+
+        int max_child_end = start;
+        auto scan_max = [&](const std::vector<LyricWord> &words) {
+            for (const LyricWord &w : words)
+                max_child_end = std::max(
+                    max_child_end,
+                    std::max(w.start_ms, w.end_ms));
+        };
+        scan_max(line.words);
+        scan_max(line.bg_words);
+        int end = line.end_ms;
+        if (end <= start)
+            end = max_child_end; // missing / zero parent end: cover children
+        if (end < start)
+            end = start;
+        line.end_ms = end;
+        sanitize_lyric_word_array(line.words, line.start_ms, line.end_ms);
+        sanitize_lyric_word_array(line.bg_words, line.start_ms, line.end_ms);
+    }
+
+    const size_t count = std::max(out.lines.size(), out.rich.size());
+    if (out.times.size() < count)
+        out.times.resize(count, 0);
+    int prev_sec = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        int ms = 0;
+        if (i < out.rich.size())
+            ms = out.rich[i].start_ms;
+        else if (i < out.times.size())
+            ms = std::max(0, out.times[i]) * 1000;
+        int sec = std::max(0, ms / 1000);
+        if (sec < prev_sec)
+            sec = prev_sec;
+        out.times[i] = sec;
+        prev_sec = sec;
+    }
+}
+
 bool parse_lyrics_json(const std::string &json, Lyrics &out)
 {
     if (json.size() > (size_t)tunable_int("backend.json_max_input_kb") * 1024u)
@@ -2043,6 +2124,8 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
     out.none = false;
     out.synced = false;
     out.source.clear();
+    out.source_provider.clear();
+    out.auto_synced = false;
     out.language.clear();
     out.translation_state.clear();
     out.translation_lang.clear();
@@ -2058,6 +2141,8 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
 
     out.synced = json_get_bool(json, "synced");
     out.source = json_get_string(json, "source");
+    out.source_provider = json_get_string(json, "source_provider");
+    out.auto_synced = json_get_bool(json, "auto_synced");
     out.language = json_get_string(json, "language");
     out.translation_state = json_get_string(json, "translation_state");
     out.translation_lang = json_get_string(json, "translation_lang");
@@ -2090,6 +2175,8 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
         rich.translation = json_get_string(obj, "translation");
         rich.romanization = json_get_string(obj, "roman");
         rich.agent = json_get_string(obj, "agent");
+        rich.voice_id = json_get_string(obj, "voice_id");
+        rich.is_bg = json_get_bool(obj, "is_bg");
         rich.bg_text = json_get_string(obj, "bg_text");
         normalize_lyric_text(rich.bg_text);
         auto parse_words_array = [&](const char *key, std::vector<LyricWord> &dest) {
@@ -2113,6 +2200,36 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
                 word.end_ms = json_get_int(wobj, "e");
                 word.text = json_get_string(wobj, "text");
                 normalize_lyric_text(word.text);
+                // Optional companion syllable spans (auto-sync cache).
+                const size_t syl_key = wobj.find("\"syllables\":");
+                if (syl_key != std::string::npos)
+                {
+                    size_t spos = wobj.find('[', syl_key);
+                    if (spos != std::string::npos)
+                    {
+                        ++spos;
+                        while (spos < wobj.size())
+                        {
+                            while (spos < wobj.size() &&
+                                   (isspace((unsigned char)wobj[spos]) || wobj[spos] == ','))
+                                ++spos;
+                            if (spos >= wobj.size() || wobj[spos] != '{')
+                                break;
+                            const size_t send = json_object_end(wobj, spos);
+                            if (send == std::string::npos)
+                                break;
+                            const std::string sobj = wobj.substr(spos, send - spos + 1);
+                            LyricSyllable syl;
+                            syl.start_ms = json_get_int(sobj, "s");
+                            syl.end_ms = json_get_int(sobj, "e");
+                            syl.text = json_get_string(sobj, "text");
+                            normalize_lyric_text(syl.text);
+                            if (!syl.text.empty() || syl.end_ms > syl.start_ms)
+                                word.syllables.push_back(std::move(syl));
+                            spos = send + 1;
+                        }
+                    }
+                }
                 if (!word.text.empty() && (word.start_ms > 0 || word.end_ms > 0))
                     dest.push_back(std::move(word));
                 wpos = wend + 1;
@@ -2126,7 +2243,14 @@ bool parse_lyrics_json(const std::string &json, Lyrics &out)
         out.rich.push_back(std::move(rich));
         pos = end + 1;
     }
+    sanitize_lyrics_timestamps(out);
     return true;
+}
+
+std::string lyrics_provider_label(const Lyrics &lx)
+{
+    return lyrics_clock::resolve_provider_label(lx.auto_synced, false,
+                                                lx.source, lx.source_provider);
 }
 
 // ------------------ High‑level commands ------------------

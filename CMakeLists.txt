@@ -82,6 +82,188 @@ if(OpenSSL_FOUND)
     target_link_libraries(crossfade_native PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
+# Optional local ONNX auto-sync (vocal separation + CTC forced alignment).
+# Off by default so regular builds have no ONNX Runtime dependency. When ON,
+# CMake searches common install hints and falls back cleanly to disabled mode
+# if the runtime is not available.
+option(CROSSFADE_ENABLE_ONNX_SYNC "Enable ONNX Runtime vocal separation and CTC lyric alignment" ON)
+set(CROSSFADE_HAVE_ONNX_SYNC OFF)
+if(CROSSFADE_ENABLE_ONNX_SYNC)
+    # Look in an explicit ONNXRUNTIME_ROOT as well as the installer's build
+    # cache (build/onnxruntime) and a source-tree third_party folder. The
+    # versioned release archive nests headers under onnxruntime-<os>-<arch>-<ver>.
+    file(GLOB _ORT_HEADER_CANDIDATES
+        "${CMAKE_BINARY_DIR}/onnxruntime/include/onnxruntime_cxx_api.h"
+        "${CMAKE_BINARY_DIR}/onnxruntime/*/include/onnxruntime_cxx_api.h"
+        "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/include/onnxruntime_cxx_api.h"
+        "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/*/include/onnxruntime_cxx_api.h"
+        "${CMAKE_SOURCE_DIR}/build/onnxruntime/*/include/onnxruntime_cxx_api.h"
+    )
+    set(_ORT_HINTS "")
+    foreach(_h ${_ORT_HEADER_CANDIDATES})
+        get_filename_component(_d "${_h}" DIRECTORY)
+        get_filename_component(_d "${_d}" DIRECTORY)
+        list(APPEND _ORT_HINTS "${_d}")
+    endforeach()
+    find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
+        HINTS
+            ENV ONNXRUNTIME_ROOT
+            ENV ONNXRUNTIME_DIR
+            $ENV{ONNXRUNTIME_ROOT}/include
+            $ENV{ONNXRUNTIME_DIR}/include
+            ${_ORT_HINTS}
+            /usr/include /usr/local/include
+            /opt/onnxruntime/include
+    )
+    set(_ORT_LIB_HINTS "")
+    foreach(_d ${_ORT_HINTS})
+        list(APPEND _ORT_LIB_HINTS "${_d}/lib")
+    endforeach()
+    find_library(ONNXRUNTIME_LIBRARY NAMES onnxruntime
+        HINTS
+            ENV ONNXRUNTIME_ROOT
+            ENV ONNXRUNTIME_DIR
+            $ENV{ONNXRUNTIME_ROOT}/lib
+            $ENV{ONNXRUNTIME_DIR}/lib
+            ${_ORT_LIB_HINTS}
+            /usr/lib /usr/local/lib
+            /opt/onnxruntime/lib
+    )
+    if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+        set(CROSSFADE_HAVE_ONNX_SYNC ON)
+        message(STATUS "ONNX auto-sync enabled: ${ONNXRUNTIME_LIBRARY}")
+    else()
+        message(STATUS
+            "ONNX auto-sync: ONNX Runtime not found; building with the local helper "
+            "disabled. Run scripts/fetch-onnxruntime.sh (or install ONNX Runtime and "
+            "set ONNXRUNTIME_ROOT) to enable it.")
+    endif()
+endif()
+
+set(CROSSFADE_ONNX_RUNTIME_FILES "")
+set(CROSSFADE_USE_DML OFF)
+if(CROSSFADE_HAVE_ONNX_SYNC)
+    get_filename_component(_ORT_LIB_DIR "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+    if(WIN32)
+        file(GLOB CROSSFADE_ONNX_RUNTIME_FILES "${_ORT_LIB_DIR}/*.dll")
+        # DirectML package detection: header + DirectML.dll must both exist.
+        set(_DML_HINTS
+            "${ONNXRUNTIME_INCLUDE_DIR}"
+            "${_ORT_LIB_DIR}"
+            "${_ORT_LIB_DIR}/../include"
+            "${_ORT_LIB_DIR}/../../include"
+            $ENV{ONNXRUNTIME_ROOT}
+            $ENV{ONNXRUNTIME_DIR}
+            $ENV{DIRECTML_ROOT})
+        find_path(DIRECTML_INCLUDE_DIR dml_provider_factory.h HINTS ${_DML_HINTS})
+        find_file(DIRECTML_DLL NAMES DirectML.dll HINTS ${_DML_HINTS}
+            "${_ORT_LIB_DIR}/../bin" "${_ORT_LIB_DIR}")
+        if(DIRECTML_INCLUDE_DIR AND DIRECTML_DLL)
+            set(CROSSFADE_USE_DML ON)
+            list(APPEND CROSSFADE_ONNX_RUNTIME_FILES "${DIRECTML_DLL}")
+            message(STATUS "DirectML execution provider enabled: ${DIRECTML_DLL}")
+        else()
+            message(STATUS "DirectML ONNX Runtime package not found; ONNX auto-sync uses CPU/XNNPACK")
+        endif()
+    else()
+        file(GLOB CROSSFADE_ONNX_RUNTIME_FILES
+            "${_ORT_LIB_DIR}/libonnxruntime.so*"
+            "${_ORT_LIB_DIR}/libonnxruntime.dylib*")
+    endif()
+    list(FILTER CROSSFADE_ONNX_RUNTIME_FILES EXCLUDE REGEX "\\.pdb$")
+    list(REMOVE_DUPLICATES CROSSFADE_ONNX_RUNTIME_FILES)
+endif()
+
+# Windows MinGW binaries (crossfade and crossfade-align) dynamically depend on
+# the compiler runtime DLLs. Copy them next to every built/installed executable
+# so the helper can start without inheriting an MSYS2 PATH (CreateProcess from
+# Explorer or a test runner otherwise fails with 0xC0000135).
+set(CROSSFADE_WIN_RUNTIME_FILES "")
+if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+    get_filename_component(_MINGW_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    foreach(_rt_dll
+            libgcc_s_seh-1.dll
+            libstdc++-6.dll
+            libwinpthread-1.dll)
+        if(EXISTS "${_MINGW_COMPILER_DIR}/${_rt_dll}")
+            list(APPEND CROSSFADE_WIN_RUNTIME_FILES "${_MINGW_COMPILER_DIR}/${_rt_dll}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES CROSSFADE_WIN_RUNTIME_FILES)
+endif()
+
+# ---- Pure C++ auto-sync core (text/CTC/audio/ONNX/cache) ----
+option(CROSSFADE_ENABLE_VOICE_DIARIZATION
+    "Enable optional sherpa-onnx-style line-level multi-voice diarization" OFF)
+option(CROSSFADE_ENABLE_KEYFINDER
+    "Opt-in GPLv3 libkeyfinder key detection (requires FFTW3); built-in chroma is used otherwise" OFF)
+if(CROSSFADE_ENABLE_KEYFINDER)
+    message(STATUS "libkeyfinder opt-in requested; built-in C++ chroma remains available as fallback")
+endif()
+add_library(crossfade_align_core STATIC
+    src/align/align_text.cpp
+    src/align/align_ctc.cpp
+    src/align/align_fft.cpp
+    src/align/align_onnx.cpp
+    src/align/align_audio.cpp
+    src/align/align_cache.cpp
+    src/align/align_pipeline.cpp
+    src/playback/automix.cpp
+)
+if(CROSSFADE_ENABLE_VOICE_DIARIZATION)
+    target_sources(crossfade_align_core PRIVATE src/align/align_diarize.cpp)
+    target_compile_definitions(crossfade_align_core PUBLIC CROSSFADE_ENABLE_VOICE_DIARIZATION=1)
+else()
+    target_compile_definitions(crossfade_align_core PUBLIC CROSSFADE_VOICE_DIARIZATION_OFF=1)
+endif()
+target_include_directories(crossfade_align_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/align
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/data
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/net
+    ${CMAKE_CURRENT_SOURCE_DIR}/external
+)
+target_link_libraries(crossfade_align_core PUBLIC Threads::Threads)
+if(WIN32)
+    target_compile_definitions(crossfade_align_core PUBLIC P100_WINDOWS)
+endif()
+if(CROSSFADE_HAVE_ONNX_SYNC)
+    target_compile_definitions(crossfade_align_core PUBLIC CROSSFADE_ENABLE_ONNX_SYNC=1)
+    target_include_directories(crossfade_align_core PUBLIC ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(crossfade_align_core PUBLIC ${ONNXRUNTIME_LIBRARY})
+    if(CROSSFADE_USE_DML)
+        target_compile_definitions(crossfade_align_core PUBLIC CROSSFADE_USE_DML=1)
+        target_include_directories(crossfade_align_core PUBLIC ${DIRECTML_INCLUDE_DIR})
+        if(WIN32)
+            target_link_libraries(crossfade_align_core PUBLIC dxgi)
+        endif()
+    endif()
+else()
+    target_compile_definitions(crossfade_align_core PUBLIC CROSSFADE_ONNX_SYNC_DISABLED=1)
+endif()
+
+add_executable(crossfade-align src/align/align_cli.cpp)
+target_link_libraries(crossfade-align PRIVATE crossfade_align_core)
+target_sources(crossfade-align PRIVATE
+    src/core/json_value.cpp
+    src/net/sha256.cpp
+    src/data/paths.cpp
+)
+if(WIN32)
+    target_sources(crossfade-align PRIVATE src/core/win_process.cpp)
+endif()
+
+function(crossfade_copy_onnx_runtime target)
+    foreach(_ort_file ${CROSSFADE_ONNX_RUNTIME_FILES} ${CROSSFADE_WIN_RUNTIME_FILES})
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_ort_file}" "$<TARGET_FILE_DIR:${target}>/"
+            COMMENT "Copying runtime library")
+    endforeach()
+endfunction()
+crossfade_copy_onnx_runtime(crossfade-align)
+
 # ---- crossfade sources ----
 set(SOURCES
     src/main.cpp
@@ -93,7 +275,11 @@ set(SOURCES
     src/app/search_top.cpp
     src/app/warm_start.cpp
     src/app/data_transfer.cpp
+    src/app/auto_sync.cpp
+    src/app/sync_queue.cpp
+    src/app/sync_governor.cpp
     src/core/power.cpp
+    src/core/lyrics_clock.cpp
     src/core/tasks.cpp
     src/core/tunables.cpp
     src/core/shortcuts.cpp
@@ -142,6 +328,7 @@ set(SOURCES
     src/ui/ui_room_eq.cpp
     src/ui/ui_podcasts.cpp
     src/ui/ui_studio.cpp
+    src/ui/ui_auto_sync.cpp
     src/ui/ui_backend_debug.cpp
     src/ui/ui_native_backend.cpp
     src/net/texture.cpp
@@ -228,6 +415,7 @@ if(P100_WIN)
     target_link_libraries(crossfade
         imgui
         crossfade_native
+        crossfade_align_core
         SDL2::SDL2main
         ${MPV_LIBRARY}
         Threads::Threads
@@ -245,6 +433,7 @@ if(P100_WIN)
         uxtheme
         runtimeobject
         dbghelp
+        dxgi
     )
 else()
     target_include_directories(crossfade PRIVATE
@@ -256,6 +445,7 @@ else()
     target_link_libraries(crossfade
         imgui
         crossfade_native
+        crossfade_align_core
         ${MPV_LIBRARIES}
         ${NOTIFY_LIBRARIES}
         ${GLIB_LIBRARIES}
@@ -265,8 +455,20 @@ endif()
 
 # ---- Install ----
 include(GNUInstallDirs)
+crossfade_copy_onnx_runtime(crossfade)
 
-install(TARGETS crossfade RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS crossfade crossfade-align RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(WIN32 AND (CROSSFADE_ONNX_RUNTIME_FILES OR CROSSFADE_WIN_RUNTIME_FILES))
+    install(FILES ${CROSSFADE_ONNX_RUNTIME_FILES} ${CROSSFADE_WIN_RUNTIME_FILES}
+            DESTINATION ${CMAKE_INSTALL_BINDIR})
+elseif(CROSSFADE_HAVE_ONNX_SYNC AND CROSSFADE_ONNX_RUNTIME_FILES)
+    install(FILES ${CROSSFADE_ONNX_RUNTIME_FILES} DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+if(UNIX AND CROSSFADE_HAVE_ONNX_SYNC)
+    set_target_properties(crossfade crossfade-align PROPERTIES
+        INSTALL_RPATH "$ORIGIN"
+        BUILD_RPATH "$ORIGIN")
+endif()
 install(FILES
     p100-backend.py
     p100-backend-oauth.py
@@ -423,9 +625,77 @@ if(CROSSFADE_BUILD_TESTS)
     endif()
 
     add_executable(test_studio_project tests/test_studio_project.cpp
-        src/data/studio_project.cpp src/data/paths.cpp)
+        src/data/studio_project.cpp src/data/paths.cpp src/net/sha256.cpp)
     p100_test(test_studio_project)
     add_test(NAME studio_project COMMAND test_studio_project)
+
+    add_executable(test_align tests/test_align.cpp src/core/json_value.cpp
+        src/core/lyrics_clock.cpp src/net/sha256.cpp src/data/paths.cpp)
+    p100_test(test_align)
+    target_link_libraries(test_align crossfade_align_core)
+    crossfade_copy_onnx_runtime(test_align)
+    add_test(NAME align COMMAND test_align)
+
+    add_executable(test_sync_scheduler tests/test_sync_scheduler.cpp
+        src/app/sync_governor.cpp src/app/sync_queue.cpp)
+    p100_test(test_sync_scheduler)
+    if(WIN32)
+        target_link_libraries(test_sync_scheduler shell32 dxgi)
+    endif()
+    add_test(NAME sync_scheduler COMMAND test_sync_scheduler)
+
+    add_executable(test_automix tests/test_automix.cpp src/core/json_value.cpp
+        src/net/sha256.cpp src/data/paths.cpp)
+    p100_test(test_automix)
+    target_link_libraries(test_automix crossfade_align_core)
+    if(WIN32)
+        target_sources(test_automix PRIVATE src/core/win_process.cpp)
+    endif()
+    crossfade_copy_onnx_runtime(test_automix)
+    add_test(NAME automix COMMAND test_automix)
+
+    # Real crossfade-align --mode mix-analyze CLI test (generated WAV fixtures).
+    add_executable(test_mix_cli tests/test_mix_cli.cpp
+        src/core/json_value.cpp src/net/sha256.cpp src/data/paths.cpp)
+    p100_test(test_mix_cli)
+    target_link_libraries(test_mix_cli crossfade_align_core)
+    if(WIN32)
+        target_sources(test_mix_cli PRIVATE src/core/win_process.cpp)
+    endif()
+    target_compile_definitions(test_mix_cli PRIVATE
+        CROSSFADE_TEST_ALIGN_EXE="$<TARGET_FILE:crossfade-align>")
+    if(WIN32 AND EXISTS "${_MINGW_COMPILER_DIR}/ffmpeg.exe")
+        target_compile_definitions(test_mix_cli PRIVATE
+            CROSSFADE_TEST_FFMPEG="${_MINGW_COMPILER_DIR}/ffmpeg.exe")
+    endif()
+    crossfade_copy_onnx_runtime(test_mix_cli)
+    add_test(NAME mix_cli COMMAND test_mix_cli)
+
+    # Headless dual-libmpv (ao=null) crossfade/AutoMix integration test.
+    add_executable(test_dual_mpv tests/test_dual_mpv.cpp
+        src/playback/mpvplayer.cpp src/playback/crossfade.cpp
+        src/core/tunables.cpp src/core/json_value.cpp
+        src/net/sha256.cpp src/data/paths.cpp)
+    p100_test(test_dual_mpv)
+    target_link_libraries(test_dual_mpv crossfade_align_core)
+    if(WIN32)
+        target_sources(test_dual_mpv PRIVATE src/core/win_process.cpp)
+        target_link_libraries(test_dual_mpv ${MPV_LIBRARY})
+        if(EXISTS "${_MINGW_COMPILER_DIR}/ffmpeg.exe")
+            target_compile_definitions(test_dual_mpv PRIVATE
+                CROSSFADE_TEST_FFMPEG="${_MINGW_COMPILER_DIR}/ffmpeg.exe")
+        endif()
+    else()
+        target_link_libraries(test_dual_mpv ${MPV_LIBRARIES})
+    endif()
+    crossfade_copy_onnx_runtime(test_dual_mpv)
+    if(WIN32 AND EXISTS "${_MINGW_COMPILER_DIR}/libmpv-2.dll")
+        add_test(NAME dual_mpv COMMAND ${CMAKE_COMMAND} -E env
+            "PATH=${_MINGW_COMPILER_DIR};$ENV{PATH}"
+            $<TARGET_FILE:test_dual_mpv>)
+    else()
+        add_test(NAME dual_mpv COMMAND test_dual_mpv)
+    endif()
 
     # Headless HTTP harness used by scripts/party-smoke-test.sh.
     add_executable(party_smoke_server

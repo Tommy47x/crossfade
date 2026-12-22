@@ -11,6 +11,7 @@
 #include "writeback.h"
 #include "ui_notify.h"
 #include "bans.h"
+#include "auto_sync.h"
 
 #include <algorithm>
 #include <cmath>
@@ -321,7 +322,7 @@ static float g_menu_alpha = 1.0f;
 // picker already expanded.
 static bool g_menu_add_to_playlist = false;
 static bool menu_row(const char *label, UiIcon icon, bool danger = false,
-                     bool chevron = false, bool active = false)
+                     bool chevron = false, bool active = false, bool enabled = true)
 {
     const UiMetrics &m = ui_m();
     const float h = 32.0f * m.layout_scale;
@@ -341,7 +342,7 @@ static bool menu_row(const char *label, UiIcon icon, bool danger = false,
     const ImVec2 a = start, b(start.x + w, start.y + h);
     const float rounding = m.radius_sm;
     const float alpha = g_menu_alpha;
-    if (hovered)
+    if (enabled && hovered)
         dl->AddRectFilled(a, b,
                           danger ? ui_with_alpha(IM_COL32(232, 116, 116, 40), alpha)
                                  : ui_accent_u32(0.14f * alpha),
@@ -353,10 +354,11 @@ static bool menu_row(const char *label, UiIcon icon, bool danger = false,
     const float icon_gutter = m.space_3;
     const float icon_cx = a.x + icon_gutter + 7.75f * m.layout_scale;
     const ImU32 icon_col = ui_with_alpha(
-        danger ? k_danger
-               : (active ? ui_accent_text_u32()
-                         : (hovered ? ui_text_u32() : ui_text_dim_u32())),
-        danger && !hovered ? 0.82f * alpha : alpha);
+        !enabled ? ui_text_muted_u32()
+                 : (danger ? k_danger
+                           : (active ? ui_accent_text_u32()
+                                     : (hovered ? ui_text_u32() : ui_text_dim_u32()))),
+        (!enabled ? 0.42f : (danger && !hovered ? 0.82f : 1.0f)) * alpha);
     ui_draw_icon(dl, icon, ImVec2(icon_cx, (a.y + b.y) * 0.5f), icon_sz, icon_col,
                  std::clamp(icon_sz * 0.102f, 1.35f, 1.8f));
 
@@ -367,18 +369,21 @@ static bool menu_row(const char *label, UiIcon icon, bool danger = false,
     const float text_room = b.x - m.space_3 - (chevron ? 18.0f * m.layout_scale : 0.0f) - text_x;
     const std::string shown = ui_ellipsize(font, fs, label, std::max(1.0f, text_room));
     const ImU32 col =
-        danger ? ui_with_alpha(k_danger, (hovered ? 1.0f : 0.82f) * alpha)
-               : ui_with_alpha(active ? ui_accent_text_u32()
-                                      : (hovered ? ui_text_u32() : ui_text_dim_u32()),
-                               alpha);
+        !enabled
+            ? ui_with_alpha(ui_text_muted_u32(), 0.42f * alpha)
+            : (danger ? ui_with_alpha(k_danger, (hovered ? 1.0f : 0.82f) * alpha)
+                      : ui_with_alpha(active ? ui_accent_text_u32()
+                                             : (hovered ? ui_text_u32() : ui_text_dim_u32()),
+                                      alpha));
     dl->AddText(font, fs, ImVec2(text_x, a.y + (h - ts.y) * 0.5f), col, shown.c_str());
     if (chevron)
         ui_draw_icon(dl, UiIcon::ChevronRight,
                      ImVec2(b.x - m.space_3 - 5.0f * m.layout_scale, (a.y + b.y) * 0.5f),
                      12.0f * m.layout_scale,
-                     ui_with_alpha(hovered ? ui_text_u32() : ui_text_muted_u32(), alpha),
+                     ui_with_alpha(enabled && hovered ? ui_text_u32() : ui_text_muted_u32(),
+                                   (enabled ? 1.0f : 0.42f) * alpha),
                      1.6f);
-    return clicked;
+    return clicked && enabled;
 }
 
 bool ui_menu_row(const char *label, UiIcon icon, bool danger, bool chevron,
@@ -538,6 +543,7 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     const bool has_youtube = !local && !track.id.empty();
     const bool show_save_artist = !track.artist_id.empty();
     const bool show_save_album = !track.album_id.empty();
+    const bool show_sync_lyrics = !track.id.empty();
     const bool show_download_audio = !local && !track.id.empty() && !cached;
     const bool show_download_video =
         !local && !track.id.empty() && !podcast_style && !video_cached;
@@ -580,6 +586,7 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
 
     int playback_rows = 2 + (in_queue ? 1 : 0) + (local ? 0 : 2);
     int library_rows = 2 + (show_save_artist ? 1 : 0) + (show_save_album ? 1 : 0) +
+                       (show_sync_lyrics ? 1 : 0) +
                        (show_download_audio ? 1 : 0) +
                        (show_download_video ? 1 : 0);
     int browse_rows = 1; // Song info
@@ -763,6 +770,7 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     static float s_add_submenu_h = 0.0f;
     static float s_yt_submenu_h = 0.0f;
     static float s_ban_submenu_h = 0.0f;
+    static float s_sync_submenu_h = 0.0f;
     auto place_submenu = [&](ImVec2 trigger_min, float &stored_h) {
         const ImVec2 pp = ImGui::GetWindowPos();
         const ImVec2 ps = ImGui::GetWindowSize();
@@ -876,6 +884,98 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     // ---- Group 2: Library ----
     if (menu_row(liked ? "Unlike" : "Like", UiIcon::Heart, false, false, liked))
         toggle_like(state, track);
+
+    if (show_sync_lyrics)
+    {
+        const ImVec2 sync_trigger = ImGui::GetCursorScreenPos();
+        if (menu_row("Sync lyrics", UiIcon::Lyrics, false, true))
+            ImGui::OpenPopup("##sync_lyrics");
+        place_submenu(sync_trigger, s_sync_submenu_h);
+        if (ImGui::BeginPopup("##sync_lyrics"))
+        {
+            ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+            ImDrawList *sub_dl = ImGui::GetWindowDrawList();
+            sub_dl->ChannelsSplit(2);
+            sub_dl->ChannelsSetCurrent(1);
+            const bool busy = autosync::is_busy_for(track.id);
+            const bool have_result = autosync::has_result(track.id);
+            const bool applied = autosync::is_applied(track.id);
+            const bool cached_hit = autosync::was_cached_hit(track.id);
+            const bool compiled = autosync::onnx_compiled();
+            const bool has_local = autosync::can_auto_sync(track);
+            const std::string err = autosync::error_for(track.id);
+            if (busy)
+            {
+                const int pct =
+                    std::clamp(autosync::progress_percent(track.id), 0, 100);
+                char line[48];
+                std::snprintf(line, sizeof(line), "Syncing %d%%", pct);
+                menu_row(line, UiIcon::Refresh, false, false, false, false);
+                if (menu_row("Cancel sync", UiIcon::Close))
+                {
+                    autosync::cancel();
+                    state.repaint_requested = true;
+                    ImGui::CloseCurrentPopup();
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            else
+            {
+                if (have_result && (applied || cached_hit))
+                {
+                    const char *badge =
+                        applied ? (cached_hit ? "Cached" : "Auto-synced")
+                                : "Cached";
+                    menu_row(badge, UiIcon::Check, false, false, true, false);
+                }
+                const bool sync_enabled = compiled && has_local;
+                const bool force = have_result || applied;
+                const char *sync_label = force ? "Re-sync" : "Auto-sync";
+                const bool sync_clicked =
+                    menu_row(sync_label, UiIcon::Refresh, false, false, false,
+                             sync_enabled);
+                if (sync_clicked)
+                {
+                    if (autosync::start_for_track(state, track, force))
+                    {
+                        ImGui::CloseCurrentPopup();
+                        ImGui::CloseCurrentPopup();
+                    }
+                    state.repaint_requested = true;
+                }
+                else if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) &&
+                         !sync_enabled)
+                {
+                    const std::string tip =
+                        !compiled ? autosync::disabled_reason()
+                                  : "Download track to auto-sync";
+                    ImGui::SetTooltip("%s", tip.c_str());
+                }
+                if (have_result && applied)
+                {
+                    if (menu_row("Revert", UiIcon::Close))
+                    {
+                        autosync::revert(state);
+                        ImGui::CloseCurrentPopup();
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                if (!err.empty())
+                {
+                    menu_row(err.c_str(), UiIcon::Info, false, false, false,
+                             false);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", err.c_str());
+                }
+            }
+            sub_dl->ChannelsSetCurrent(0);
+            menu_paint_panel(sub_dl, ImGui::GetWindowPos(), submenu_end(),
+                             panel_rounding, surface, border, g_menu_alpha);
+            sub_dl->ChannelsMerge();
+            s_sync_submenu_h = ImGui::GetWindowSize().y;
+            ImGui::EndPopup();
+        }
+    }
 
     if (show_save_artist)
     {

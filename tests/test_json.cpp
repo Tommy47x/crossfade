@@ -143,6 +143,99 @@ int main()
     }
 
     {
+        // Unsorted sidecar JSON must be strictly sanitized on load: line,
+        // word, syllable and bg_words starts monotonic; end >= start; child
+        // spans clamped inside their parent; zero-duration spans preserved.
+        Lyrics lx;
+        const std::string json =
+            "{\"version\":7,\"synced\":true,\"source\":\"Test\",\"lines\":["
+            "{\"t\":5,\"end\":9,\"text\":\"first\",\"words\":["
+            "{\"s\":5100,\"e\":5900,\"text\":\"w0\",\"syllables\":["
+            "{\"s\":5300,\"e\":5500,\"text\":\"a\"},"
+            "{\"s\":5150,\"e\":5400,\"text\":\"b\"}]},"
+            "{\"s\":4900,\"e\":6200,\"text\":\"w1\",\"syllables\":["
+            "{\"s\":6000,\"e\":6000,\"text\":\"z\"}]}],"
+            "\"bg_words\":[{\"s\":6200,\"e\":6100,\"text\":\"bg0\"},"
+            "{\"s\":6050,\"e\":7000,\"text\":\"bg1\"}]},"
+            "{\"t\":3,\"end\":4,\"text\":\"second\",\"words\":["
+            "{\"s\":3000,\"e\":3500,\"text\":\"x\"}]},"
+            "{\"t\":8,\"end\":0,\"text\":\"third\",\"words\":["
+            "{\"s\":8000,\"e\":8000,\"text\":\"zero\"}]}]}";
+        check(parse_lyrics_json(json, lx), "unsorted sidecar lyrics parse");
+        check(lx.rich.size() == 3, "unsorted sidecar line count");
+        bool ok = true;
+        int prev_start = 0;
+        int prev_sec = 0;
+        for (size_t i = 0; i < lx.rich.size(); ++i)
+        {
+            const RichLyricLine &l = lx.rich[i];
+            if (l.start_ms < prev_start || l.end_ms < l.start_ms)
+                ok = false;
+            prev_start = l.start_ms;
+            if (i >= lx.times.size() || lx.times[i] < prev_sec ||
+                lx.times[i] != l.start_ms / 1000)
+                ok = false;
+            if (i < lx.times.size())
+                prev_sec = lx.times[i];
+            auto check_words = [&](const std::vector<LyricWord> &words) {
+                int pw = l.start_ms;
+                for (const LyricWord &w : words)
+                {
+                    if (w.start_ms < pw || w.start_ms < l.start_ms ||
+                        w.end_ms < w.start_ms || w.end_ms > l.end_ms)
+                        ok = false;
+                    pw = w.start_ms;
+                    int ps = w.start_ms;
+                    for (const LyricSyllable &s : w.syllables)
+                    {
+                        if (s.start_ms < ps || s.start_ms < w.start_ms ||
+                            s.end_ms < s.start_ms || s.end_ms > w.end_ms)
+                            ok = false;
+                        ps = s.start_ms;
+                    }
+                }
+            };
+            check_words(l.words);
+            check_words(l.bg_words);
+        }
+        check(ok, "sidecar sanitizer enforces monotonic/clamped bounds");
+        check(lx.rich.size() == 3 && lx.times.size() >= 3 &&
+                  lx.times[0] == 5 && lx.times[1] == 5 && lx.times[2] == 8,
+              "sidecar sanitizer syncs line times");
+        check(lx.rich.size() == 3 && lx.rich[0].words.size() == 2 &&
+                  lx.rich[0].words[0].syllables.size() == 2 &&
+                  lx.rich[0].words[0].syllables[0].start_ms == 5300 &&
+                  lx.rich[0].words[0].syllables[1].start_ms >= 5300 &&
+                  lx.rich[0].words[1].start_ms >= lx.rich[0].words[0].start_ms &&
+                  lx.rich[0].words[1].end_ms <= lx.rich[0].end_ms &&
+                  lx.rich[0].bg_words.size() == 2 &&
+                  lx.rich[0].bg_words[1].start_ms >=
+                      lx.rich[0].bg_words[0].start_ms &&
+                  lx.rich[0].bg_words[1].end_ms <= lx.rich[0].end_ms,
+              "sidecar sanitizer clamps syllables/bg spans inside parents");
+        check(lx.rich.size() == 3 &&
+                  lx.rich[0].words[1].syllables.size() == 1 &&
+                  lx.rich[0].words[1].syllables[0].start_ms ==
+                      lx.rich[0].words[1].syllables[0].end_ms,
+              "sidecar sanitizer preserves zero-duration spans");
+        check(lx.rich.size() == 3 && lx.rich[2].start_ms == 8000 &&
+                  lx.rich[2].end_ms == 8000 &&
+                  !lx.rich[2].words.empty() &&
+                  lx.rich[2].words[0].start_ms == 8000 &&
+                  lx.rich[2].words[0].end_ms == 8000,
+              "sidecar sanitizer handles missing line end and zero word");
+        Lyrics again;
+        check(parse_lyrics_json(json, again) &&
+                  again.rich.size() == lx.rich.size() &&
+                  again.times == lx.times &&
+                  again.rich[0].words[1].start_ms ==
+                      lx.rich[0].words[1].start_ms &&
+                  again.rich[0].bg_words[1].start_ms ==
+                      lx.rich[0].bg_words[1].start_ms,
+              "sidecar sanitizer is deterministic/idempotent");
+    }
+
+    {
         // Trailing parenthetical echoes become background vocals while mid-line,
         // standalone, word-glued, and repeat-marker parentheticals stay intact.
         Lyrics lx;

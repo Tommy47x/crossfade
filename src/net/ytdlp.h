@@ -35,13 +35,23 @@ struct Track
 // Lyrics for one track. `ok` is false when the fetch failed (backend /
 // network unreachable) so the caller can decide not to cache; `none` is a
 // definitive "this track has no lyrics" result from the backend (cacheable).
+// Parse a lyrics JSON payload (backend response or disk cache). Exposed for tests.
 // `times` is parallel to `lines` and holds start times in seconds (only
 // meaningful when `synced` is true).
+struct LyricSyllable
+{
+    int start_ms = 0;
+    int end_ms = 0;
+    std::string text;
+};
+
 struct LyricWord
 {
     int start_ms = 0;
     int end_ms = 0;
     std::string text;
+    // Optional ordered sub-word spans from the local ONNX auto-sync layer.
+    std::vector<LyricSyllable> syllables;
 };
 
 // A line with optional word/syllable timings and the extras the immersive
@@ -58,6 +68,10 @@ struct RichLyricLine
     std::string agent;
     std::string bg_text;
     std::vector<LyricWord> bg_words;
+    // Extended Enhanced LRC metadata: explicit singer voice (v1/v2/v3) and
+    // backing-line flag from the local aligner sidecar.
+    std::string voice_id;
+    bool is_bg = false;
 };
 
 struct Lyrics
@@ -66,6 +80,9 @@ struct Lyrics
     bool none = false;
     bool synced = false;
     std::string source;
+    // Original fetched provider preserved when local auto-sync is applied.
+    std::string source_provider;
+    bool auto_synced = false;
     std::string language;
     std::string translation_lang; // target language of cached translations
     // "done" = translations applied, "not_needed" = English/symbol-only,
@@ -559,6 +576,14 @@ std::string backend_pythonw_path();
 // `out`. Returns false if the payload is an error object. Recognizes the
 // "none" marker (definitive no-lyrics) and the synced flag.
 bool parse_lyrics_json(const std::string &json, Lyrics &out);
+// Strict monotonic sanitizer for every timestamp array in a parsed/cached
+// Lyrics payload (lines, words, syllables, bg words): non-decreasing starts,
+// end >= start, children clamped inside parent bounds. Safe to call repeatedly
+// and on untrusted/unsorted sidecar JSON.
+void sanitize_lyrics_timestamps(Lyrics &out);
+// Display provider name: active local auto-sync shows "Crossfade"; otherwise
+// the preserved original provider (source/source_provider).
+std::string lyrics_provider_label(const Lyrics &lx);
 
 // Fetch lyrics for a video id from the backend. This is a metadata-only
 // request (watch playlist + lyrics); it never resolves a stream or

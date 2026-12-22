@@ -369,6 +369,8 @@ struct AppState
     std::string current_artist = "";
     std::string current_thumbnail_url;
     std::string current_track_id;
+    int current_track_number = 0;
+    double current_track_start_offset = 0.0;
     std::string current_album_id;
     std::string current_artist_id;
     std::atomic<bool> loading{false};
@@ -391,6 +393,11 @@ struct AppState
     double crossfade_position = 0.0;
     double crossfade_duration = 0.0;
     int crossfade_user_volume = 100;
+    bool automix_active = false;
+    std::string automix_next_title;
+    // Set by Up Next edits so an in-flight Smart AutoMix blend drops its
+    // tempo/EQ shaping and returns both decks to the user speed.
+    std::atomic<bool> automix_reset_requested{false};
     // Outgoing track snapshot, captured when a crossfade starts. The lyrics
     // panel keeps showing this track (and its lyrics) until the midpoint.
     Track crossfade_from_track;

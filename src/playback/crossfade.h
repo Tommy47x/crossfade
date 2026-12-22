@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui.h"
+#include "playback/automix.h"
 
 #include <atomic>
 #include <chrono>
@@ -29,6 +30,10 @@ struct State
     std::chrono::steady_clock::time_point start;
     float user_volume = 100.0f;
     double seconds = 0.0;
+    // Smart AutoMix planning state for the active transition.
+    automix::TransitionPlan mix_plan;
+    bool automix_active = false;
+    std::string automix_next_title;
 
     void clear_track()
     {

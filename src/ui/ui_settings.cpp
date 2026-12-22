@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "json_util.h"
+#include "mix_settings.h"
 #include "tasks.h"
 #include <cstdlib>
 #include "party_tunnel.h"
@@ -11,6 +12,11 @@
 #include "ui_kbd.h"
 #include "ui_theme.h"
 #include "ui_notify.h"
+#include "auto_sync.h"
+#include "align/align_cache.h"
+#include "align/align_onnx.h"
+#include "align/align_pipeline.h"
+#include "playback/automix.h"
 #include "accent.h"
 #include "paths.h"
 #include "bans.h"
@@ -174,7 +180,8 @@ void save_settings(const Settings &settings)
     if (!out)
         return;
     out << "{"
-        << "\"crossfade_duration\":" << settings.crossfade_duration << ","
+        << mixsettings::fields_json(settings) << ","
+        << "\"audio_exclusive\":" << (settings.audio_exclusive ? "true" : "false") << ","
         << "\"skip_crossfade_enabled\":" << (settings.skip_crossfade_enabled ? "true" : "false") << ","
         << "\"skip_crossfade_duration\":" << settings.skip_crossfade_duration << ","
         << "\"skip_crossfade_scope\":" << std::max(0, std::min(2, settings.skip_crossfade_scope)) << ","
@@ -244,6 +251,23 @@ void save_settings(const Settings &settings)
         << ",\"echo_delay\":" << settings.echo_delay_ms
         << ",\"echo_decay\":" << settings.echo_decay
         << ",\"echo_mix\":" << settings.echo_mix
+        << ",\"auto_sync_ep\":" << std::max(0, std::min(2, settings.auto_sync_ep))
+        << ",\"auto_sync_threads\":" << std::max(0, std::min(256, settings.auto_sync_threads))
+        << ",\"auto_sync_vocal_sep\":" << (settings.auto_sync_use_vocal_sep ? "true" : "false")
+        << ",\"auto_sync_cache_stems\":" << (settings.auto_sync_cache_vocal_stems ? "true" : "false")
+        << ",\"auto_sync_auto\":" << (settings.auto_sync_mode != 0 ? "true" : "false")
+        << ",\"auto_sync_mode\":" << std::max(0, std::min(2, settings.auto_sync_mode))
+        << ",\"auto_sync_karaoke_sep\":" << (settings.auto_sync_karaoke_sep ? "true" : "false")
+        << ",\"auto_sync_diarization_mode\":" << std::max(0, std::min(2, settings.auto_sync_diarization_mode))
+        << ",\"auto_sync_max_duration_min\":" << std::max(1, std::min(180, settings.auto_sync_max_duration_min))
+        << ",\"auto_sync_ac_only\":" << (settings.auto_sync_ac_only ? "true" : "false")
+        << ",\"auto_sync_idle_only_tier3\":" << (settings.auto_sync_idle_only_tier3 ? "true" : "false")
+        << ",\"auto_sync_cpu_pct\":" << std::max(5, std::min(100, settings.auto_sync_cpu_pct))
+        << ",\"auto_sync_gpu_pct\":" << std::max(5, std::min(100, settings.auto_sync_gpu_pct))
+        << ",\"auto_sync_min_free_vram_mb\":" << std::max(0, std::min(16384, settings.auto_sync_min_free_vram_mb))
+        << ",\"auto_sync_blocklist\":\"" << json_escape(settings.auto_sync_blocklist) << "\""
+        << ",\"auto_sync_defer_heavy\":" << (settings.auto_sync_defer_heavy ? "true" : "false")
+        << ",\"auto_sync_device_id\":" << std::max(0, std::min(16, settings.auto_sync_device_id))
         << ",\"eq_enabled\":" << (settings.eq_enabled ? "true" : "false")
         << ",\"eq_layout\":" << std::max(0, std::min(4, settings.eq_layout))
         << ",\"eq_preset\":" << std::max(0, std::min(5, settings.eq_preset))
@@ -351,9 +375,9 @@ Settings load_settings()
         auto get_bool = [&](const std::string &key)
         { return jsonutil::get_bool(json, key); };
 
-        s.crossfade_duration = get_float("crossfade_duration");
-        if (s.crossfade_duration < 0)
-            s.crossfade_duration = 0;
+        mixsettings::apply_fields_from_json(s, json);
+        if (json.find("\"audio_exclusive\"") != std::string::npos)
+            s.audio_exclusive = get_bool("audio_exclusive");
         // Absent keys keep the struct defaults (off, 2 s, Next/Prev only).
         if (json.find("\"skip_crossfade_enabled\"") != std::string::npos)
             s.skip_crossfade_enabled = get_bool("skip_crossfade_enabled");
@@ -412,6 +436,47 @@ Settings load_settings()
             s.echo_decay = std::max(0.0f, std::min(0.90f, get_float("echo_decay")));
         if (json.find("\"echo_mix\"") != std::string::npos)
             s.echo_mix = std::max(0.0f, std::min(0.90f, get_float("echo_mix")));
+        if (json.find("\"auto_sync_ep\"") != std::string::npos)
+            s.auto_sync_ep = std::max(0, std::min(2, (int)std::lround(get_float("auto_sync_ep"))));
+        if (json.find("\"auto_sync_threads\"") != std::string::npos)
+            s.auto_sync_threads = std::max(0, std::min(256, (int)std::lround(get_float("auto_sync_threads"))));
+        if (json.find("\"auto_sync_vocal_sep\"") != std::string::npos)
+            s.auto_sync_use_vocal_sep = get_bool("auto_sync_vocal_sep");
+        if (json.find("\"auto_sync_cache_stems\"") != std::string::npos)
+            s.auto_sync_cache_vocal_stems = get_bool("auto_sync_cache_stems");
+        if (json.find("\"auto_sync_mode\"") != std::string::npos)
+            s.auto_sync_mode =
+                std::max(0, std::min(2, (int)std::lround(get_float("auto_sync_mode"))));
+        else if (json.find("\"auto_sync_auto\"") != std::string::npos)
+            s.auto_sync_mode = get_bool("auto_sync_auto") ? 1 : 0;
+        if (json.find("\"auto_sync_karaoke_sep\"") != std::string::npos)
+            s.auto_sync_karaoke_sep = get_bool("auto_sync_karaoke_sep");
+        if (json.find("\"auto_sync_diarization_mode\"") != std::string::npos)
+            s.auto_sync_diarization_mode =
+                std::max(0, std::min(2, (int)std::lround(get_float("auto_sync_diarization_mode"))));
+        if (json.find("\"auto_sync_max_duration_min\"") != std::string::npos)
+            s.auto_sync_max_duration_min =
+                std::max(1, std::min(180, (int)std::lround(get_float("auto_sync_max_duration_min"))));
+        if (json.find("\"auto_sync_ac_only\"") != std::string::npos)
+            s.auto_sync_ac_only = get_bool("auto_sync_ac_only");
+        if (json.find("\"auto_sync_idle_only_tier3\"") != std::string::npos)
+            s.auto_sync_idle_only_tier3 = get_bool("auto_sync_idle_only_tier3");
+        if (json.find("\"auto_sync_cpu_pct\"") != std::string::npos)
+            s.auto_sync_cpu_pct =
+                std::max(5, std::min(100, (int)std::lround(get_float("auto_sync_cpu_pct"))));
+        if (json.find("\"auto_sync_gpu_pct\"") != std::string::npos)
+            s.auto_sync_gpu_pct =
+                std::max(5, std::min(100, (int)std::lround(get_float("auto_sync_gpu_pct"))));
+        if (json.find("\"auto_sync_min_free_vram_mb\"") != std::string::npos)
+            s.auto_sync_min_free_vram_mb =
+                std::max(0, std::min(16384, (int)std::lround(get_float("auto_sync_min_free_vram_mb"))));
+        if (json.find("\"auto_sync_blocklist\"") != std::string::npos)
+            s.auto_sync_blocklist = get_str("auto_sync_blocklist"); // replaced below if helper missing
+        if (json.find("\"auto_sync_defer_heavy\"") != std::string::npos)
+            s.auto_sync_defer_heavy = get_bool("auto_sync_defer_heavy");
+        if (json.find("\"auto_sync_device_id\"") != std::string::npos)
+            s.auto_sync_device_id =
+                std::max(0, std::min(16, (int)std::lround(get_float("auto_sync_device_id"))));
         if (json.find("\"eq_enabled\"") != std::string::npos)
             s.eq_enabled = get_bool("eq_enabled");
         if (json.find("\"eq_layout\"") != std::string::npos)
@@ -896,6 +961,7 @@ enum SettingsCategory
     SC_ROOM_EQ,
     SC_PARTY,
     SC_LYRICS,
+    SC_AI_FEATURES,
     SC_YOUTUBE,
     SC_SHORTCUTS,
     SC_LIBRARY,
@@ -1370,6 +1436,7 @@ struct SettingsNavEntry
 static const SettingsNavEntry kSettingsNav[] = {
     {SC_APPEARANCE, UiIcon::Equalizer, "Appearance", "PERSONALISE"},
     {SC_PLAYBACK, UiIcon::Play, "Playback", nullptr},
+    {SC_AI_FEATURES, UiIcon::Refresh, "AI Features", nullptr},
     {SC_ROOM_EQ, UiIcon::Qr, "Room correction", nullptr},
     {SC_LYRICS, UiIcon::Lyrics, "Lyrics", nullptr},
     {SC_PARTY, UiIcon::Party, "Party", "CONNECT"},
@@ -2655,6 +2722,396 @@ void draw_settings_panel(AppState &state)
     {
         draw_room_eq_panel(state);
     }
+    if (s_settings_category == SC_AI_FEATURES)
+    {
+        // ---- AutoMix (AI) card ----
+        {
+            SettingsCard card("AutoMix (AI)",
+                              "Beat-matched, phase-aligned transitions using local audio analysis. "
+                              "Falls back to the plain Crossfade in Playback when analysis is missing.",
+                              UiIcon::Equalizer);
+            const bool low_power = power::low_power();
+            if (settings_toggle_row("##automix_enabled", "Enable Smart AutoMix",
+                                    &state.settings.automix_enabled,
+                                    "Plans beat-matched, phase-aligned transitions from cached BPM/key/energy analysis. "
+                                    "When off (or when analysis is unavailable), playback uses the plain Crossfade only."))
+            {
+                save = true;
+                state.repaint_requested = true;
+            }
+            if (low_power)
+            {
+                ui_push_small();
+                ImGui::TextColored(ui_c().text_muted, "%s",
+                                   "Low power mode: Smart AutoMix analysis/planning is paused; "
+                                   "transitions fall back to the plain Crossfade.");
+                ImGui::PopFont();
+            }
+            settings_group_label("Transition");
+            if (settings_toggle_row("##automix_respect_album", "Respect album order",
+                                    &state.settings.automix_respect_album,
+                                    "Consecutive tracks from the same album transition gaplessly without overlap or trimming."))
+                save = true;
+            if (settings_toggle_row("##automix_bass_swap", "Bass-swap EQ",
+                                    &state.settings.automix_bass_swap,
+                                    "On BeatMatch, briefly attenuate outgoing lows and ease incoming lows in "
+                                    "around the blend midpoint. Falls back to pure crossfade if runtime filter "
+                                    "commands are unsupported."))
+                save = true;
+            if (settings_toggle_row("##automix_trim_silence", "Trim dead silence",
+                                    &state.settings.automix_trim_silence,
+                                    "Cut leading/trailing dead air from analyzed tracks before blending."))
+                save = true;
+            {
+                static const char *tempo_items[] = {"\xC2\xB1""4%", "\xC2\xB1""6%", "\xC2\xB1""8%"};
+                const int ti = state.settings.automix_max_tempo_pct <= 4
+                                   ? 0
+                                   : (state.settings.automix_max_tempo_pct >= 8 ? 2 : 1);
+                settings_row_label("Max tempo shift", tempo_items[ti],
+                                   "BeatMatch is only used when the half/double-time BPM ratio fits this window.");
+                int sel = ti;
+                ImGui::SetNextItemWidth(field_w);
+                if (settings_combo("##automix_tempo", &sel, tempo_items, 3))
+                {
+                    state.settings.automix_max_tempo_pct = sel == 0 ? 4 : (sel == 2 ? 8 : 6);
+                    save = true;
+                }
+            }
+            {
+                static const char *len_items[] = {"Auto", "Short", "Medium", "Long"};
+                const int li = std::clamp(state.settings.automix_transition_length, 0, 3);
+                settings_row_label("Transition length", len_items[li],
+                                   "Phrase length for beat-matched blends (Auto follows harmonic compatibility).");
+                ImGui::SetNextItemWidth(field_w);
+                if (settings_combo("##automix_len", &state.settings.automix_transition_length,
+                                   len_items, 4))
+                    save = true;
+            }
+            settings_group_label("Analysis");
+            {
+                static const char *an_items[] = {"Built-in DSP", "Beat This! (ONNX)"};
+                const int ai = std::clamp(state.settings.automix_analyzer, 0, 1);
+                settings_row_label("Analyzer backend", an_items[ai],
+                                   "Built-in DSP is pure C++ (spectral flux, autocorrelation, chroma key). "
+                                   "Beat This! optionally upgrades beats/downbeats when beat_this.onnx is present.");
+                ImGui::SetNextItemWidth(field_w);
+                if (settings_combo("##automix_analyzer", &state.settings.automix_analyzer,
+                                   an_items, 2))
+                    save = true;
+                const std::string beat = automix::default_beat_model_path();
+                ui_push_small();
+                if (ai == 1)
+                {
+                    if (!align::onnx_sync_compiled())
+                        ImGui::TextColored(ui_c().text_muted,
+                                           "ONNX Runtime is not compiled in this build; built-in DSP is used.");
+                    else if (beat.empty())
+                        ImGui::TextColored(ui_c().text_muted,
+                                           "beat_this.onnx not found in the models folder; built-in DSP is used.");
+                    else
+                        ImGui::TextColored(ui_c().text_muted, "Beat model: %s",
+                                           std::filesystem::path(beat).filename().string().c_str());
+                }
+                else
+                    ImGui::TextColored(ui_c().text_muted,
+                                       "Pure C++ analysis; no Python/GPU dependency.");
+                ImGui::PopFont();
+            }
+            settings_group_label("Cache & status");
+            static automix::CacheStats s_mix_stats;
+            static double s_mix_stats_time = -100.0;
+            const double tnow = ImGui::GetTime();
+            if (s_mix_stats_time < 0.0 || tnow - s_mix_stats_time > 2.0)
+            {
+                s_mix_stats = automix::mix_cache_stats();
+                s_mix_stats_time = tnow;
+            }
+            char mix_cache_line[160];
+            std::snprintf(mix_cache_line, sizeof(mix_cache_line),
+                          "Mix analyses cached: %d  \xC2\xB7  %.1f MB", s_mix_stats.count,
+                          (double)s_mix_stats.bytes / (1024.0 * 1024.0));
+            settings_help(mix_cache_line);
+            const std::string last_line = automix::last_decision_line();
+            settings_help(last_line.empty() ? "Last decision: none yet"
+                                            : ("Last decision: " + last_line).c_str());
+            if (settings_button_row("Clear AutoMix analysis cache",
+                                    "Removes cached BPM/beat/key/energy sidecars and stale failures.",
+                                    "Clear analysis", false, 160.0f))
+            {
+                automix::clear_mix_cache();
+                s_mix_stats_time = -100.0;
+                state.repaint_requested = true;
+            }
+        }
+
+        // ---- Auto-Sync (ONNX) card ----
+        {
+        SettingsCard card("Auto-Sync (ONNX)",
+                          "Local vocal separation and forced lyric alignment.",
+                          UiIcon::Refresh);
+        const std::string models_dir = align::default_models_dir();
+        static align::ModelFilesStatus s_model_status;
+        static double s_model_checked = -100.0;
+        const double now = ImGui::GetTime();
+        if (s_model_checked < 0.0 || now - s_model_checked > 2.0 ||
+            s_model_status.models_dir != models_dir)
+        {
+            s_model_status = align::detect_model_files(models_dir);
+            s_model_checked = now;
+        }
+        auto status_row = [&](bool ok, const char *label, const std::string &path) {
+            const ImVec4 good(0.46f, 0.84f, 0.58f, 1.0f);
+            const char *dot = ok ? "\xE2\x97\x8F" : "\xE2\x97\x8B";
+            ImGui::TextColored(ok ? good : ui_c().text_muted, "%s  %s", dot, label);
+            if (!path.empty())
+            {
+                ImGui::SameLine(0.0f, m.space_2);
+                ImGui::TextColored(ui_c().text_muted, "%s",
+                                   std::filesystem::path(path).filename().string().c_str());
+            }
+        };
+        if (!autosync::onnx_compiled())
+        {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(180.0f, ImGui::GetContentRegionAvail().x));
+            ImGui::TextColored(ui_c().text_muted,
+                               "ONNX Runtime support is not compiled in this build. "
+                               "Reconfigure with -DCROSSFADE_ENABLE_ONNX_SYNC=ON to enable the "
+                               "local aligner and Lyrics/Studio Auto-sync controls.");
+            ImGui::PopTextWrapPos();
+            ImGui::Dummy(ImVec2(0.0f, m.space_3));
+        }
+        settings_group_label("Models");
+        settings_help(("Models folder: " + models_dir).c_str());
+        status_row(s_model_status.align_ok, "Aligner model (required)", s_model_status.align_model);
+        status_row(s_model_status.vocab_ok, "vocab.json (required)", s_model_status.vocab);
+        status_row(s_model_status.vocal_ok && s_model_status.vocal_meta_ok,
+                   "Vocal separation model (optional)", s_model_status.vocal_model);
+        status_row(s_model_status.karaoke_ok && s_model_status.karaoke_meta_ok,
+                   "Lead/backing karaoke model (optional)", s_model_status.karaoke_model);
+        status_row(s_model_status.seg_ok && s_model_status.embed_ok,
+                   "Voice diarization models (optional)",
+                   s_model_status.embed_model.empty() ? s_model_status.seg_model
+                                                      : s_model_status.embed_model);
+        settings_help("Place an MMS/wav2vec2 CTC ONNX model + vocab.json in this folder, plus "
+                      "optional MDX-Net vocal/karaoke ONNX models with matching .onnx.json metadata. "
+                      "No models are bundled or downloaded by the app.");
+
+        settings_group_label("Automatic background sync");
+        {
+            static const char *auto_modes[] = {
+                "Off", "Smart (Now + Next)", "Smart + Idle Backfill"};
+            const int mode = std::clamp(state.settings.auto_sync_mode, 0, 2);
+            settings_row_label("Mode", auto_modes[mode],
+                               "Smart waits 5-8s after a track starts, then syncs Now Playing and "
+                               "looks ahead 1-2 Up Next tracks. Idle Backfill also processes local "
+                               "library tracks when the system is calm.");
+            ImGui::SetNextItemWidth(field_w);
+            if (settings_combo("##auto_sync_mode", &state.settings.auto_sync_mode,
+                               auto_modes, 3))
+                save = true;
+            ImGui::Dummy(ImVec2(0.0f, m.space_1));
+            ui_push_small();
+            ImGui::TextColored(ui_c().text_muted, "%s",
+                               autosync::status_line(state).c_str());
+            ImGui::PopFont();
+            bool pause_1h = autosync::is_pause_one_hour_active();
+            if (settings_toggle_row("##auto_sync_pause_1h", "Pause 1h", &pause_1h,
+                                    "Temporarily pauses only automatic background sync. "
+                                    "Manual Auto-sync / Re-sync clicks always run immediately."))
+            {
+                autosync::set_pause_one_hour(pause_1h);
+                state.repaint_requested = true;
+            }
+            if (settings_toggle_row("##auto_sync_ac_only", "AC power only",
+                                    &state.settings.auto_sync_ac_only,
+                                    "Pause automatic background sync on battery."))
+                save = true;
+            if (settings_toggle_row("##auto_sync_idle_tier3", "Only backfill when PC is idle",
+                                    &state.settings.auto_sync_idle_only_tier3,
+                                    "Tier 3 library backfill waits for about 5 minutes without "
+                                    "keyboard or mouse input."))
+                save = true;
+            if (settings_slider_int_row(
+                    "##auto_sync_max_duration", "Max track duration",
+                    &state.settings.auto_sync_max_duration_min, 1, 180, "%d min",
+                    "Background sync skips longer mixes; manual Re-sync still works.",
+                    [](int v) { return std::to_string(v) + " min"; }))
+                save = true;
+            if (settings_toggle_row("##auto_sync_defer_heavy",
+                                    "Defer karaoke/diarization to idle",
+                                    &state.settings.auto_sync_defer_heavy,
+                                    "Now Playing / Up Next use the fast vocal-separation + CTC path; "
+                                    "heavy second stages stay for idle Tier 3 or manual Re-sync."))
+                save = true;
+            settings_row_label("Process blocklist", nullptr,
+                               "Comma-separated processes (games, OBS, Premiere, Blender) that "
+                               "pause automatic sync while they are running.");
+            ImGui::SetNextItemWidth(std::max(180.0f, field_w));
+            if (ImGui::InputTextMultiline("##auto_sync_blocklist",
+                                          &state.settings.auto_sync_blocklist,
+                                          ImVec2(std::max(180.0f, field_w),
+                                                 58.0f * m.layout_scale)))
+                save = true;
+            if (settings_slider_int_row(
+                    "##auto_sync_cpu_pct", "CPU backoff threshold",
+                    &state.settings.auto_sync_cpu_pct, 5, 100, "%d%%",
+                    "Pause automatic sync when non-Crossfade CPU load is above this.",
+                    [](int v) { return std::to_string(v) + "%"; }))
+                save = true;
+            if (settings_slider_int_row(
+                    "##auto_sync_gpu_pct", "GPU backoff threshold",
+                    &state.settings.auto_sync_gpu_pct, 5, 100, "%d%%",
+                    "Pause automatic sync when GPU load is above this (when available).",
+                    [](int v) { return std::to_string(v) + "%"; }))
+                save = true;
+            if (settings_slider_int_row(
+                    "##auto_sync_min_vram", "Minimum free VRAM",
+                    &state.settings.auto_sync_min_free_vram_mb, 0, 8192, "%d MB",
+                    "Pause automatic sync when free dedicated VRAM falls below this. "
+                    "Auto uses min(2048 MB, 40% of total VRAM).",
+                    [](int v) {
+                        return v <= 0 ? std::string("Auto (min(2 GB, 40%))")
+                                      : std::to_string(v) + " MB";
+                    }))
+                save = true;
+            if (settings_slider_int_row(
+                    "##auto_sync_device_id", "GPU device index",
+                    &state.settings.auto_sync_device_id, 0, 8, "%d",
+                    "DirectML adapter index (0 = primary GPU). Not part of the alignment cache key.",
+                    [](int v) { return "Device " + std::to_string(v); }))
+                save = true;
+        }
+
+        settings_group_label("Inference");
+        const char *ep_items[] = {"Auto", "CPU",
+#ifdef P100_WINDOWS
+                                  "DirectML"
+#else
+                                  "CUDA"
+#endif
+        };
+        const int ep_sel = std::clamp(state.settings.auto_sync_ep, 0, 2);
+        settings_row_label("Execution provider", ep_items[ep_sel],
+                           "Auto uses DirectML/CUDA when available and falls back to CPU. "
+                           "The helper runs in its own process so it never blocks playback.");
+        ImGui::SetNextItemWidth(field_w);
+        if (settings_combo("##auto_sync_ep", &state.settings.auto_sync_ep, ep_items, 3))
+            save = true;
+        {
+            const bool dml_ok = align::dml_compiled();
+            std::string ep_status;
+            ImVec4 ep_col = ui_c().text_muted;
+#ifdef P100_WINDOWS
+            if (ep_sel == 2 && !dml_ok)
+            {
+                ep_status = "DirectML requested, but unavailable in this build; falling back to CPU/XNNPACK.";
+                ep_col = ui_c().accent_text;
+            }
+            else if (ep_sel == 0 && !dml_ok)
+            {
+                ep_status = "Auto: CPU/XNNPACK (DirectML package not detected).";
+            }
+            else if (dml_ok)
+            {
+                ep_status = ep_sel == 0 ? "Auto: DirectML when available, CPU/XNNPACK fallback."
+                                        : (ep_sel == 2 ? "DirectML active (sequential session unloading)."
+                                                       : "CPU execution provider.");
+            }
+            else if (ep_sel == 1)
+                ep_status = "CPU execution provider.";
+#else
+            if (ep_sel == 1)
+                ep_status = "CPU execution provider.";
+            else if (ep_sel == 2)
+                ep_status = "CUDA execution provider (when available).";
+            else
+                ep_status = "Auto: CUDA if available, CPU fallback.";
+#endif
+            if (!ep_status.empty())
+            {
+                ui_push_small();
+                ImGui::TextColored(ep_col, "%s", ep_status.c_str());
+                ImGui::PopFont();
+            }
+        }
+        if (settings_toggle_row("##auto_sync_karaoke_sep", "Separate lead & backing vocals",
+                                &state.settings.auto_sync_karaoke_sep,
+                                "Optional Stage 1b MDX karaoke pass splits the vocal stem into "
+                                "lead and backing; falls back to the single vocal stem when no "
+                                "karaoke model is configured."))
+            save = true;
+        {
+            static const char *diar_items[] = {
+                "Off", "Multi-artist tracks only", "Always"};
+            const int dm = std::clamp(state.settings.auto_sync_diarization_mode, 0, 2);
+            settings_row_label("Detect multiple voices", diar_items[dm],
+                               "Line-level v1/v2/v3 singer tagging. Off by default; needs a "
+                               "diarization-capable build.");
+            ImGui::SetNextItemWidth(field_w);
+            if (settings_combo("##auto_sync_diarization_mode",
+                               &state.settings.auto_sync_diarization_mode, diar_items, 3))
+                save = true;
+            if (dm != 0 && !align::diarization_supported())
+            {
+                ui_push_small();
+                ImGui::TextColored(ui_c().text_muted,
+                                   "Voice diarization is not compiled in this build "
+                                   "(configure with -DCROSSFADE_ENABLE_VOICE_DIARIZATION=ON).");
+                ImGui::PopFont();
+            }
+        }
+        const int max_threads = std::max(1, (int)std::thread::hardware_concurrency());
+        if (settings_slider_int_row(
+                "##auto_sync_threads", "Thread cap", &state.settings.auto_sync_threads, 0,
+                max_threads, "%d",
+                "Caps CPU inference threads. Auto uses roughly half of the physical cores so the "
+                "desktop stays responsive while aligning.",
+                [](int v) {
+                    if (v <= 0)
+                        return std::string("Auto (") +
+                               std::to_string(std::max(1, align::default_align_threads())) +
+                               " threads)";
+                    return std::to_string(v) + (v == 1 ? " thread" : " threads");
+                }))
+            save = true;
+        if (settings_toggle_row("##auto_sync_vocal_sep", "Use vocal separation",
+                                &state.settings.auto_sync_use_vocal_sep,
+                                "Runs the optional Stage 1 MDX-Net model before alignment. "
+                                "Turn off to align directly against the full mix (faster and lighter on older laptops)."))
+            save = true;
+        if (settings_toggle_row("##auto_sync_cache_stems", "Cache vocal stems for fast re-sync",
+                                &state.settings.auto_sync_cache_vocal_stems,
+                                "Saves the downsampled 16 kHz vocal stem + RMS envelope so editing lyrics "
+                                "and re-syncing skips Stage 1. Evicted LRU-style past ~700 MB."))
+            save = true;
+        settings_help("Vocal separation is optional. On low-power laptops or long mixes (over 20-30 minutes), "
+                      "turn it off or use a shorter excerpt; the app runs the helper process separately "
+                      "and never blocks the player.");
+
+        settings_group_label("Cache");
+        static align::CacheUsage s_cache_usage;
+        static double s_cache_checked = -100.0;
+        if (s_cache_checked < 0.0 || now - s_cache_checked > 2.0)
+        {
+            s_cache_usage = align::align_cache_usage(align::default_align_cache_dir());
+            s_cache_checked = now;
+        }
+        char cache_line[128];
+        std::snprintf(cache_line, sizeof(cache_line),
+                      "Alignments: %.1f MB  \xC2\xB7  Vocal stems: %.1f MB",
+                      (double)s_cache_usage.alignment_bytes / (1024.0 * 1024.0),
+                      (double)s_cache_usage.stem_bytes / (1024.0 * 1024.0));
+        settings_help(cache_line);
+        if (settings_button_row("Clear auto-sync cache",
+                                "Removes cached Enhanced LRC alignments, sidecars and vocal stems.",
+                                "Clear cache", false, 150.0f))
+        {
+            align::clear_align_cache(align::default_align_cache_dir(), true, true);
+            s_cache_checked = -100.0;
+            state.repaint_requested = true;
+        }
+        } // Auto-Sync card
+    }
 
     if (s_settings_category == SC_PLAYBACK)
     {
@@ -2677,12 +3134,20 @@ void draw_settings_panel(AppState &state)
         }
 
         settings_group_label("Crossfade");
-        if (settings_slider_row("##crossfade", "End-of-track crossfade",
-                                &state.settings.crossfade_duration, 0.0f, 20.0f, "%.1f s",
-                                "Blend the end of one track into the beginning of the next.",
-                                [](float v) { return v < 0.05f ? std::string("Off")
-                                                                     : std::to_string(v).substr(0, 4) + " s"; }))
+        if (settings_toggle_row("##crossfade_enabled", "Plain Crossfade",
+                                &state.settings.crossfade_enabled,
+                                "Blend the end of one track into the beginning of the next. "
+                                "Plain Crossfade bypasses AutoMix planning, analysis caches, tempo filters and bass-swap EQ."))
             save = true;
+        if (settings_slider_row("##crossfade", "Crossfade length",
+                                &state.settings.crossfade_sec, 1.0f, 12.0f, "%.1f s",
+                                "Length of the plain end-of-track blend. Also used as the AutoMix fallback duration; "
+                                "if Plain Crossfade is off, Smart AutoMix falls back to 4.0 s.",
+                                [](float v) { return std::to_string(v).substr(0, 4) + " s"; }))
+            save = true;
+        if (state.settings.automix_enabled)
+            settings_help("Smart AutoMix is active in Settings -> AI Features. This plain Crossfade "
+                          "remains its fallback (4.0 s when Plain Crossfade is off).");
         if (settings_toggle_row("##skip_fade", "Crossfade manual skips",
                                 &state.settings.skip_crossfade_enabled,
                                 "Blend into the target track when you press Next or Previous, if it is already downloaded."))
@@ -2734,6 +3199,10 @@ void draw_settings_panel(AppState &state)
         if (settings_toggle_row("##skip_silence", "Skip silence",
                                 &state.settings.skip_silence,
                                 "Trim a silent intro so the first note starts immediately. Leaves a short breath of silence so the attack is never clipped."))
+            save = true;
+        if (settings_toggle_row("##audio_exclusive", "Exclusive audio output",
+                                &state.settings.audio_exclusive,
+                                "Bypass overlapping blends and use a clean gapless hand-off when exclusive audio output is active."))
             save = true;
         if (settings_toggle_row("##eq_enabled", "Equalizer",
                                 &state.settings.eq_enabled,

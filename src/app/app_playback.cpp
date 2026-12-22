@@ -5,6 +5,9 @@
 #include "mpvplayer.h"
 #include "local_audio.h"
 #include "crossfade.h"
+#include "mix_settings.h"
+#include "playback/automix.h"
+#include "power.h"
 #include "texture.h"
 #include "ui.h"
 #include "ui_notify.h"
@@ -45,12 +48,81 @@ static std::string playback_thumb_url(const Track &t)
     return std::string();
 }
 
+namespace
+{
+double g_automix_last_in_speed = -999.0;
+double g_automix_last_out_speed = -999.0;
+bool g_automix_bass_probed = false;
+bool g_automix_bass_supported = false;
+
+void automix_log(const std::string &line)
+{
+    std::fprintf(stderr, "[AutoMix] %s\n", line.c_str());
+    std::fflush(stderr);
+    diagnostics::log("automix", line);
+}
+
+bool automix_bass_swap_supported()
+{
+    if (!g_automix_bass_probed)
+    {
+        g_automix_bass_probed = true;
+        // Runtime lavfi/af-command updates are not assumed safe on every
+        // libmpv/libavfilter build; pure crossfade remains the fallback.
+        g_automix_bass_supported = false;
+        automix_log("bass-swap unavailable; using pure crossfade");
+    }
+    return g_automix_bass_supported;
+}
+
+std::string automix_audio_path_for(const std::string &track_id, const std::string &url)
+{
+    if (!track_id.empty())
+    {
+        const std::string cached = find_cached_audio_path(track_id);
+        if (!cached.empty())
+            return cached;
+    }
+    if (!url.empty() && url.find("://") == std::string::npos)
+    {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(url, ec))
+            return url;
+    }
+    return "";
+}
+} // namespace
+
+void automix_reset_for_interruption()
+{
+    const bool was_automix = g_cf.automix_active;
+    g_cf.automix_active = false;
+    g_cf.automix_next_title.clear();
+    g_cf.mix_plan = automix::TransitionPlan{};
+    const double speed = std::max(0.25, (double)g_state.settings.playback_speed);
+    if (g_player)
+        g_player->set_speed(speed);
+    if (g_fade_player)
+        g_fade_player->set_speed(speed);
+    g_automix_last_in_speed = -999.0;
+    g_automix_last_out_speed = -999.0;
+    if (was_automix)
+    {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "abort reason=interruption reset_speed=%.3f", speed);
+        automix_log(buf);
+    }
+}
+
 void stop_fade()
 {
     if (!g_fade_player)
         return;
-    if (g_cf.pending || g_cf.active)
+    const bool was_pending = g_cf.pending.load();
+    const bool was_active = g_cf.active.load();
+    if (was_pending || was_active)
         g_player->set_volume(g_cf.user_volume);
+    automix_reset_for_interruption();
     g_cf.pending = false;
     g_cf.active = false;
     g_cf.manual = false;
@@ -59,6 +131,63 @@ void stop_fade()
     g_fade_player->set_stream_record("");
     g_fade_player->stop();
     g_fade_player->set_volume(0);
+    if (was_pending || was_active)
+    {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "abort reason=stop_fade pending=%d active=%d",
+                      was_pending ? 1 : 0, was_active ? 1 : 0);
+        automix_log(buf);
+    }
+}
+
+
+void handle_fade_player_event(const std::string &event)
+{
+    if (event == "start")
+    {
+        const bool was_pending = g_cf.pending.exchange(false);
+        if (!was_pending)
+            return;
+        g_cf.active = true;
+        {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "fade start mode=%s incoming_speed=%.3f out_track=%s",
+                          g_cf.automix_active
+                              ? automix::mode_name(g_cf.mix_plan.mode)
+                              : "SimpleCrossfade",
+                          g_fade_player ? g_fade_player->get_property_double("speed") : 1.0,
+                          g_cf.track.id.c_str());
+            automix_log(buf);
+        }
+        return;
+    }
+    if (event == "stop" || event.rfind("error", 0) == 0)
+    {
+        if (!g_cf.pending.load() && !g_cf.active.load())
+            return;
+        const bool was_active = g_cf.active.load();
+        const bool was_pending = g_cf.pending.load();
+        if (was_active && g_player)
+            g_player->set_volume(g_cf.user_volume);
+        if (g_fade_player)
+        {
+            g_fade_player->set_stream_record("");
+            g_fade_player->stop();
+            g_fade_player->set_volume(0);
+        }
+        automix_reset_for_interruption();
+        g_cf.pending = false;
+        g_cf.active = false;
+        g_cf.manual = false;
+        g_cf.track = Track{};
+        g_cf.index = -1;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "abort reason=standby-%s pending=%d active=%d",
+                      event.c_str(), was_pending ? 1 : 0, was_active ? 1 : 0);
+        automix_log(buf);
+        g_state.repaint_requested = true;
+    }
 }
 
 
@@ -1455,6 +1584,10 @@ void begin_play_track(const Track &t, int index)
     const std::string thumb_url = playback_thumb_url(t);
     g_state.current_thumbnail_url = thumb_url;
     g_state.current_track_id = t.id;
+    g_state.current_track_number = t.track_number;
+    g_state.current_track_start_offset = 0.0;
+    g_state.automix_active = false;
+    g_state.automix_next_title.clear();
     g_state.current_album_id = t.album_id;
     g_state.current_artist_id = t.artist_id;
     g_state.current_track_url = t.url; // <-- persistent
@@ -1915,6 +2048,8 @@ void adopt_fade_track(const Track &consumed, int consumed_index)
     g_state.current_artist = consumed.artist;
     g_state.current_thumbnail_url = playback_thumb_url(consumed);
     g_state.current_track_id = consumed.id;
+    g_state.current_track_number = consumed.track_number;
+    g_state.current_track_start_offset = 0.0;
     g_state.current_album_id = consumed.album_id;
     g_state.current_artist_id = consumed.artist_id;
     g_state.current_track_url = consumed.url;
@@ -1973,6 +2108,8 @@ void adopt_fade_track(const Track &consumed, int consumed_index)
 
 bool can_start_manual_crossfade(const Track &t)
 {
+    if (g_state.settings.audio_exclusive)
+        return false;
     if (!g_state.settings.skip_crossfade_enabled)
         return false;
     if (g_state.settings.skip_crossfade_duration <= 0.0f)
@@ -1994,12 +2131,20 @@ void promote_fade_player_to_main()
     g_cf.pending = false;
     g_cf.active = false;
     g_cf.manual = false;
+    const double user_speed = std::max(0.25, (double)g_state.settings.playback_speed);
+    g_cf.automix_active = false;
+    g_cf.automix_next_title.clear();
+    g_cf.mix_plan = automix::TransitionPlan{};
+    g_automix_last_in_speed = -999.0;
+    g_automix_last_out_speed = -999.0;
 
     g_player.swap(g_fade_player);
     g_player_raw = g_player.get();
     // Callbacks live on the objects, not the roles: move them with the swap.
     g_player->set_event_callback(g_main_event_cb);
     g_fade_player->set_event_callback(g_fade_event_cb);
+    g_player->set_speed(user_speed);
+    g_fade_player->set_speed(user_speed);
     g_player->set_volume(g_cf.user_volume);
     g_fade_player->set_volume(0);
     g_fade_player->set_stream_record("");
@@ -2126,11 +2271,12 @@ bool try_start_manual_crossfade(const Track &t, int index)
 
 void maybe_start_crossfade()
 {
-    // Keep mpv's crossfade option in sync with the settings slider (unused
-    // by mpv 0.41+, which has no crossfade support, but harmless).
-    if (g_cf.applied_duration != g_state.settings.crossfade_duration)
+    // Keep mpv's legacy crossfade option in sync with the plain duration
+    // (unused by mpv 0.41+, which has no crossfade support, but harmless).
+    const float plain_sec = g_state.settings.crossfade_sec;
+    if (g_cf.applied_duration != plain_sec)
     {
-        g_cf.applied_duration = g_state.settings.crossfade_duration;
+        g_cf.applied_duration = plain_sec;
         g_player->set_crossfade(g_cf.applied_duration);
     }
 
@@ -2140,35 +2286,85 @@ void maybe_start_crossfade()
     if (g_applied_speed != g_state.settings.playback_speed)
     {
         g_applied_speed = g_state.settings.playback_speed;
+        g_automix_last_in_speed = -999.0;
+        g_automix_last_out_speed = -999.0;
         g_player->set_speed((double)g_applied_speed);
         g_fade_player->set_speed((double)g_applied_speed);
     }
-    static int g_applied_pitch_correction = -1;
-    const bool pitch_correction = !g_state.settings.playback_pitch_follows_speed;
-    if (g_applied_pitch_correction != (int)pitch_correction)
+    static int g_applied_exclusive = -1;
+    const int exclusive = g_state.settings.audio_exclusive ? 1 : 0;
+    if (g_applied_exclusive != exclusive)
     {
-        g_applied_pitch_correction = (int)pitch_correction;
-        g_player->set_pitch_correction(pitch_correction);
-        g_fade_player->set_pitch_correction(pitch_correction);
+        g_applied_exclusive = exclusive;
+        g_player->set_property("audio-exclusive", exclusive ? "yes" : "no");
+        g_fade_player->set_property("audio-exclusive", exclusive ? "yes" : "no");
     }
 
-    // Audio filters (normalization + EQ): one chain on both instances.
+    // Scaletempo belongs ONLY to a live BeatMatch transition whose incoming
+    // deck actually tempo-shifts. Plain Crossfade and AutoMix fallback keep a
+    // clean chain (user EQ/normalization/echo only, never scaletempo/bass EQ).
+    const bool active_beatmatch =
+        (g_cf.pending.load() || g_cf.active.load()) && g_cf.automix_active &&
+        g_cf.mix_plan.mode == automix::TransitionMode::BeatMatch &&
+        std::fabs(g_cf.mix_plan.target_speed_ratio - 1.0) > 1e-4;
+    const bool with_scaletempo =
+        active_beatmatch && !g_state.settings.audio_exclusive &&
+        !power::low_power() && !g_state.settings.playback_pitch_follows_speed;
+    static int g_applied_pitch_correction = -1;
     static std::string g_applied_af;
     static bool g_af_first = true;
-    std::string af = crossfade::audio_filter(g_state.settings);
-    if (g_af_first || af != g_applied_af)
-    {
-        g_af_first = false;
-        g_applied_af = af;
-        g_player->set_af(af);
-        g_fade_player->set_af(af);
-    }
+    auto apply_audio_chain = [&](bool scaletempo, bool log_chain = false) -> bool {
+        const bool pitch_correction =
+            scaletempo ? false : !g_state.settings.playback_pitch_follows_speed;
+        bool ok = true;
+        if (g_applied_pitch_correction != (int)pitch_correction)
+        {
+            g_applied_pitch_correction = (int)pitch_correction;
+            ok = g_player->set_pitch_correction(pitch_correction) && ok;
+            ok = g_fade_player->set_pitch_correction(pitch_correction) && ok;
+        }
+        // Audio filters (normalization + EQ + echo): one chain on both decks.
+        std::string af = crossfade::audio_filter(g_state.settings);
+        if (scaletempo)
+        {
+            // Prefer mild scaletempo over scaletempo2 for 0.92x-1.08x BeatMatch.
+            if (!af.empty())
+                af += ",";
+            af += "scaletempo";
+        }
+        if (g_af_first || af != g_applied_af)
+        {
+            g_af_first = false;
+            g_applied_af = af;
+            ok = g_player->set_af(af) && ok;
+            ok = g_fade_player->set_af(af) && ok;
+        }
+        if (log_chain || !ok)
+            automix_log("af chain=\"" + af + "\" pitch_correction=" +
+                        (pitch_correction ? "1" : "0") +
+                        " scaletempo=" + (scaletempo ? "1" : "0") +
+                        " ok=" + (ok ? "1" : "0"));
+        return ok;
+    };
+    apply_audio_chain(with_scaletempo, false);
 
     // Video plays with a hard cut: never start or continue an audio fade
     // while the video surface is up or a video is being preloaded (the idle
     // player is busy with that preload).
     if (g_state.video_active || g_state.video_loading.load())
         return;
+
+    // Interruption audit: a user seek during an active Smart AutoMix blend
+    // resets both decks to the user speed and clears any EQ attenuation.
+    static std::uint64_t s_automix_seek_gen = 0;
+    if ((g_cf.pending || g_cf.active) && g_cf.automix_active)
+    {
+        static std::uint64_t s_last_seen_seek_gen = 0;
+        const std::uint64_t gen = g_player->seek_generation();
+        if (gen != s_last_seen_seek_gen && gen != s_automix_seek_gen)
+            automix_reset_for_interruption();
+        s_last_seen_seek_gen = gen;
+    }
 
     // Manual skip fades are timer-driven: the outgoing file does not reach
     // EOF, so promote the helper once the ramp has run its course.
@@ -2225,12 +2421,61 @@ void maybe_start_crossfade()
                                    .count();
         const double t = std::min(elapsed / cf, 1.0);
         const crossfade::Gains g = crossfade::gains(t);
-        g_fade_player->set_volume(g.incoming * g_cf.user_volume);
-        g_player->set_volume(g.outgoing * g_cf.user_volume);
-        g_fade_player->set_paused(!g_state.playing.load());
+        bool ramp_ok = g_fade_player->set_volume(g.incoming * g_cf.user_volume);
+        ramp_ok = g_player->set_volume(g.outgoing * g_cf.user_volume) && ramp_ok;
+        ramp_ok = g_fade_player->set_paused(!g_state.playing.load()) && ramp_ok;
+        if (!ramp_ok)
+        {
+            static bool s_ramp_error_logged = false;
+            if (!s_ramp_error_logged)
+            {
+                s_ramp_error_logged = true;
+                automix_log("fade volume/pause property failed");
+            }
+        }
+        if (g_cf.automix_active)
+        {
+            const double user_speed =
+                std::max(0.25, (double)g_state.settings.playback_speed);
+            const automix::RuntimeMixState st =
+                automix::runtime_state_at(g_cf.mix_plan, t, user_speed);
+            if (std::fabs(st.incoming_speed - g_automix_last_in_speed) > 1e-4)
+            {
+                if (!g_fade_player->set_speed(st.incoming_speed))
+                    automix_log("fade incoming speed command failed");
+                else
+                    g_automix_last_in_speed = st.incoming_speed;
+            }
+            if (std::fabs(user_speed - g_automix_last_out_speed) > 1e-4)
+            {
+                if (!g_player->set_speed(user_speed))
+                    automix_log("fade outgoing speed command failed");
+                else
+                    g_automix_last_out_speed = user_speed;
+            }
+        }
     }
 
-    if (g_state.settings.crossfade_duration <= 0.0f)
+    // A standby deck that never reports "start" must not wedge the fade state
+    // forever (e.g. vanished cache file or decoder error).
+    if (g_cf.pending.load() && !g_cf.active.load())
+    {
+        const double elapsed = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - g_cf.start)
+                                   .count();
+        if (elapsed > 3.0)
+        {
+            automix_log("abort reason=standby-start-timeout");
+            stop_fade();
+            return;
+        }
+    }
+
+    const bool plain_enabled = mixsettings::plain_crossfade_active(g_state.settings);
+    const bool automix_feature = g_state.settings.automix_enabled;
+    if (!automix_feature && !plain_enabled)
+        return;
+    if (g_state.settings.audio_exclusive)
         return;
     if (g_cf.pending || g_cf.active)
         return;
@@ -2242,10 +2487,278 @@ void maybe_start_crossfade()
     const double dur = g_player->cached_duration();
     if (dur <= 0.0)
         return;
-    // Never spend more than half the track on the fade: a 20 s setting on a
-    // 15 s interlude would otherwise start the next track straight away.
-    const double cf = std::min((double)g_state.settings.crossfade_duration, dur * 0.5);
-    if (cf <= 0.0)
+    const double pos = g_player->cached_time_pos();
+    if (pos <= 0.0)
+        return;
+
+    // ---- Smart AutoMix planner path ----
+    bool automix_fallback_plan = false;
+    double automix_fallback_sec = 0.0;
+    std::string automix_fallback_reason;
+    if (automix_feature)
+    {
+        // Re-planning at ~10 Hz keeps per-frame I/O off the UI loop while
+        // staying responsive to queue edits and mid-track analysis finishes.
+        struct MixSlot
+        {
+            std::string key;
+            bool have = false;
+            automix::MixAnalysis an;
+            std::chrono::steady_clock::time_point retry_at{};
+        };
+        static MixSlot s_out_mix, s_in_mix;
+        static std::string s_cached_track_id;
+        static std::chrono::steady_clock::time_point s_last_eval{};
+        static NextPick s_pick;
+        static automix::TransitionPlan s_plan;
+        static std::string s_src;
+        static bool s_have_pick = false;
+        const auto eval_now = std::chrono::steady_clock::now();
+        const bool need_eval =
+            s_cached_track_id != g_state.current_track_id ||
+            s_last_eval.time_since_epoch().count() == 0 ||
+            eval_now - s_last_eval >= std::chrono::milliseconds(100);
+        if (need_eval)
+        {
+            s_cached_track_id = g_state.current_track_id;
+            s_last_eval = eval_now;
+            NextPick pick;
+            if (!select_next_track(false, false, pick))
+            {
+                s_have_pick = false;
+                return;
+            }
+            const std::string src = find_cached_audio_path(pick.track.id);
+            if (src.empty())
+            {
+                static std::string s_kicked_id;
+                static std::chrono::steady_clock::time_point s_kicked_at{};
+                if (pick.track.id != s_kicked_id ||
+                    eval_now - s_kicked_at >= std::chrono::seconds(8))
+                {
+                    s_kicked_id = pick.track.id;
+                    s_kicked_at = eval_now;
+                    background_download(pick.track.id);
+                }
+                s_have_pick = false;
+                return;
+            }
+            const bool low_power = power::low_power();
+            const std::string beat_model =
+                g_state.settings.automix_analyzer == 1
+                    ? automix::default_beat_model_path()
+                    : std::string();
+            auto fetch_mix = [&](MixSlot &slot, const std::string &track_id,
+                                 const std::string &audio,
+                                 const std::string &model) -> bool {
+                if (low_power)
+                    return false; // no cache I/O in low power: plain fallback
+                const std::string key = track_id + "\n" + audio + "\n" + model;
+                if (slot.key != key)
+                {
+                    slot.key = key;
+                    slot.have = false;
+                    slot.an = automix::MixAnalysis{};
+                    slot.retry_at = {};
+                }
+                if (!slot.have && eval_now >= slot.retry_at)
+                {
+                    slot.retry_at = eval_now + std::chrono::seconds(2);
+                    slot.have =
+                        automix::load_cached_mix_analysis(audio, model, slot.an);
+                }
+                return slot.have;
+            };
+            bool have_out = false, have_in = false;
+            const std::string cur_audio = automix_audio_path_for(
+                g_state.current_track_id, g_state.current_track_url);
+            if (!cur_audio.empty())
+                have_out = fetch_mix(s_out_mix, g_state.current_track_id,
+                                     cur_audio, beat_model);
+            have_in = fetch_mix(s_in_mix, pick.track.id, src, beat_model);
+            const automix::MixAnalysis &out_an = s_out_mix.an;
+            const automix::MixAnalysis &in_an = s_in_mix.an;
+            automix::PlannerInput pin;
+            pin.out = have_out ? &out_an : nullptr;
+            pin.in = have_in ? &in_an : nullptr;
+            pin.out_duration_sec = dur;
+            pin.in_duration_sec =
+                pick.track.duration_sec > 0
+                    ? (double)pick.track.duration_sec
+                    : (have_in ? in_an.duration_sec : 0.0);
+            pin.respect_album_order = g_state.settings.automix_respect_album;
+            pin.same_album_consecutive =
+                !g_state.current_album_id.empty() &&
+                pick.track.album_id == g_state.current_album_id &&
+                g_state.current_track_number > 0 &&
+                pick.track.track_number == g_state.current_track_number + 1;
+            pin.podcast = g_state.current_tab == Tab::Podcasts;
+            pin.long_mix = dur > 900.0 || pin.in_duration_sec > 900.0;
+            pin.exclusive_audio = g_state.settings.audio_exclusive;
+            pin.fullscreen_video = g_state.video_active || g_state.video_loading.load();
+            pin.low_power = low_power;
+            pin.trim_silence = g_state.settings.automix_trim_silence;
+            pin.bass_swap_enabled = g_state.settings.automix_bass_swap;
+            pin.bass_swap_supported = automix_bass_swap_supported();
+            pin.playback_speed = g_state.settings.playback_speed;
+            // Plain fallback is the configured duration, or 4.0 s whenever
+            // the plain crossfade is disabled / 0 s.
+            pin.fallback_crossfade_sec = mixsettings::fallback_crossfade_sec(g_state.settings);
+            pin.max_tempo_shift_pct = g_state.settings.automix_max_tempo_pct;
+            pin.transition_length = g_state.settings.automix_transition_length;
+            s_pick = pick;
+            s_src = src;
+            s_plan = automix::plan_transition(pin);
+            s_have_pick = true;
+            {
+                char pbuf[320];
+                std::snprintf(pbuf, sizeof(pbuf),
+                              "mode=%s reason=\"%s\" out=%.2fs in=%.2fs dur=%.2fs "
+                              "ratio=%.4f bars=%d bass_swap=%d analysis=%s/%s",
+                              automix::mode_name(s_plan.mode), s_plan.reason.c_str(),
+                              s_plan.out_start_sec, s_plan.in_start_sec,
+                              s_plan.duration_sec, s_plan.target_speed_ratio,
+                              s_plan.bar_count, s_plan.use_bass_swap ? 1 : 0,
+                              have_out ? "ok" : (low_power ? "off" : "missing"),
+                              have_in ? "ok" : (low_power ? "off" : "missing"));
+                static std::string s_last_plan_log;
+                if (s_last_plan_log != pbuf)
+                {
+                    s_last_plan_log = pbuf;
+                    const std::string line = "automix plan " + std::string(pbuf) +
+                                             " track=" + g_state.current_track_id +
+                                             " -> " + pick.track.id;
+                    automix_log(line);
+                    automix::set_last_decision_line(line);
+                }
+            }
+        }
+        if (!s_have_pick)
+            return;
+        const NextPick &pick = s_pick;
+        const automix::TransitionPlan &plan = s_plan;
+        const std::string &src = s_src;
+        if (plan.mode == automix::TransitionMode::Gapless)
+        {
+            static std::string s_last_gapless;
+            if (s_last_gapless != plan.reason + "|" + g_state.current_track_id)
+            {
+                s_last_gapless = plan.reason + "|" + g_state.current_track_id;
+                automix_log("automix gapless reason=\"" + plan.reason + "\"");
+            }
+            return;
+        }
+        if (plan.mode == automix::TransitionMode::SimpleCrossfade)
+        {
+            automix_fallback_plan = true;
+            automix_fallback_sec = plan.duration_sec;
+            automix_fallback_reason = plan.reason;
+        }
+        if (plan.mode == automix::TransitionMode::TrimCrossfade ||
+            plan.mode == automix::TransitionMode::BeatMatch)
+        {
+            // Same post-seek hold as the existing crossfade path.
+            static std::uint64_t last_seek_gen = 0;
+            static std::chrono::steady_clock::time_point last_seek_at{};
+            const std::uint64_t gen = g_player->seek_generation();
+            const auto now = std::chrono::steady_clock::now();
+            if (gen != last_seek_gen)
+            {
+                last_seek_gen = gen;
+                last_seek_at = now;
+            }
+            const auto hold = std::chrono::milliseconds(
+                (long long)(std::max(1.5, plan.duration_sec + 0.5) * 1000.0));
+            if (now - last_seek_at < hold)
+                return;
+            if (pos < plan.out_start_sec || dur - pos < 0.30)
+                return;
+            if (g_state.play_queue.empty() ||
+                g_state.play_queue.front().id != pick.track.id)
+                return;
+            g_state.play_queue.erase(g_state.play_queue.begin());
+            g_state.queue_dirty = true;
+            const Track consumed = pick.track;
+            g_cf.track = consumed;
+            g_cf.index = -1;
+            adopt_fade_track(consumed, -1);
+            g_cf.user_volume = (float)g_player->get_property_double("volume");
+            if (g_cf.user_volume <= 0.0f)
+                g_cf.user_volume = 100.0f;
+            stop_video_target(false);
+            g_fade_player->set_stream_record("");
+            g_fade_player->set_volume(0);
+            const double user_speed =
+                std::max(0.25, (double)g_state.settings.playback_speed);
+            const bool beat_match = plan.mode == automix::TransitionMode::BeatMatch;
+            const double in_speed =
+                beat_match ? user_speed * plan.target_speed_ratio : user_speed;
+            const bool speed_ok = g_player->set_speed(user_speed) &&
+                                  g_fade_player->set_speed(in_speed);
+            g_automix_last_in_speed = in_speed;
+            g_automix_last_out_speed = user_speed;
+            g_cf.seconds = plan.duration_sec;
+            g_cf.manual = false;
+            g_cf.pending = true;
+            g_cf.start = std::chrono::steady_clock::now();
+            s_automix_seek_gen = g_player->seek_generation();
+            g_cf.mix_plan = plan;
+            g_cf.automix_active = true;
+            g_cf.automix_next_title = consumed.title;
+            g_state.current_track_start_offset = plan.in_start_sec;
+            g_state.automix_active = true;
+            g_state.automix_next_title = consumed.title;
+            const bool want_scaletempo =
+                beat_match && std::fabs(plan.target_speed_ratio - 1.0) > 1e-4 &&
+                !g_state.settings.playback_pitch_follows_speed;
+            const bool af_ok = apply_audio_chain(want_scaletempo, true);
+            const bool play_ok = g_fade_player->play_at(src, plan.in_start_sec);
+            {
+                char sbuf[256];
+                std::snprintf(sbuf, sizeof(sbuf),
+                              "automix standby load track=%s mode=%s start=%.3f "
+                              "speed=%.3f scaletempo=%d af_ok=%d play_ok=%d",
+                              consumed.id.c_str(), automix::mode_name(plan.mode),
+                              plan.in_start_sec, in_speed,
+                              want_scaletempo ? 1 : 0, af_ok ? 1 : 0,
+                              play_ok ? 1 : 0);
+                automix_log(sbuf);
+            }
+            if (!speed_ok || !af_ok || !play_ok)
+            {
+                automix_log("abort reason=standby-load-failed");
+                stop_fade();
+                begin_play_track(consumed, -1);
+                return;
+            }
+            prefetch_next_track();
+            predownload_next_track();
+            maybe_start_endless_refill();
+            return;
+        }
+        if (plan.mode != automix::TransitionMode::SimpleCrossfade)
+            return;
+        // SimpleCrossfade falls through to the plain crossfade path below.
+    }
+
+    // Plain Crossfade path (plain-only, or Smart AutoMix fallback).
+    double cf = 0.0;
+    if (automix_feature)
+    {
+        if (!automix_fallback_plan || automix_fallback_sec <= 0.05)
+            return;
+        cf = std::min(automix_fallback_sec, dur * 0.5);
+    }
+    else
+    {
+        if (!plain_enabled)
+            return;
+        const double sec = (double)g_state.settings.crossfade_sec;
+        if (sec <= 0.05)
+            return;
+        cf = std::min(sec, dur * 0.5);
+    }
+    if (cf <= 0.05)
         return;
 
     // Seeking is asynchronous: cached_time_pos can still report the pre-seek
@@ -2270,7 +2783,6 @@ void maybe_start_crossfade()
             return;
     }
 
-    const double pos = g_player->cached_time_pos();
     if (pos <= 0.0 || dur - pos > cf)
         return;
 
@@ -2284,7 +2796,7 @@ void maybe_start_crossfade()
     // normal advance at end-of-file handles it without a fade.
     std::string src = find_cached_audio_path(pick.track.id);
     crossfade::NaturalInputs fade_inputs;
-    fade_inputs.crossfade_duration = g_state.settings.crossfade_duration;
+    fade_inputs.crossfade_duration = cf;
     fade_inputs.track_duration = dur;
     fade_inputs.position = pos;
     fade_inputs.playing = g_state.playing;
@@ -2322,7 +2834,7 @@ void maybe_start_crossfade()
         return; // queue changed underneath us
     g_state.play_queue.erase(g_state.play_queue.begin());
     g_state.queue_dirty = true;
-    const Track &consumed = pick.track;
+    const Track consumed = pick.track;
     const int consumed_index = -1;
 
     g_cf.track = consumed;
@@ -2330,8 +2842,9 @@ void maybe_start_crossfade()
 
     adopt_fade_track(consumed, consumed_index);
 
-    // Start the next track silently on the helper player; the per-frame
-    // volume ramp below fades the two into each other.
+    // Start the next track silently on the helper player at 0.0 s, 1.0x with
+    // a clean chain (no scaletempo / AutoMix EQ); the per-frame volume ramp
+    // below fades the two into each other.
     g_cf.user_volume = (float)g_player->get_property_double("volume");
     if (g_cf.user_volume <= 0.0f)
         g_cf.user_volume = 100.0f;
@@ -2339,11 +2852,47 @@ void maybe_start_crossfade()
     stop_video_target(false);
     g_fade_player->set_stream_record("");
     g_fade_player->set_volume(0);
+    const double user_speed =
+        std::max(0.25, (double)g_state.settings.playback_speed);
+    const bool speed_ok = g_player->set_speed(user_speed) &&
+                          g_fade_player->set_speed(user_speed);
+    g_automix_last_in_speed = user_speed;
+    g_automix_last_out_speed = user_speed;
     g_cf.seconds = cf;
     g_cf.manual = false; // natural end-of-track fade
+    g_cf.automix_active = false;
+    g_cf.mix_plan = automix::TransitionPlan{};
+    g_cf.automix_next_title.clear();
     g_cf.pending = true;
     g_cf.start = std::chrono::steady_clock::now();
-    g_fade_player->play(src);
+    g_state.current_track_start_offset = 0.0;
+    g_state.automix_active = false;
+    g_state.automix_next_title.clear();
+    const bool af_ok = apply_audio_chain(false, true);
+    const bool play_ok = g_fade_player->play(src);
+    {
+        char tbuf[256];
+        std::snprintf(tbuf, sizeof(tbuf),
+                      "crossfade trigger out=%s in=%s dur=%.2f pos=%.2f cf=%.2f "
+                      "path=%s reason=\"%s\"",
+                      g_state.crossfade_from_track.id.c_str(), consumed.id.c_str(),
+                      dur, pos, cf, automix_feature ? "automix-fallback" : "plain",
+                      automix_feature ? automix_fallback_reason.c_str() : "plain crossfade");
+        automix_log(tbuf);
+        std::snprintf(tbuf, sizeof(tbuf),
+                      "crossfade standby load track=%s start=0.000 speed=%.3f "
+                      "af_clean=%d speed_ok=%d af_ok=%d play_ok=%d",
+                      consumed.id.c_str(), user_speed, 1,
+                      speed_ok ? 1 : 0, af_ok ? 1 : 0, play_ok ? 1 : 0);
+        automix_log(tbuf);
+    }
+    if (!speed_ok || !af_ok || !play_ok)
+    {
+        automix_log("abort reason=standby-load-failed path=crossfade");
+        stop_fade();
+        begin_play_track(consumed, -1);
+        return;
+    }
 
     prefetch_next_track();
     predownload_next_track();
@@ -2545,6 +3094,24 @@ void handle_player_event(const std::string &event, MprisPlayer *mpris)
             // freshly retired instance).
             finalize_recording();
             g_cf.manual = false;
+            {
+                const double elapsed =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                  g_cf.start)
+                        .count();
+                char sbuf[224];
+                std::snprintf(sbuf, sizeof(sbuf),
+                              "swap out=%s in=%s mode=%s elapsed=%.2f dur=%.2f "
+                              "automix=%d",
+                              g_state.crossfade_from_track.id.c_str(),
+                              g_state.current_track_id.c_str(),
+                              g_cf.automix_active
+                                  ? automix::mode_name(g_cf.mix_plan.mode)
+                                  : "SimpleCrossfade",
+                              elapsed, g_cf.seconds,
+                              g_cf.automix_active ? 1 : 0);
+                automix_log(sbuf);
+            }
             g_player.swap(g_fade_player);
             g_player_raw = g_player.get();
             // The callbacks live on the MpvPlayer objects, not the
@@ -2552,8 +3119,19 @@ void handle_player_event(const std::string &event, MprisPlayer *mpris)
             // would keep swallowing its own end-of-file events.
             g_player->set_event_callback(g_main_event_cb);
             g_fade_player->set_event_callback(g_fade_event_cb);
-            g_player->set_volume(g_cf.user_volume);
-            g_fade_player->set_volume(0);
+            const double user_speed =
+                std::max(0.25, (double)g_state.settings.playback_speed);
+            g_cf.automix_active = false;
+            g_cf.automix_next_title.clear();
+            g_cf.mix_plan = automix::TransitionPlan{};
+            g_automix_last_in_speed = -999.0;
+            g_automix_last_out_speed = -999.0;
+            const bool swap_ok = g_player->set_speed(user_speed) &&
+                                 g_fade_player->set_speed(user_speed) &&
+                                 g_player->set_volume(g_cf.user_volume) &&
+                                 g_fade_player->set_volume(0);
+            if (!swap_ok)
+                automix_log("swap property update failed");
             g_cf.track = Track{};
             g_cf.index = -1;
             if (!g_state.current_track_id.empty() &&
@@ -2586,6 +3164,13 @@ void handle_player_event(const std::string &event, MprisPlayer *mpris)
             const int target_index = g_cf.index;
             g_fade_player->set_stream_record("");
             g_fade_player->stop();
+            g_cf.mix_plan = automix::TransitionPlan{};
+            g_cf.automix_active = false;
+            g_cf.automix_next_title.clear();
+            g_cf.track = Track{};
+            g_cf.index = -1;
+            automix_log("abort reason=outgoing-eof-before-standby manual=" +
+                        std::string(manual ? "1" : "0"));
             if (manual)
             {
                 // The outgoing file ended before the helper started:

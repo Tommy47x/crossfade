@@ -203,7 +203,19 @@ inline bool operator==(const RoomEqCurve &a, const RoomEqCurve &b)
 
 struct Settings
 {
-    float crossfade_duration = 5.0f;
+    // Plain end-of-track crossfade. Independent from Smart AutoMix.
+    bool crossfade_enabled = true;
+    float crossfade_sec = 5.0f;
+    // Smart AutoMix: uses cached BPM/key/energy analysis, falls back to the
+    // plain crossfade above (or 4.0 s when plain crossfade is disabled).
+    bool automix_enabled = false;
+    bool automix_respect_album = true;
+    bool automix_bass_swap = true;
+    bool automix_trim_silence = true;
+    int automix_max_tempo_pct = 6;      // 4, 6, or 8
+    int automix_transition_length = 0;  // 0 Auto, 1 Short, 2 Medium, 3 Long
+    int automix_analyzer = 0;           // 0 Built-in DSP, 1 Beat This! ONNX
+    bool audio_exclusive = false;
     // Manual-skip crossfade: blend when the user presses Next/Previous (or
     // optionally selects a track), but only when the target is already in the
     // local audio cache. Kept separate from the natural end-of-track fade
@@ -406,6 +418,29 @@ struct Settings
     float echo_delay_ms = 120.0f;
     float echo_decay = 0.35f;
     float echo_mix = 0.35f;
+    // Local ONNX auto-sync (helper binary): 0 = Auto, 1 = CPU, 2 = DML/CUDA.
+    // Threads 0 = half of physical cores. Vocal separation is optional.
+    int auto_sync_ep = 0;
+    int auto_sync_threads = 0;
+    bool auto_sync_use_vocal_sep = true;
+    bool auto_sync_cache_vocal_stems = true;
+    // 0 = Off, 1 = Smart (Now + Next), 2 = Smart + Idle Backfill.
+    int auto_sync_mode = 1;
+    // Optional Stage 1b lead/backing separation toggle.
+    bool auto_sync_karaoke_sep = true;
+    // 0 = off, 1 = multi-artist tracks only, 2 = always.
+    int auto_sync_diarization_mode = 0;
+    // Background governor / scheduler tuning.
+    int auto_sync_max_duration_min = 15;
+    bool auto_sync_ac_only = true;
+    bool auto_sync_idle_only_tier3 = true;
+    int auto_sync_cpu_pct = 50;
+    int auto_sync_gpu_pct = 45;
+    int auto_sync_min_free_vram_mb = 0; // 0 = auto: min(2048 MB, 40% total)
+    std::string auto_sync_blocklist =
+        "obs64.exe,obs32.exe,blender.exe,adobe premiere pro.exe,premiere pro.exe";
+    bool auto_sync_defer_heavy = false;
+    int auto_sync_device_id = 0;
     // UI state for the equalizer editor: 0=5, 1=10, 2=15, 3=31, 4=custom;
     // preset: 0=Flat, 1=Bass, 2=Vocal, 3=Rock, 4=Electronic, 5=Custom.
     int eq_layout = 0;
@@ -464,7 +499,16 @@ struct Settings
     // Used by the periodic-save dirty check in the main loop.
     bool operator==(const Settings &o) const
     {
-        return crossfade_duration == o.crossfade_duration &&
+        return crossfade_enabled == o.crossfade_enabled &&
+               crossfade_sec == o.crossfade_sec &&
+               automix_enabled == o.automix_enabled &&
+               automix_respect_album == o.automix_respect_album &&
+               automix_bass_swap == o.automix_bass_swap &&
+               automix_trim_silence == o.automix_trim_silence &&
+               automix_max_tempo_pct == o.automix_max_tempo_pct &&
+               automix_transition_length == o.automix_transition_length &&
+               automix_analyzer == o.automix_analyzer &&
+               audio_exclusive == o.audio_exclusive &&
                skip_crossfade_enabled == o.skip_crossfade_enabled &&
                skip_crossfade_duration == o.skip_crossfade_duration &&
                skip_crossfade_scope == o.skip_crossfade_scope &&
@@ -517,6 +561,22 @@ struct Settings
                echo_enabled == o.echo_enabled &&
                echo_delay_ms == o.echo_delay_ms && echo_decay == o.echo_decay &&
                echo_mix == o.echo_mix &&
+               auto_sync_ep == o.auto_sync_ep &&
+               auto_sync_threads == o.auto_sync_threads &&
+               auto_sync_use_vocal_sep == o.auto_sync_use_vocal_sep &&
+               auto_sync_cache_vocal_stems == o.auto_sync_cache_vocal_stems &&
+               auto_sync_karaoke_sep == o.auto_sync_karaoke_sep &&
+               auto_sync_diarization_mode == o.auto_sync_diarization_mode &&
+               auto_sync_mode == o.auto_sync_mode &&
+               auto_sync_max_duration_min == o.auto_sync_max_duration_min &&
+               auto_sync_ac_only == o.auto_sync_ac_only &&
+               auto_sync_idle_only_tier3 == o.auto_sync_idle_only_tier3 &&
+               auto_sync_cpu_pct == o.auto_sync_cpu_pct &&
+               auto_sync_gpu_pct == o.auto_sync_gpu_pct &&
+               auto_sync_min_free_vram_mb == o.auto_sync_min_free_vram_mb &&
+               auto_sync_blocklist == o.auto_sync_blocklist &&
+               auto_sync_defer_heavy == o.auto_sync_defer_heavy &&
+               auto_sync_device_id == o.auto_sync_device_id &&
                eq_enabled == o.eq_enabled &&
                eq_bands == o.eq_bands && eq_layout == o.eq_layout &&
                eq_preset == o.eq_preset &&

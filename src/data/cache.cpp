@@ -81,7 +81,10 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
         return;
     }
     out << "{\"version\":7,\"synced\":" << (lyrics.synced ? "true" : "false")
-        << ",\"source\":\"" << json_escape(lyrics.source) << "\",\"language\":\""
+        << ",\"source\":\"" << json_escape(lyrics.source) << "\""
+        << ",\"source_provider\":\"" << json_escape(lyrics.source_provider) << "\""
+        << ",\"auto_synced\":" << (lyrics.auto_synced ? "true" : "false")
+        << ",\"language\":\""
         << json_escape(lyrics.language) << "\",\"translation_state\":\""
         << json_escape(state) << "\",\"translation_lang\":\""
         << json_escape(lyrics.translation_lang) << "\",\"lines\":[";
@@ -99,6 +102,10 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
             out << ",\"text\":\"" << json_escape(l.text) << "\"";
             if (!l.agent.empty())
                 out << ",\"agent\":\"" << json_escape(l.agent) << "\"";
+            if (!l.voice_id.empty())
+                out << ",\"voice_id\":\"" << json_escape(l.voice_id) << "\"";
+            if (l.is_bg)
+                out << ",\"is_bg\":true";
             if (!l.bg_text.empty())
                 out << ",\"bg_text\":\"" << json_escape(l.bg_text) << "\"";
             if (!l.translation.empty())
@@ -114,7 +121,21 @@ void save_lyrics_cache(const std::string &video_id, const Lyrics &lyrics)
                         out << ",";
                     out << "{\"s\":" << l.words[w].start_ms << ",\"e\":"
                         << l.words[w].end_ms << ",\"text\":\""
-                        << json_escape(l.words[w].text) << "\"}";
+                        << json_escape(l.words[w].text) << "\"";
+                    if (!l.words[w].syllables.empty())
+                    {
+                        out << ",\"syllables\":[";
+                        for (size_t si = 0; si < l.words[w].syllables.size(); ++si)
+                        {
+                            if (si)
+                                out << ",";
+                            const LyricSyllable &s = l.words[w].syllables[si];
+                            out << "{\"s\":" << s.start_ms << ",\"e\":" << s.end_ms
+                                << ",\"text\":\"" << json_escape(s.text) << "\"}";
+                        }
+                        out << "]";
+                    }
+                    out << "}";
                 }
                 out << "]";
             }

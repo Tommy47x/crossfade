@@ -15,12 +15,17 @@ class MpvPlayer
 public:
     using EventCallback = std::function<void(const std::string &event_type)>;
 
-    MpvPlayer(const std::string &browser);
+    MpvPlayer(const std::string &browser, const std::string &ao = std::string());
     ~MpvPlayer();
 
-    void play(const std::string &url);      // replaces playlist with this track
+    // `ao` overrides mpv's audio output (empty = system default; "null" is
+    // used by the headless dual-player self-tests).
+    bool play(const std::string &url);      // replaces playlist with this track
+    // Start a local/remote file at an explicit cue position (used by AutoMix
+    // trimmed intro cueing).
+    bool play_at(const std::string &url, double start_sec);
     // Load a video stream (the render surface draws it).
-    void play_video(const std::string &url);
+    bool play_video(const std::string &url);
     // Decode video from the current stream, or stop decoding it. The render
     // surface stays attached; toggling only changes the track selection.
     void set_video_enabled(bool enabled);
@@ -39,7 +44,7 @@ public:
     bool is_core_idle() const;
     void stop();
     void toggle_pause();
-    void set_paused(bool paused);
+    bool set_paused(bool paused);
     bool is_playing() const;
     void set_event_callback(EventCallback cb);
     void process_events();
@@ -47,9 +52,9 @@ public:
     // Record the current stream to a file (empty string stops recording).
     // Used to save streamed audio into the offline cache without a second
     // download.
-    void set_stream_record(const std::string &path);
+    bool set_stream_record(const std::string &path);
     // Crossfade length in seconds for playlist transitions (0 disables).
-    void set_crossfade(double seconds);
+    bool set_crossfade(double seconds);
     // True if a seek landed outside the demuxer cache since the current
     // file was loaded: mpv then skips stream data, which punches a hole in
     // an active --stream-record, so callers discard that recording.
@@ -60,9 +65,18 @@ public:
     // Bumped on every seek(); lets callers detect that someone else seeked
     // (e.g. a user scrub invalidates a deferred session-restore seek).
     std::uint64_t seek_generation() const { return seek_gen.load(); }
+    // Requested target of the latest seek() (-1 before the first seek). Lets
+    // lyric highlight reset immediately to the exact new position instead of
+    // trusting mpv's cached pre-seek time-pos for a frame.
+    double seek_target() const { return last_seek_target.load(); }
+    // Incremented whenever the loaded media timeline changes (file load /
+    // replay / loop restart / end). The lyrics clock uses it as an explicit
+    // track-restart epoch so repeat-one never lets the visual clock stall.
+    std::uint64_t load_generation() const;
 
     // ---- const added so it can be called from const contexts ----
     double get_property_double(const std::string &name) const;
+    std::string get_property_string(const std::string &name) const;
 
     // Cached mirrors of time-pos / duration / volume, kept fresh by property
     // observers drained in process_events(). Hot per-frame readers (seek
@@ -74,22 +88,24 @@ public:
     // Copy of the cached buffered ranges and chapter markers. Cheap (small
     // vectors) and safe to call from the UI thread.
     PlaybackTimeline playback_timeline() const;
-    void set_property(const std::string &name, const std::string &value);
+    bool set_property(const std::string &name, const std::string &value);
     void seek(double position);
-    void set_volume(double vol);
+    bool set_volume(double vol);
+    // Mute without touching the user's stored volume (used by --mute runs).
+    void set_muted(bool muted);
     // Playback rate (1.0 = normal). Set on both instances so it survives the
     // crossfade role swap.
-    void set_speed(double speed);
+    bool set_speed(double speed);
     // Pitch correction for non-1.0 playback speeds (mpv's
     // audio-pitch-correction). Off lets speed changes shift pitch naturally.
-    void set_pitch_correction(bool enabled);
+    bool set_pitch_correction(bool enabled);
     // Raw audio filter chain (mpv `af` property); "" clears it.
-    void set_af(const std::string &af);
+    bool set_af(const std::string &af);
 
     mpv_handle *handle() const { return mpv.get(); }
 
 private:
-    void load_file(const std::string &url, bool video);
+    bool load_file(const std::string &url, bool video);
     void reset_timeline(bool local_source, bool waiting_for_load);
     void poll_timeline(bool force);
     struct Deleter
@@ -107,6 +123,7 @@ private:
     std::atomic<double> c_volume{-1.0};
     std::atomic<bool> seeked{false};
     std::atomic<std::uint64_t> seek_gen{0};
+    std::atomic<double> last_seek_target{-1.0};
     // Audio track selection for the next file (false = muted video player).
     std::atomic<bool> audio_enabled{true};
     // Set by play(): mpv ends the file we're replacing with reason STOP, which

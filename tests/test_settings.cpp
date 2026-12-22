@@ -1,13 +1,22 @@
 #include "types.h"
+#include "mix_settings.h"
 #include "test_util.h"
 using testutil::check;
 
+#include <cmath>
 #include <cstdio>
+#include <string>
 
 int main()
 {
     Settings s;
-    check(s.crossfade_duration == 5.0f, "default crossfade");
+    check(s.crossfade_enabled && s.crossfade_sec == 5.0f, "default plain crossfade");
+    check(!s.automix_enabled, "default automix off");
+    check(s.automix_respect_album && s.automix_bass_swap && s.automix_trim_silence,
+          "default automix guardrail toggles");
+    check(s.automix_max_tempo_pct == 6 && s.automix_transition_length == 0 &&
+              s.automix_analyzer == 0,
+          "default automix tuning");
     check(!s.skip_crossfade_enabled, "default skip crossfade");
     check(s.repeat_mode == 1, "default repeat all");
     check(!s.shuffle_enabled, "default shuffle off");
@@ -35,8 +44,14 @@ int main()
 
     Settings a, b;
     check(a == b, "defaults compare equal");
-    b.crossfade_duration = 1.0f;
+    b.crossfade_sec = 1.0f;
     check(!(a == b), "crossfade change compares unequal");
+    b = a;
+    b.crossfade_enabled = false;
+    check(!(a == b), "crossfade gate compares unequal");
+    b = a;
+    b.automix_enabled = true;
+    check(!(a == b), "automix gate compares unequal");
     b = a;
     b.safe_mode = true;
     check(!(a == b), "safe mode change compares unequal");
@@ -73,6 +88,58 @@ int main()
     b = a;
     b.party.allow_controls = true;
     check(!(a == b), "party guest controls change compares unequal");
+
+    // ---- Legacy crossfade_mode / crossfade_duration migration ----
+    {
+        Settings m;
+        mixsettings::apply_fields_from_json(m, "{\"crossfade_mode\":0,\"crossfade_duration\":5}");
+        check(!m.crossfade_enabled && !m.automix_enabled, "legacy Off disables both");
+        m = Settings{};
+        mixsettings::apply_fields_from_json(m, "{\"crossfade_mode\":1,\"crossfade_duration\":7.5}");
+        check(m.crossfade_enabled && !m.automix_enabled &&
+                  std::fabs(m.crossfade_sec - 7.5f) < 1e-4f,
+              "legacy Crossfade enables plain only");
+        m = Settings{};
+        mixsettings::apply_fields_from_json(m, "{\"crossfade_mode\":2,\"crossfade_duration\":12.36}");
+        check(m.crossfade_enabled && m.automix_enabled &&
+                  std::fabs(m.crossfade_sec - 12.0f) < 1e-4f,
+              "legacy Smart AutoMix enables AutoMix + capped plain fallback");
+        m = Settings{};
+        mixsettings::apply_fields_from_json(m, "{\"crossfade_mode\":2,\"crossfade_duration\":0}");
+        check(!m.crossfade_enabled && m.automix_enabled, "legacy AutoMix with 0s plain");
+        check(std::fabs(mixsettings::fallback_crossfade_sec(m) - 4.0f) < 1e-4f,
+              "AutoMix 4.0s fallback when plain disabled");
+        m = Settings{};
+        mixsettings::apply_fields_from_json(m, "{\"crossfade_duration\":6.0}");
+        check(m.crossfade_enabled && !m.automix_enabled &&
+                  std::fabs(m.crossfade_sec - 6.0f) < 1e-4f,
+              "pre-AutoMix config migrates to plain crossfade");
+        m = Settings{};
+        mixsettings::apply_fields_from_json(
+            m, "{\"crossfade_enabled\":false,\"crossfade_sec\":8,\"automix_enabled\":true}");
+        check(!m.crossfade_enabled && m.automix_enabled &&
+                  std::fabs(mixsettings::fallback_crossfade_sec(m) - 4.0f) < 1e-4f,
+              "independent gates load and fallback to 4s");
+        Settings n;
+        n.crossfade_enabled = false;
+        n.crossfade_sec = 9.0f;
+        n.automix_enabled = true;
+        n.automix_max_tempo_pct = 8;
+        n.automix_transition_length = 3;
+        n.automix_analyzer = 1;
+        n.automix_trim_silence = false;
+        mixsettings::apply_fields_from_json(n, "{" + mixsettings::fields_json(n) + "}");
+        check(!n.crossfade_enabled && n.automix_enabled &&
+                  std::fabs(n.crossfade_sec - 9.0f) < 1e-4f &&
+                  n.automix_max_tempo_pct == 8 && n.automix_transition_length == 3 &&
+                  n.automix_analyzer == 1 && !n.automix_trim_silence,
+              "new mix settings JSON round-trip");
+        Settings p;
+        p.crossfade_enabled = true;
+        p.crossfade_sec = 12.0f;
+        check(std::fabs(mixsettings::fallback_crossfade_sec(p) - 12.0f) < 1e-4f,
+              "AutoMix fallback uses plain duration when enabled");
+    }
 
     if (testutil::failures == 0)
         std::printf("settings: all checks passed\n");

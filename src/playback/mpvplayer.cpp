@@ -156,7 +156,7 @@ bool ranges_cover_track(const std::vector<BufferedRange> &ranges, double duratio
 }
 } // namespace
 
-MpvPlayer::MpvPlayer(const std::string &browser)
+MpvPlayer::MpvPlayer(const std::string &browser, const std::string &ao)
 {
     mpv_handle *h = mpv_create();
     mpv.reset(h);
@@ -167,6 +167,8 @@ MpvPlayer::MpvPlayer(const std::string &browser)
     // `audio-display=no` stops embedded cover art from becoming a still
     // "video" for music tracks.
     mpv_set_option_string(h, "vo", "libmpv");
+    if (!ao.empty())
+        mpv_set_option_string(h, "ao", ao.c_str());
     mpv_set_option_string(h, "vid", "no");
     mpv_set_option_string(h, "audio-display", "no");
     mpv_set_option_string(h, "hwdec", "auto-safe");
@@ -208,15 +210,34 @@ MpvPlayer::MpvPlayer(const std::string &browser)
 
 MpvPlayer::~MpvPlayer() = default;
 
-void MpvPlayer::play(const std::string &url)
+bool MpvPlayer::play(const std::string &url)
 {
     audio_enabled = true; // ordinary audio playback always has sound
-    load_file(url, false);
+    if (!set_property("start", "none"))
+        return false;
+    return load_file(url, false);
 }
 
-void MpvPlayer::play_video(const std::string &url)
+bool MpvPlayer::play_at(const std::string &url, double start_sec)
 {
-    load_file(url, true);
+    audio_enabled = true;
+    if (start_sec > 0.02)
+    {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%.3f", start_sec);
+        if (!set_property("start", buf))
+            return false;
+    }
+    else if (!set_property("start", "none"))
+        return false;
+    return load_file(url, false);
+}
+
+bool MpvPlayer::play_video(const std::string &url)
+{
+    if (!set_property("start", "none"))
+        return false;
+    return load_file(url, true);
 }
 
 void MpvPlayer::set_video_enabled(bool enabled)
@@ -290,7 +311,7 @@ bool MpvPlayer::is_core_idle() const
     return mpv_get_property(mpv.get(), "core-idle", MPV_FORMAT_FLAG, &flag) >= 0 && flag != 0;
 }
 
-void MpvPlayer::load_file(const std::string &url, bool video)
+bool MpvPlayer::load_file(const std::string &url, bool video)
 {
     seeked = false; // new file: any prior seek no longer applies
     const bool local_source =
@@ -304,15 +325,29 @@ void MpvPlayer::load_file(const std::string &url, bool video)
     // fails with 403. Only genuine YouTube watch URLs need ytdl.
     bool needs_ytdl = (url.find("youtube.com/watch") != std::string::npos) ||
                       (url.find("youtu.be/") != std::string::npos);
+    int rc = 0;
     {
         std::lock_guard<std::mutex> lock(prop_mutex);
-        mpv_set_property_string(mpv.get(), "ytdl", needs_ytdl ? "yes" : "no");
-        mpv_set_property_string(mpv.get(), "vid", video ? "auto" : "no");
-        mpv_set_property_string(mpv.get(), "aid", audio_enabled ? "auto" : "no");
-        mpv_set_property_string(mpv.get(), "ytdl-format", video ? kVideoFormat : kAudioFormat);
+        auto set = [&](const char *name, const char *value) {
+            const int r = mpv_set_property_string(mpv.get(), name, value);
+            if (r < 0)
+                std::fprintf(stderr, "[mpv] set %s failed: %s\n", name,
+                             mpv_error_string(r));
+            if (r < 0 && rc >= 0)
+                rc = r;
+        };
+        set("ytdl", needs_ytdl ? "yes" : "no");
+        set("vid", video ? "auto" : "no");
+        set("aid", audio_enabled ? "auto" : "no");
+        set("ytdl-format", video ? kVideoFormat : kAudioFormat);
     }
+    if (rc < 0)
+        return false;
     const char *cmd[] = {"loadfile", url.c_str(), "replace", nullptr};
-    mpv_command_async(mpv.get(), 0, cmd);
+    const int crc = mpv_command_async(mpv.get(), 0, cmd);
+    if (crc < 0)
+        std::fprintf(stderr, "[mpv] loadfile failed: %s\n", mpv_error_string(crc));
+    return crc >= 0;
 }
 
 void MpvPlayer::reset_timeline(bool local_source, bool waiting_for_load)
@@ -331,24 +366,35 @@ PlaybackTimeline MpvPlayer::playback_timeline() const
     return timeline_state;
 }
 
-void MpvPlayer::set_crossfade(double seconds)
+std::uint64_t MpvPlayer::load_generation() const
 {
-    set_property("audio-crossfade", std::to_string(seconds));
+    std::lock_guard<std::mutex> lock(timeline_mutex);
+    return timeline_generation;
 }
 
-void MpvPlayer::set_speed(double speed)
+bool MpvPlayer::set_crossfade(double seconds)
 {
-    set_property("speed", std::to_string(speed));
+    return set_property("audio-crossfade", std::to_string(seconds));
 }
 
-void MpvPlayer::set_pitch_correction(bool enabled)
+void MpvPlayer::set_muted(bool muted)
 {
-    set_property("audio-pitch-correction", enabled ? "yes" : "no");
+    set_property("mute", muted ? "yes" : "no");
 }
 
-void MpvPlayer::set_af(const std::string &af)
+bool MpvPlayer::set_speed(double speed)
 {
-    set_property("af", af); // empty string clears the filter chain
+    return set_property("speed", std::to_string(speed));
+}
+
+bool MpvPlayer::set_pitch_correction(bool enabled)
+{
+    return set_property("audio-pitch-correction", enabled ? "yes" : "no");
+}
+
+bool MpvPlayer::set_af(const std::string &af)
+{
+    return set_property("af", af); // empty string clears the filter chain
 }
 
 void MpvPlayer::stop()
@@ -368,14 +414,17 @@ void MpvPlayer::toggle_pause()
     mpv_command_async(mpv.get(), 0, pause_cmd);
 }
 
-void MpvPlayer::set_paused(bool paused)
+bool MpvPlayer::set_paused(bool paused)
 {
     // Explicit state set: unlike toggle_pause(), this cannot get out of
     // sync with the UI's belief about playback state (Play/Pause from
     // the button, MPRIS, media keys, session restore, ...).
     std::lock_guard<std::mutex> lock(prop_mutex);
     int flag = paused ? 1 : 0;
-    mpv_set_property(mpv.get(), "pause", MPV_FORMAT_FLAG, &flag);
+    const int rc = mpv_set_property(mpv.get(), "pause", MPV_FORMAT_FLAG, &flag);
+    if (rc < 0)
+        std::fprintf(stderr, "[mpv] set pause failed: %s\n", mpv_error_string(rc));
+    return rc >= 0;
 }
 
 bool MpvPlayer::is_playing() const
@@ -605,14 +654,32 @@ double MpvPlayer::get_property_double(const std::string &name) const
     return val;
 }
 
-void MpvPlayer::set_property(const std::string &name, const std::string &value)
+std::string MpvPlayer::get_property_string(const std::string &name) const
 {
     std::lock_guard<std::mutex> lock(prop_mutex);
-    mpv_set_property_string(mpv.get(), name.c_str(), value.c_str());
+    char *value = nullptr;
+    if (mpv_get_property(mpv.get(), name.c_str(), MPV_FORMAT_STRING, &value) < 0)
+        return std::string();
+    std::string out = value ? value : "";
+    if (value)
+        mpv_free(value);
+    return out;
+}
+
+bool MpvPlayer::set_property(const std::string &name, const std::string &value)
+{
+    std::lock_guard<std::mutex> lock(prop_mutex);
+    const int rc = mpv_set_property_string(mpv.get(), name.c_str(), value.c_str());
+    if (rc < 0)
+        std::fprintf(stderr, "[mpv] set %s failed: %s\n", name.c_str(),
+                     mpv_error_string(rc));
+    return rc >= 0;
 }
 
 void MpvPlayer::seek(double position)
 {
+    if (std::isfinite(position))
+        last_seek_target.store(std::max(0.0, position));
     seek_gen.fetch_add(1);
     // mpv only keeps --stream-record contiguous when the seek stays inside
     // the demuxer cache (it re-reads cached bytes there); a seek beyond it
@@ -679,19 +746,19 @@ bool MpvPlayer::is_position_cached(double pos) const
     return cached;
 }
 
-void MpvPlayer::set_stream_record(const std::string &path)
+bool MpvPlayer::set_stream_record(const std::string &path)
 {
-    set_property("stream-record", path);
+    return set_property("stream-record", path);
 }
 
-void MpvPlayer::set_volume(double vol)
+bool MpvPlayer::set_volume(double vol)
 {
     // Fractional volumes matter during a fade: at the quiet start of the
     // perceptual ramp integer percent steps would be silent for a while and
     // then jump.
     char buf[32];
     snprintf(buf, sizeof(buf), "%.4f", vol);
-    set_property("volume", buf);
+    return set_property("volume", buf);
 }
 
 double probe_audio_file_duration(const std::string &path)

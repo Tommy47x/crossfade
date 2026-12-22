@@ -27,9 +27,21 @@ EOF
 fi
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    ONNX_ARGS=()
+    if [ "${P100_SKIP_ONNX_RUNTIME:-0}" != "1" ]; then
+        if bash "$ROOT/scripts/fetch-onnxruntime.sh" "$BUILD_DIR/onnxruntime"; then
+            ONNX_ARGS=(-DCROSSFADE_ENABLE_ONNX_SYNC=ON)
+        else
+            echo "warning: ONNX Runtime could not be provisioned; auto-sync will be disabled." >&2
+            ONNX_ARGS=(-DCROSSFADE_ENABLE_ONNX_SYNC=OFF)
+        fi
+    else
+        ONNX_ARGS=(-DCROSSFADE_ENABLE_ONNX_SYNC=OFF)
+    fi
     cmake -S "$ROOT" -B "$BUILD_DIR" \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="$PREFIX"
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        "${ONNX_ARGS[@]}"
     cmake --build "$BUILD_DIR" -j"$(nproc)"
 fi
 
@@ -74,7 +86,9 @@ cat <<EOF
 crossfade installed to $PREFIX
 
   binary : $PREFIX/bin/crossfade
+  aligner: $PREFIX/bin/crossfade-align
   login  : $PREFIX/bin/crossfade-login
+  models : ${P100_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/crossfade}/models
   data   : ${P100_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/crossfade}
 
 If $PREFIX/bin is not on PATH, add it to your shell profile.

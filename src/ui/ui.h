@@ -562,5 +562,26 @@ void ui_toggle_immersive_lyrics(AppState &state);
 // Shared lyrics timing helpers so the docked panel and the immersive view can
 // never disagree about which track or line is current.
 Track lyrics_display_track(const AppState &state);
+bool lyrics_ui_marked_instrumental(const std::string &id);
+// Shared per-frame, strictly monotonic visual clock (one raw mpv sample per
+// frame, reset only by explicit seek/track/deck-swap/dataset epochs).
+double lyrics_visual_time(const AppState &state, const MpvPlayer &player);
 double lyrics_playback_time(const AppState &state, const MpvPlayer &player);
 int lyrics_active_line(const Lyrics &lyrics, const AppState &state, const MpvPlayer &player);
+struct LyricsProgressView
+{
+    int line = -1;
+    int word = -1;
+    int syllable = -1;
+    float fill = 0.0f;
+};
+// Ratcheted highlight progress for the lead line (updated once per frame).
+LyricsProgressView lyrics_current_progress(const AppState &state,
+                                           const MpvPlayer &player,
+                                           const Lyrics &lyrics);
+// Independent per-[bg:...] span progress latch (same frame clock, own
+// monotonic word/syllable/fill ratchet so backing vocals never pull the lead
+// line backward or vice versa).
+LyricsProgressView lyrics_bg_progress(const AppState &state,
+                                      const MpvPlayer &player,
+                                      const Lyrics &lyrics, int line_index);

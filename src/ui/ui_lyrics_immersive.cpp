@@ -7,12 +7,14 @@
 #include "ui_layout.h"
 #include "ui_seek.h"
 #include "ui_theme.h"
+#include "lyrics_clock.h"
 #include "mpvplayer.h"
 #include "texture.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -905,6 +907,7 @@ void draw_rows(ImDrawList *dl, ImFont *font, const TextLayout &lay, ImVec2 ancho
 // lift, and sustained-note luminance breathing.
 bool draw_words_app(ImDrawList *dl, ImFont *font, float base_size, ImVec2 anchor,
                     float max_w, const RichLyricLine &line, double t,
+                    int line_index, const LyricsProgressView &progress,
                     double line_start_at, double line_end_at, float alpha,
                     float glow_tail = 0.0f, float base_line_h = 0.0f,
                     int align = 0, float scale = 1.0f, float vocal_energy = 0.0f,
@@ -916,6 +919,7 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float base_size, ImVec2 anchor
         std::string trimmed;
         double start;
         double end;
+        std::vector<LyricSyllable> syllables;
     };
     std::vector<W> words;
     if (!line.words.empty())
@@ -924,7 +928,8 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float base_size, ImVec2 anchor
             std::string tr = w.text;
             while (!tr.empty() && (tr.back() == ' ' || tr.back() == '\t'))
                 tr.pop_back();
-            words.push_back({w.text, std::move(tr), w.start_ms / 1000.0, w.end_ms / 1000.0});
+            words.push_back({w.text, std::move(tr), w.start_ms / 1000.0,
+                             w.end_ms / 1000.0, w.syllables});
         }
     if (words.empty())
         return false; // line-only lyrics use the normal line renderer
@@ -1058,6 +1063,55 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float base_size, ImVec2 anchor
             ? ui_text_dim_u32()
             : lerp_col(ui_text_dim_u32(), IM_COL32(255, 255, 255, 255), 0.14f);
     const float lift_max = ui_px(2.5f);
+    bool line_past = false, line_active = false, line_future = false;
+    if (progress.line < 0 || line_index > progress.line)
+        line_future = true;
+    else if (line_index < progress.line)
+        line_past = true;
+    else
+        line_active = true;
+    (void)line_future;
+
+    // Ratcheted fill width for one word. Each syllable's own laid-out width is
+    // measured at the exact rendered font size instead of interpolating over
+    // a fluctuating multi-line/total width.
+    auto word_fill_px = [&](std::size_t wi) -> float {
+        if (draw_vis[wi] <= 0.0f)
+            return 0.0f;
+        if (line_past)
+            return draw_vis[wi];
+        if (!line_active || progress.word < 0 ||
+            (int)wi > progress.word)
+            return 0.0f;
+        if ((int)wi < progress.word)
+            return draw_vis[wi];
+        const float fill01 =
+            std::isfinite(progress.fill)
+                ? std::clamp(progress.fill, 0.0f, 1.0f)
+                : 0.0f;
+        const W &w = words[wi];
+        if (w.syllables.empty())
+            return std::clamp(draw_vis[wi] * fill01, 0.0f, draw_vis[wi]);
+        if (progress.syllable < 0)
+            return 0.0f;
+        float cursor = 0.0f;
+        for (std::size_t si = 0; si < w.syllables.size(); ++si)
+        {
+            const LyricSyllable &s = w.syllables[si];
+            const float sw = measure(font, size, s.text);
+            if (sw <= 0.01f)
+                continue;
+            if ((int)si < progress.syllable)
+            {
+                cursor += sw;
+                continue;
+            }
+            if ((int)si == progress.syllable)
+                return std::clamp(cursor + sw * fill01, 0.0f, draw_vis[wi]);
+            break;
+        }
+        return std::clamp(cursor, 0.0f, draw_vis[wi]);
+    };
 
     for (const WordRow &row : rows)
     {
@@ -1070,23 +1124,37 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float base_size, ImVec2 anchor
         for (std::size_t wi = row.begin; wi < row.end; ++wi)
         {
             const W &w = words[wi];
-            const bool past = t >= w.end;
-            const bool current = t >= w.start && t < w.end;
+            const bool past = line_past ||
+                              (line_active && progress.word >= 0 &&
+                               (int)wi < progress.word);
+            const bool active_word =
+                line_active && progress.word >= 0 &&
+                (int)wi == progress.word;
+            const float fill_w =
+                (past || active_word) ? word_fill_px(wi) : 0.0f;
+            const bool complete =
+                past ||
+                (active_word && fill_w >= draw_vis[wi] - 0.01f);
             const double span = std::max(0.05, w.end - w.start);
+            const float fill_ratio =
+                draw_vis[wi] > 0.01f
+                    ? std::clamp(fill_w / draw_vis[wi], 0.0f, 1.0f)
+                    : (complete ? 1.0f : 0.0f);
             float lift = 0.0f;
-            if (current)
+            if (complete)
             {
-                const float p = clampf((float)((t - w.start) / span), 0.0f, 1.0f);
-                lift = -lift_max * ease_out(clampf(p * 1.6f, 0.0f, 1.0f));
-            }
-            else if (past)
-            {
-                const float settle = clampf((float)((t - w.end) / 0.26), 0.0f, 1.0f);
+                const float settle =
+                    lyrics_clock::span_fill(w.end, w.end + 0.26, t);
                 lift = -lift_max * (1.0f - ease_out(settle));
+            }
+            else if (active_word)
+            {
+                lift = -lift_max *
+                       ease_out(clampf(fill_ratio * 1.6f, 0.0f, 1.0f));
             }
             const float y = row_y + lift;
 
-            if (past)
+            if (complete)
             {
                 dl->AddText(font, size, ImVec2(x, y), ui_with_alpha(accent, alpha),
                             w.text.c_str());
@@ -1126,14 +1194,14 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float base_size, ImVec2 anchor
                                     ui_with_alpha(accent, alpha * boost), glyph.c_str());
                 }
             }
-            else if (!current)
+            else if (!active_word)
             {
                 dl->AddText(font, size, ImVec2(x, y), ui_with_alpha(dim, alpha),
                             w.text.c_str());
             }
             else
             {
-                const float p = clampf((float)((t - w.start) / span), 0.0f, 1.0f);
+                const float p = fill_ratio;
                 if (w.trimmed.empty())
                 {
                     dl->AddText(font, size, ImVec2(x, y), ui_with_alpha(dim, alpha),
@@ -1154,12 +1222,27 @@ bool draw_words_app(ImDrawList *dl, ImFont *font, float base_size, ImVec2 anchor
                                   ImGui::ColorConvertU32ToFloat4(bloom_col),
                                   0.11f * sustain_env * alpha, 3, 28);
                     }
-                    const int glyph_count = std::max(1, count_cp(w.trimmed));
-                    draw_sweep_glyphs(dl, font, size, x, y, w.trimmed,
-                                      ui_with_alpha(dim, alpha),
-                                      ui_with_alpha(accent, alpha),
-                                      p * (float)glyph_count,
-                                      alpha * (1.0f + 0.35f * sustain_env));
+                    // Smooth left-to-right karaoke fill spanning the word or
+                    // its finer syllable spans, clipped with PushClipRect over
+                    // a soft dim base so partial words stay clean.
+                    dl->AddText(font, size, ImVec2(x, y),
+                                ui_with_alpha(dim, alpha), w.trimmed.c_str());
+                    if (fill_w > 0.01f)
+                    {
+                        const float clip_x = x + std::min(fill_w, draw_vis[wi]);
+                        dl->PushClipRect(ImVec2(x, y - row_h),
+                                         ImVec2(clip_x, y + row_h * 1.5f), true);
+                        dl->AddText(font, size, ImVec2(x, y),
+                                    ui_with_alpha(accent, alpha), w.trimmed.c_str());
+                        if (sustain_env > 0.05f)
+                        {
+                            const ImVec2 wc(x + draw_vis[wi] * 0.5f, y + size * 0.52f);
+                            soft_glow(dl, wc, std::max(size * 0.9f, draw_vis[wi] * 0.65f),
+                                      ImGui::ColorConvertU32ToFloat4(bloom_col),
+                                      0.09f * sustain_env * alpha, 3, 28);
+                        }
+                        dl->PopClipRect();
+                    }
                 }
             }
 
@@ -1468,6 +1551,36 @@ double lyric_start_time(const Lyrics &lx, int i)
     return -1.0;
 }
 
+// Binary-search the sanitized monotonic line starts: last line with start <= t.
+int lyric_line_at_time(const Lyrics &lx, double t)
+{
+    if (lx.lines.empty() || !std::isfinite(t))
+        return -1;
+    std::vector<int> starts;
+    starts.reserve(lx.lines.size());
+    int prev = 0;
+    for (int i = 0; i < (int)lx.lines.size(); ++i)
+    {
+        double st = lyric_start_time(lx, i);
+        int ms = 0;
+        if (st >= 0.0 && std::isfinite(st))
+        {
+            const double v = st * 1000.0;
+            ms = (int)std::lround(std::clamp(v, 0.0,
+                                              (double)std::numeric_limits<int>::max() - 1.0));
+        }
+        if (ms < prev)
+            ms = prev;
+        prev = ms;
+        starts.push_back(ms);
+    }
+    const double tv = t * 1000.0;
+    const int t_ms = (int)std::lround(std::clamp(
+        tv, (double)std::numeric_limits<int>::min() + 1.0,
+        (double)std::numeric_limits<int>::max() - 1.0));
+    return lyrics_clock::active_line_binary_search(starts, t_ms);
+}
+
 double lyric_end_time(const Lyrics &lx, int i)
 {
     if (i < 0 || i >= (int)lx.lines.size())
@@ -1641,31 +1754,22 @@ float line_karaoke_fraction(const Lyrics &lx, int i, double t)
     if (t0 < 0.0)
         return -1.0f;
     double t1 = effective_end_time(lx, i);
-    if (t1 <= t0)
+    if (!(t1 > t0))
         t1 = t0 + 0.5;
-    return clampf((float)((t - t0) / (t1 - t0)), 0.0f, 1.0f);
+    return lyrics_clock::span_fill(t0, t1, t);
 }
 
-std::vector<int> immersive_active_group(const Lyrics &lx, const AppState &state,
-                                        const MpvPlayer &player)
+std::vector<int> immersive_active_group(const Lyrics &lx,
+                                        const LyricsProgressView &progress)
 {
     std::vector<int> group;
-    if (!lx.synced || lx.lines.empty() || lx.times.empty())
+    if (!lx.synced || lx.lines.empty())
         return group;
-    const double t = lyrics_playback_time(state, player) -
-                     state.settings.lyrics_offset;
-
-    int last = -1;
-    for (int i = 0; i < (int)lx.lines.size(); ++i)
-        if (lyric_start_time(lx, i) <= t)
-            last = i;
-    if (last < 0)
+    if (progress.line < 0 || progress.line >= (int)lx.lines.size())
         return group;
-
-    // The component owns the whole overlap interval, including the tail after
-    // the shorter singer finishes, so both rows stay lit until the next
-    // distinct line begins.
-    return lyric_component_for_index(lx, last);
+    // The latched line is monotonic within a seek epoch, so the active group
+    // can never slide back to an earlier verse on jitter/stale polls.
+    return lyric_component_for_index(lx, progress.line);
 }
 
 // Horizontal loading bar for the opening intro and long instrumental runs.
@@ -1712,7 +1816,7 @@ EnergyLoader prepare_energy_loader(const AppState &state, MpvPlayer &player,
                                    bool motion)
 {
     EnergyLoader out;
-    const double raw_pos = lyrics_playback_time(state, player);
+    const double raw_pos = lyrics_visual_time(state, player);
     const double t = raw_pos - state.settings.lyrics_offset;
     const double hit_window = 0.34;
 
@@ -2450,8 +2554,7 @@ void draw_immersive_playback_dock(AppState &state, MpvPlayer &player, float ca,
     // ---- Floating Liquid-Glass Control Dock ----
     const bool fading = state.crossfade_active;
     const bool show_incoming = fading && state.crossfade_progress >= 0.5f;
-    float current = show_incoming ? (float)state.crossfade_position
-                                  : (float)player.cached_time_pos();
+    float current = (float)lyrics_visual_time(state, player);
     float duration = show_incoming ? (float)state.crossfade_duration
                                    : (float)player.cached_duration();
     if (current < 0.0f)
@@ -2569,13 +2672,10 @@ void draw_immersive_playback_dock(AppState &state, MpvPlayer &player, float ca,
         if (lx && lx->synced && !lx->lines.empty())
         {
             const double q_t = (double)hover_sec - (double)state.settings.lyrics_offset;
-            int match_i = -1;
-            for (int k = 0; k < (int)lx->lines.size(); ++k)
-            {
-                const double st = lyric_start_time(*lx, k);
-                if (st >= 0.0 && st <= q_t && !is_blank_lyric(lx->lines[(std::size_t)k]))
-                    match_i = k;
-            }
+            int match_i = lyric_line_at_time(*lx, q_t);
+            while (match_i >= 0 &&
+                   is_blank_lyric(lx->lines[(std::size_t)match_i]))
+                --match_i;
             if (match_i >= 0)
                 prev_lyric = lx->lines[(std::size_t)match_i];
         }
@@ -2797,6 +2897,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
     }
     if (!s_open)
         return;
+    (void)lyrics_visual_time(state, player); // one shared clock tick per frame
 
     ImGuiIO &io = ImGui::GetIO();
     const UiMetrics &m = ui_m();
@@ -3520,8 +3621,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
             if (!cover_card && !transitioning && (1.0f - chrome_a) > 0.04f && cover_zen_a > 0.1f)
             {
                 const bool show_in = state.crossfade_active && state.crossfade_progress >= 0.5f;
-                const float cur_t = std::max(0.0f, show_in ? (float)state.crossfade_position
-                                                           : (float)player.cached_time_pos());
+                const float cur_t = (float)lyrics_visual_time(state, player);
                 const float dur_t = std::max(0.0f, show_in ? (float)state.crossfade_duration
                                                            : (float)player.cached_duration());
                 if (dur_t > 0.5f)
@@ -3814,8 +3914,10 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
             // Each line is drawn at its distance from the eased scroll
             // position, so the next line glides up and grows into focus
             // instead of being swapped in from a corner.
+            const LyricsProgressView lead_progress =
+                lyrics_current_progress(state, player, *lx);
             const std::vector<int> active_group =
-                immersive_active_group(*lx, state, player);
+                immersive_active_group(*lx, lead_progress);
             const int active = active_group.empty() ? -1 : active_group.front();
             if (g_imm.active == -2)
             {
@@ -4332,7 +4434,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                                        energy_anchor_ok && !lyrics_scrubbed);
                 }
 
-                const double tplay = lyrics_playback_time(state, player) -
+                const double tplay = lyrics_visual_time(state, player) -
                                      state.settings.lyrics_offset;
                 float active_line_bottom_y = 0.0f;
                 float active_line_anchor_x = focal.x;
@@ -4649,13 +4751,21 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                                             (reactive ? 0.18f * au.instrument : 0.0f))
                                          : (line_hovered ? 0.22f : 0.0f);
                     float unsung_tint = 0.0f;
+                    const bool progress_past =
+                        lead_progress.line >= 0 && i < lead_progress.line;
+                    const bool progress_active = lead_progress.line == i;
                     if (!preview && !lyric_intro)
                     {
-                        const float kf = line_karaoke_fraction(*lx, i, tplay);
+                        const float kf =
+                            progress_past
+                                ? 1.0f
+                                : (progress_active
+                                       ? clampf(lead_progress.fill, 0.0f, 1.0f)
+                                       : line_karaoke_fraction(*lx, i, tplay));
                         const float rise = clampf((1.4f + d) / 1.4f, 0.0f, 1.0f);
                         const bool sweep_after_start =
-                            tplay >= effective_start_time(*lx, i);
-                        if (is_active ||
+                            progress_past || tplay >= effective_start_time(*lx, i);
+                        if (is_active || progress_past ||
                             (sweep_after_start && rise > 0.0f &&
                              (kf < 0.999f || finished)))
                         {
@@ -4700,7 +4810,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                         i < (int)lx->rich.size())
                         drew_words = draw_words_app(
                             dl, font, size, line_anchor, ml.wrap_w, lx->rich[(size_t)i],
-                            tplay, effective_start_time(*lx, i),
+                            tplay, i, lead_progress, effective_start_time(*lx, i),
                             effective_end_time(*lx, i), draw_alpha, glow_tail,
                             lay.line_h, align, line_scale, vocal_e, singer_lit);
                     if (!drew_words)
@@ -4722,11 +4832,14 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                             bg_line.words = rl.bg_words;
                             bg_line.start_ms = rl.bg_words.front().start_ms;
                             bg_line.end_ms = rl.bg_words.back().end_ms;
+                            const LyricsProgressView bg_progress =
+                                lyrics_bg_progress(state, player, *lx, i);
                             drew_bg_words = draw_words_app(
                                 dl, font, ml.bg_size, bg_anchor, ml.wrap_w * 0.92f, bg_line,
-                                tplay, bg_line.start_ms / 1000.0, bg_line.end_ms / 1000.0,
-                                draw_alpha * 0.90f, glow_tail, ml.bg_lay.line_h,
-                                align, line_scale, vocal_e, singer_lit);
+                                tplay, i, bg_progress, bg_line.start_ms / 1000.0,
+                                bg_line.end_ms / 1000.0, draw_alpha * 0.90f,
+                                glow_tail, ml.bg_lay.line_h, align, line_scale,
+                                vocal_e, singer_lit);
                         }
                         if (!drew_bg_words)
                         {

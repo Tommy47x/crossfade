@@ -5,6 +5,7 @@
 #include "local_audio.h"
 #include "library.h"
 #include "studio_project.h"
+#include "auto_sync.h"
 #include "mpvplayer.h"
 
 #include "misc/cpp/imgui_stdlib.h"
@@ -1244,8 +1245,11 @@ void draw_lyrics(AppState &state, MpvPlayer &player)
         ImGui::PushStyleColor(ImGuiCol_Text, ui_c().text_muted);
         ImGui::TextUnformatted("No lyrics yet. Add a line, then link it to a cue.");
         ImGui::PopStyleColor();
+        autosync::draw_controls(state, state.studio_beat, "studio");
         return;
     }
+
+    autosync::draw_controls(state, state.studio_beat, "studio");
 
     const float list_h = std::min(320.0f * m.layout_scale,
                                   (float)p.lyrics.size() * 42.0f * m.layout_scale + 8.0f);
@@ -1349,6 +1353,7 @@ void draw_lyrics(AppState &state, MpvPlayer &player)
     }
 
     ImGui::EndChild();
+    autosync::draw_studio_line_editor(state);
 }
 
 void draw_local_songs(AppState &state)

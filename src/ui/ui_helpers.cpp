@@ -228,7 +228,7 @@ bool queue_add_next(AppState &state, const Track &track)
     Track pinned = track;
     pinned.from_queue_source = false;
     state.play_queue.insert(state.play_queue.begin(), pinned);
-    state.queue_dirty = true;
+    state.queue_dirty = true; state.automix_reset_requested = true;
     state.repaint_requested = true;
     return true;
 }
@@ -241,7 +241,7 @@ bool queue_add_end(AppState &state, const Track &track)
     Track added = track;
     added.from_queue_source = false;
     state.play_queue.push_back(added);
-    state.queue_dirty = true;
+    state.queue_dirty = true; state.automix_reset_requested = true;
     state.repaint_requested = true;
     return true;
 }
@@ -251,7 +251,7 @@ void queue_remove_at(AppState &state, int index)
     if (index < 0 || index >= (int)state.play_queue.size())
         return;
     state.play_queue.erase(state.play_queue.begin() + index);
-    state.queue_dirty = true;
+    state.queue_dirty = true; state.automix_reset_requested = true;
     state.repaint_requested = true;
 }
 
@@ -264,7 +264,7 @@ void queue_move(AppState &state, int from, int to)
     Track t = state.play_queue[from];
     state.play_queue.erase(state.play_queue.begin() + from);
     state.play_queue.insert(state.play_queue.begin() + to, std::move(t));
-    state.queue_dirty = true;
+    state.queue_dirty = true; state.automix_reset_requested = true;
     state.repaint_requested = true;
 }
 
@@ -379,7 +379,7 @@ static void undo_queue_clear()
     if (!g_queue_undo_state || g_queue_undo.empty())
         return;
     g_queue_undo_state->play_queue = g_queue_undo;
-    g_queue_undo_state->queue_dirty = true;
+    g_queue_undo_state->queue_dirty = true; g_queue_undo_state->automix_reset_requested = true;
     g_queue_undo_state->repaint_requested = true;
     g_queue_undo.clear();
     ui_notify(UiNotifyType::Info, "Queue restored", "Your previous Up Next is back.", 4.0f);
@@ -392,7 +392,7 @@ void queue_clear(AppState &state)
     g_queue_undo = state.play_queue;
     g_queue_undo_state = &state;
     state.play_queue.clear();
-    state.queue_dirty = true;
+    state.queue_dirty = true; state.automix_reset_requested = true;
     state.repaint_requested = true;
     ui_notify(UiNotifyType::Info, "Queue cleared", "Up Next is empty.", 6.0f, "Undo",
               &undo_queue_clear);

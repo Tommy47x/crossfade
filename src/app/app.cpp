@@ -55,6 +55,7 @@
 #include "discord_rpc.h"
 #include "power.h"
 #include "app_internal.h"
+#include "auto_sync.h"
 #include "warm_start.h"
 #include "data_transfer.h"
 #include "session.h"
@@ -615,8 +616,10 @@ static std::string app_context_summary()
         << " playlists=" << g_state.playlists.size()
         << " downloads=" << g_state.downloaded_tracks.size()
         << " play_counts=" << g_state.play_counts.size() << "\n"
-        << "settings: crossfade=" << st.crossfade_duration
-        << "s normalization=" << (st.volume_normalization ? 1 : 0)
+        << "settings: crossfade=" << (st.crossfade_enabled ? 1 : 0)
+        << "/" << st.crossfade_sec
+        << "s automix=" << (st.automix_enabled ? 1 : 0)
+        << " normalization=" << (st.volume_normalization ? 1 : 0)
         << " low_power=" << (st.low_power ? 1 : 0)
         << " warm_start=" << (st.warm_start ? 1 : 0)
         << "/" << st.warm_start_mode
@@ -908,6 +911,7 @@ int app_run(int argc, char **argv)
     bool new_instance = false;
     bool quit_flag = false;
     bool toggle_flag = false;
+    bool cli_mute = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i] ? argv[i] : "";
@@ -928,6 +932,8 @@ int app_run(int argc, char **argv)
             quit_flag = true;
         if (arg == "--toggle")
             toggle_flag = true;
+        if (arg == "--mute")
+            cli_mute = true;
     }
 
     diagnostics::start_boot_clock();
@@ -1258,13 +1264,18 @@ int app_run(int argc, char **argv)
     g_player = std::make_unique<MpvPlayer>(g_state.settings.ytdl_browser);
     g_player_raw = g_player.get();
     g_fade_player = std::make_unique<MpvPlayer>(g_state.settings.ytdl_browser);
+    if (cli_mute)
+    {
+        g_player->set_muted(true);
+        g_fade_player->set_muted(true);
+    }
     // The helper player fades in the next track during a crossfade. Its
     // only routed event is "start": from that moment the outgoing track's
-    // "end" promotes the helper instead of advancing normally.
+    // "end" promotes the helper instead of advancing normally. Errors/stop
+    // abort the in-flight transition cleanly.
     g_fade_event_cb = [](const std::string &event)
     {
-        if (event == "start")
-            g_cf.active = g_cf.pending.exchange(false);
+        handle_fade_player_event(event);
     };
     g_fade_player->set_event_callback(g_fade_event_cb);
     diagnostics::mark("mpv");
@@ -1604,9 +1615,11 @@ int app_run(int argc, char **argv)
 
         bool lyrics_animating = is_lyrics_animating();
         bool ui_animating = is_ui_animating();
+        autosync::poll(g_state);
         // Toast motion at full rate; expiry wake-ups are handled separately
         // via ui_notify_needs_frame() in the repaint check below.
         bool notify_animating = ui_notify_animating();
+        const bool auto_sync_busy = autosync::is_busy();
         bool animating = lyrics_animating || ui_animating ||
                          notify_animating;
         if (animating)
@@ -1635,6 +1648,10 @@ int app_run(int argc, char **argv)
                                     : tunable_int("ui.frame_playback_ms");
         else if (low_power)
             interval_ms = tunable_int("ui.frame_lp_idle_ms");
+        // While the helper runs, poll progress at least a few times per second
+        // without overriding the active cadence or forcing 60 FPS on its own.
+        if (auto_sync_busy)
+            interval_ms = std::min<long long>(interval_ms, 120);
 
         interval_ms = std::min<long long>(interval_ms,
                                           tunable_int("ui.frame_safety_ms"));
@@ -2009,6 +2026,7 @@ int app_run(int argc, char **argv)
                         {
                             const double step = long_step ? 20.0 : 5.0;
                             const double target = back ? pos - step : pos + step;
+                            automix_reset_for_interruption();
                             g_player->seek(std::max(0.0, std::min(dur, target)));
                         }
                         g_state.repaint_requested = true;
@@ -2253,6 +2271,9 @@ int app_run(int argc, char **argv)
             // Radio tab "Queue station": replace Up Next with the generated
             // station but leave the current song playing.
             consume_radio_queue_request();
+
+            if (g_state.automix_reset_requested.exchange(false))
+                automix_reset_for_interruption();
 
             // Crossfade: when the current track is about to end, append
             // the next (cached) one to mpv's playlist so audio-crossfade
@@ -3097,6 +3118,7 @@ int app_run(int argc, char **argv)
             if (g_state.user_play_requested)
             {
                 DLOG("USER play (pending=%d)", (int)g_state.session_restore_pending);
+                automix_reset_for_interruption();
                 g_player->set_paused(false);
                 g_state.playing = true;
                 g_state.user_play_requested = false;
@@ -3106,6 +3128,7 @@ int app_run(int argc, char **argv)
             if (g_state.user_pause_requested)
             {
                 DLOG("USER pause");
+                automix_reset_for_interruption();
                 g_player->set_paused(true);
                 g_state.playing = false;
                 g_state.user_pause_requested = false;
@@ -3301,6 +3324,9 @@ int app_run(int argc, char **argv)
             // wash eases over the same window as the audio blend.
             g_state.crossfade_active = g_cf.pending.load() || g_cf.active.load();
             g_state.crossfade_seconds = (float)g_cf.seconds;
+            g_state.automix_active = g_state.crossfade_active && g_cf.automix_active;
+            g_state.automix_next_title =
+                g_state.automix_active ? g_cf.automix_next_title : std::string();
             if (g_state.crossfade_active)
             {
                 const double elapsed = std::chrono::duration<double>(now - g_cf.start).count();
@@ -3371,6 +3397,7 @@ int app_run(int argc, char **argv)
                 draw_search_suggestions_overlay(g_state);
             }
             updater::poll();
+            autosync::poll(g_state);
             draw_playlist_export_popup(g_state);
             draw_playlist_export_progress(g_state);
             ui_auth_poll(g_state);

@@ -86,8 +86,17 @@ jobs:
           key: ${{ runner.os }}-ccache-${{ github.ref }}-${{ github.sha }}
           restore-keys: |
             ${{ runner.os }}-ccache-
+      - name: Provision ONNX Runtime
+        run: bash scripts/fetch-onnxruntime.sh "$PWD/build-deps/onnxruntime"
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCROSSFADE_BUILD_TESTS=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: |
+          ORT_ROOT="$PWD/build-deps/onnxruntime"
+          ORT_LIB="$(find "$ORT_ROOT/lib" -maxdepth 1 -name 'libonnxruntime.so*' | head -n1)"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCROSSFADE_BUILD_TESTS=ON \
+            -DCROSSFADE_ENABLE_ONNX_SYNC=ON \
+            -DONNXRUNTIME_INCLUDE_DIR="$ORT_ROOT/include" \
+            -DONNXRUNTIME_LIBRARY="$ORT_LIB" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         run: |
           code=0
@@ -120,7 +129,7 @@ jobs:
           cmake --build build-asan -j2 --target test_party_link test_party_queue test_party_util test_party_tunnel test_library test_crossfade test_search_top test_cache test_json test_session test_playlists test_settings test_studio_project test_tasks test_version_compare test_sha256 test_update_apply test_room_eq test_rooms test_bans
           ctest --test-dir build-asan --output-on-failure
       - name: Verify binary exists
-        run: test -x ./build/crossfade
+        run: test -x ./build/crossfade && test -x ./build/crossfade-align
       - name: Verify glibc compatibility
         # A binary built against a newer glibc cannot start on older distros.
         # Fail the build instead of shipping a release nobody can run.
@@ -149,6 +158,8 @@ jobs:
           PKG="crossfade-${VER}-linux-x64"
           mkdir -p "dist/${PKG}"
           cp build/crossfade "dist/${PKG}/"
+          cp build/crossfade-align "dist/${PKG}/"
+          cp -L build/libonnxruntime.so* "dist/${PKG}/" 2>/dev/null || true
           cp scripts/crossfade-login "dist/${PKG}/"
           cp -r scripts "dist/${PKG}/"
           cp p100-backend.py p100-backend-oauth.py requirements.txt "dist/${PKG}/"
@@ -168,6 +179,8 @@ jobs:
           STAGE=$(mktemp -d)
           mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/crossfade/assets"                    "$STAGE/usr/share/applications"                    "$STAGE/usr/share/icons/hicolor/scalable/apps"
           cp build/crossfade "$STAGE/usr/bin/"
+          cp build/crossfade-align "$STAGE/usr/bin/"
+          cp -L build/libonnxruntime.so* "$STAGE/usr/bin/" 2>/dev/null || true
           cp scripts/crossfade-login "$STAGE/usr/bin/"
           mkdir -p "$STAGE/usr/share/crossfade/scripts"
           cp scripts/crossfade-login-helper.py scripts/crossfade-export-playlist.py scripts/bootstrap-venv.sh "$STAGE/usr/share/crossfade/scripts/"
@@ -196,6 +209,8 @@ jobs:
           # The GUI binary moves aside; usr/bin/crossfade is the launcher that
           # bootstraps the user-space venv (squashfs is read-only).
           cp build/crossfade AppDir/usr/bin/crossfade.bin
+          cp build/crossfade-align AppDir/usr/bin/crossfade-align
+          cp -L build/libonnxruntime.so* AppDir/usr/bin/ 2>/dev/null || true
           cp packaging/linux/crossfade-appimage-wrapper.sh AppDir/usr/bin/crossfade
           chmod +x AppDir/usr/bin/crossfade
           cp p100-backend.py p100-backend-oauth.py requirements.txt AppDir/usr/share/crossfade/
@@ -309,8 +324,16 @@ jobs:
             mingw-w64-ucrt-x86_64-mpv
             mingw-w64-ucrt-x86_64-python
             curl
+      - name: Provision ONNX Runtime
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/fetch-onnxruntime.ps1 -Dest "$env:GITHUB_WORKSPACE/build-deps/onnxruntime"
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCROSSFADE_BUILD_TESTS=ON
+        run: |
+          ORT_ROOT="$(cygpath -m "$GITHUB_WORKSPACE")/build-deps/onnxruntime"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCROSSFADE_BUILD_TESTS=ON \
+            -DCROSSFADE_ENABLE_ONNX_SYNC=ON \
+            -DONNXRUNTIME_INCLUDE_DIR="$ORT_ROOT/include" \
+            -DONNXRUNTIME_LIBRARY="$ORT_ROOT/lib/onnxruntime.lib"
       - name: Build
         run: |
           code=0
@@ -345,6 +368,7 @@ jobs:
           name: crossfade-windows
           path: |
             build/crossfade.exe
+            build/crossfade-align.exe
             build/*.dll
             build/ffmpeg.exe
             p100-backend.py
@@ -368,6 +392,7 @@ jobs:
           Set-Content -Path "dist/version.txt" -Value $ver -Encoding ascii
           Set-Content -Path "$root/version.txt" -Value $ver -Encoding ascii
           Copy-Item build/crossfade.exe "$root/bin/"
+          Copy-Item build/crossfade-align.exe "$root/bin/"
           Copy-Item build/*.dll "$root/bin/"
           Copy-Item build/ffmpeg.exe "$root/bin/"
           Copy-Item packaging/windows/crossfade-login.cmd "$root/bin/"

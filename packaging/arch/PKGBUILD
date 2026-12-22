@@ -9,6 +9,7 @@ arch=('x86_64')
 url="https://github.com/XBoom31/crossfade"
 license=('GPL3')
 depends=('sdl2' 'mpv' 'glib2' 'libnotify' 'openssl' 'ffmpeg' 'python' 'curl')
+optdepends=('onnxruntime: local ONNX lyric auto-sync (crossfade-align)')
 makedepends=('cmake' 'git')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/XBoom31/crossfade/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')

@@ -136,6 +136,9 @@ void settle_inflight_crossfade();
 void start_manual_crossfade(const Track &t, int index, bool manual);
 bool try_start_manual_crossfade(const Track &t, int index);
 void maybe_start_crossfade();
+// Reset Smart AutoMix speed/EQ state when a transition is interrupted.
+void automix_reset_for_interruption();
+void handle_fade_player_event(const std::string &event);
 bool advance_playback(bool manual = false);
 MpvPlayer *display_player();
 void update_discord_presence();

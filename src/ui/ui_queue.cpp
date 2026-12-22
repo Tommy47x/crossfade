@@ -332,7 +332,21 @@ void draw_queue_now_playing(AppState &state, MpvPlayer &player, float width, boo
         fmt_queue_clock((int)elapsed) + " / " +
         (duration > 0.5 ? fmt_queue_clock((int)duration) : std::string("--:--"));
 
-    const ImVec2 label_sz = medium->CalcTextSizeA(label_fs, FLT_MAX, 0.0f, "NOW PLAYING");
+    const float eq_gap = 2.0f * m.layout_scale;
+    const float bar_w = std::max(2.0f * m.layout_scale, 2.2f * m.layout_scale);
+    const float eq_w = bar_w * 3.0f + eq_gap * 2.0f;
+    const float label_gap = m.space_2;
+    std::string label_str = "NOW PLAYING";
+    const bool mixing_hint =
+        state.automix_active && !state.automix_next_title.empty();
+    if (mixing_hint)
+    {
+        label_str = "Mixing into " + state.automix_next_title;
+        label_str = ui_ellipsize(medium, label_base, label_str,
+                                 std::max(80.0f, tw - eq_w - label_gap));
+    }
+    const ImVec2 label_sz =
+        medium->CalcTextSizeA(label_fs, FLT_MAX, 0.0f, label_str.c_str());
     const std::string title_draw = ui_ellipsize(medium, title_base, title_str, tw);
     const ImVec2 title_sz = medium->CalcTextSizeA(title_fs, FLT_MAX, 0.0f, title_draw.c_str());
     const ImVec2 time_sz = body->CalcTextSizeA(time_fs, FLT_MAX, 0.0f, time_str.c_str());
@@ -342,10 +356,6 @@ void draw_queue_now_playing(AppState &state, MpvPlayer &player, float width, boo
     const ImVec2 artist_sz = body->CalcTextSizeA(artist_fs, FLT_MAX, 0.0f, artist_draw.c_str());
     const float bottom_h = std::max(artist_sz.y, time_sz.y);
 
-    const float eq_gap = 2.0f * m.layout_scale;
-    const float bar_w = std::max(2.0f * m.layout_scale, 2.2f * m.layout_scale);
-    const float eq_w = bar_w * 3.0f + eq_gap * 2.0f;
-    const float label_gap = m.space_2;
     const float content_h = label_sz.y + 2.0f * m.layout_scale + title_sz.y +
                             3.0f * m.layout_scale + bottom_h;
     const float card_h = std::max(art, content_h) + pad * 2.0f;
@@ -395,7 +405,9 @@ void draw_queue_now_playing(AppState &state, MpvPlayer &player, float width, boo
         ui_anim_request();
 
     dl->AddText(medium, label_fs, ImVec2(tx + eq_w + label_gap, label_y),
-                ui_with_alpha(ui_accent_text_u32(), 0.98f), "NOW PLAYING");
+                mixing_hint ? ui_with_alpha(ui_text_dim_u32(), 0.92f)
+                            : ui_with_alpha(ui_accent_text_u32(), 0.98f),
+                label_str.c_str());
     dl->AddText(medium, title_fs, ImVec2(tx, title_y),
                 ui_with_alpha(ui_text_u32(), 0.96f), title_draw.c_str());
     dl->AddText(body, artist_fs, ImVec2(tx, bottom_y + (bottom_h - artist_sz.y) * 0.5f),
@@ -583,6 +595,7 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
                 (unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
             std::shuffle(state.play_queue.begin(), state.play_queue.end(), rng);
             state.queue_dirty = true;
+            state.automix_reset_requested = true;
             state.repaint_requested = true;
             ui_notify(UiNotifyType::Success, "Queue shuffled", "Up Next has a new order.",
                       3.0f);
