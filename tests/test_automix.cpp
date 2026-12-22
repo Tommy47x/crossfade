@@ -20,6 +20,7 @@ static MixAnalysis good_analysis(double dur, double bpm, const char *cam,
 {
     MixAnalysis a;
     a.schema_version = kSchemaVersion;
+    a.analyzer_schema_version = kAnalyzerSchemaVersion;
     a.audio_fingerprint = "fp";
     a.duration_sec = dur;
     a.bpm = bpm;
@@ -119,8 +120,8 @@ int main()
             PlannerInput in = base;
             in.in = &low;
             const TransitionPlan p = plan_transition(in);
-            check(p.mode == TransitionMode::SimpleCrossfade,
-                  "low beat confidence falls back to plain Crossfade");
+            check(p.mode == TransitionMode::TrimCrossfade,
+                  "low beat confidence falls back to SmartTrimFade");
         }
         {
             PlannerInput in = base;
@@ -198,18 +199,118 @@ int main()
                   "half/double-time tracks beat-match with ratio 1.0");
         }
         {
-            // Clashing keys shorten the blend.
+            // Clashing keys use the crisp SmartTrimFade instead of forcing a
+            // harmonically jarring beat-match blend.
             MixAnalysis oasis = good_analysis(240.0, 128.0, "8B");
             MixAnalysis clash = good_analysis(220.0, 128.0, "3B");
             PlannerInput in = base;
             in.out = &oasis;
             in.in = &clash;
             const TransitionPlan p = plan_transition(in);
-            const TransitionPlan good = plan_transition(base);
-            check(p.mode == TransitionMode::BeatMatch &&
-                      p.bar_count < good.bar_count,
-                  "Camelot clash shortens the blend");
+            check(p.mode == TransitionMode::TrimCrossfade,
+                  "Camelot clash uses SmartTrimFade");
         }
+        {
+            // Vocal clash sliding/shortening is pure and reported.
+            MixAnalysis o = good_analysis(240.0, 128.0, "8B");
+            MixAnalysis i = good_analysis(220.0, 128.0, "8B");
+            o.last_vocal_sec = 190.0;
+            i.first_vocal_sec = 2.0;
+            o.mix_out_sec = 180.0;
+            i.mix_in_sec = 2.0;
+            PlannerInput in = base;
+            in.out = &o;
+            in.in = &i;
+            const TransitionPlan p = plan_transition(in);
+            check(p.mode == TransitionMode::BeatMatch &&
+                      p.vocal_clash_score >= 0.0 && p.vocal_clash_score <= 1.0,
+                  "vocal clash score computed in BeatMatch plan");
+            check(p.use_vocal_dip || p.duration_sec <= 24.0,
+                  "vocal clash either dipped or shortened");
+        }
+        {
+            // Vocals on both sides through the whole blend cannot be solved by
+            // sliding; planner must request a vocal-pocket dip.
+            MixAnalysis o = good_analysis(240.0, 128.0, "8B");
+            MixAnalysis i = good_analysis(220.0, 128.0, "8B");
+            o.last_vocal_sec = 239.0;
+            i.first_vocal_sec = 0.0;
+            o.mix_out_sec = 200.0;
+            i.mix_in_sec = 0.0;
+            PlannerInput in = base;
+            in.out = &o;
+            in.in = &i;
+            const TransitionPlan p = plan_transition(in);
+            check(p.mode == TransitionMode::BeatMatch &&
+                      p.vocal_clash_score > 0.45 && p.use_vocal_dip,
+                  "persistent vocal overlap requests vocal dip");
+            const RuntimeMixState mid =
+                runtime_state_at(p, 0.5, 1.0);
+            const RuntimeMixState edge =
+                runtime_state_at(p, 0.0, 1.0);
+            check(mid.vocal_dip && mid.outgoing_gain < 0.80 &&
+                      edge.outgoing_gain > 0.99,
+                  "vocal dip ducks outgoing deck at blend midpoint");
+        }
+        {
+            // Low energy tempo-neutral tracks choose SmoothFilterFade.
+            MixAnalysis o = good_analysis(180.0, 120.0, "8B");
+            MixAnalysis i = good_analysis(180.0, 120.0, "8B");
+            o.energy_curve = {0.2f, 0.3f, 0.2f};
+            i.energy_curve = {0.25f, 0.3f, 0.2f};
+            PlannerInput in = base;
+            in.out = &o;
+            in.in = &i;
+            const TransitionPlan p = plan_transition(in);
+            check(p.mode == TransitionMode::SmoothFilterFade &&
+                      p.duration_sec >= 4.0 && p.duration_sec <= 8.0,
+                  "low-energy tempo-neutral selects SmoothFilterFade 4-8s");
+            check(p.target_speed_ratio == 1.0 && p.use_warm_filter,
+                  "SmoothFilterFade has no stretch and warm filter plan");
+        }
+    }
+
+    // ---- Adaptive profile names, inspector formatters and log ring ----
+    {
+        check(std::string(mode_name(TransitionMode::Gapless)) == "Gapless" &&
+                  std::string(mode_name(TransitionMode::SimpleCrossfade)) == "Crossfade" &&
+                  std::string(mode_name(TransitionMode::TrimCrossfade)) == "SmartTrimFade" &&
+                  std::string(mode_name(TransitionMode::BeatMatch)) == "BeatMatchPhrase" &&
+                  std::string(mode_name(TransitionMode::SmoothFilterFade)) == "SmoothFilterFade",
+              "adaptive profile names exposed");
+        MixAnalysis a = good_analysis(240.0, 128.0, "8B");
+        MixAnalysis b = good_analysis(220.0, 124.0, "9B");
+        a.first_vocal_sec = 12.5;
+        a.last_vocal_sec = 210.25;
+        a.sections.push_back({1.0, 20.0, 0.4f, 0.7f, "intro"});
+        PlannerInput in;
+        in.out = &a;
+        in.in = &b;
+        in.out_duration_sec = 240.0;
+        in.in_duration_sec = 220.0;
+        TransitionPlan plan;
+        plan.mode = TransitionMode::SmoothFilterFade;
+        plan.use_warm_filter = true;
+        const std::string snap = format_mix_snapshot(&a, &b, plan, "Fading");
+        check(snap.find("state=Fading") != std::string::npos &&
+                  snap.find("profile=SmoothFilterFade") != std::string::npos &&
+                  snap.find("sections=1") != std::string::npos &&
+                  snap.find("vocal=12.5") != std::string::npos,
+              "F3 mix snapshot formatter carries state/profile/cues");
+        const std::string missing = format_mix_snapshot(nullptr, &b, plan, "Idle");
+        check(missing.find("A:MISSING") != std::string::npos,
+              "F3 snapshot reports missing sidecar");
+        const std::string checkl = format_planner_checklist(in, plan);
+        check(checkl.find("analysis=PASS") != std::string::npos &&
+                  checkl.find("fallback_is_not_gapless=PASS") != std::string::npos &&
+                  checkl.find("mode=SmoothFilterFade") != std::string::npos,
+              "F3 planner checklist formatter reports gates");
+        for (int i = 0; i < 80; ++i)
+            push_log_line("line-" + std::to_string(i));
+        const std::vector<std::string> ring = recent_log_lines(60);
+        check(ring.size() == 60 && ring.back() == "line-79" &&
+                  ring.front() == "line-20",
+              "F3 diagnostic ring keeps the newest 60 lines");
     }
 
     // ---- Tempo ramp-back and abort/cancel reset ----
@@ -257,6 +358,10 @@ int main()
         a.trim_end_sec = 121.0;
         a.energy_curve = {0.1f, 0.7f, 1.0f, 0.4f};
         a.vocal_density = {0.0f, 0.5f, 0.9f};
+        a.first_vocal_sec = 12.25;
+        a.last_vocal_sec = 101.75;
+        a.sections = {{0.5, 30.0, 0.35f, 0.82f, "intro"},
+                      {30.0, 96.0, 0.78f, 0.45f, "body"}};
         a.mix_out_sec = 96.0;
         a.mix_in_sec = 2.0;
         const std::string path = (dir / "sidecar.json").string();
@@ -283,8 +388,15 @@ int main()
                   near(a.mix_in_sec, b.mix_in_sec) &&
                   a.beat_times.size() == b.beat_times.size() &&
                   a.energy_curve.size() == b.energy_curve.size() &&
-                  a.vocal_density.size() == b.vocal_density.size(),
-              "mix sidecar round-trip preserves fields");
+                  a.vocal_density.size() == b.vocal_density.size() &&
+                  b.analyzer_schema_version == kAnalyzerSchemaVersion &&
+                  near(a.first_vocal_sec, b.first_vocal_sec) &&
+                  near(a.last_vocal_sec, b.last_vocal_sec) &&
+                  b.sections.size() == 2 &&
+                  b.sections[1].label_hint == "body" &&
+                  near(b.sections[1].energy, 0.78, 0.001) &&
+                  near(b.sections[1].novelty, 0.45, 0.001),
+              "mix sidecar round-trip preserves schema v2 fields");
         const std::string k1 = mix_cache_key("fp", kSchemaVersion, "builtin-dsp");
         const std::string k2 = mix_cache_key("fp", kSchemaVersion + 1, "builtin-dsp");
         const std::string k3 = mix_cache_key("fp", kSchemaVersion, "beat-model:123");

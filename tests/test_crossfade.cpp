@@ -97,6 +97,15 @@ int main()
     s.volume_normalization = true;
     check(crossfade::audio_filter(s) == "loudnorm=I=-16:TP=-1.5:LRA=11",
           "filter loudnorm");
+    check(crossfade::audio_filter(s, "treble=g=-4:f=6500") ==
+              "loudnorm=I=-16:TP=-1.5:LRA=11,treble=g=-4:f=6500",
+          "warm filter extra chain appended once");
+    {
+        Settings plain;
+        check(crossfade::audio_filter(plain, "treble=g=-4:f=6500") ==
+                  "treble=g=-4:f=6500",
+              "warm filter works without user filters");
+    }
     s.volume_normalization = false;
 
     // Flat bands are skipped entirely: an enabled-but-flat EQ costs nothing.

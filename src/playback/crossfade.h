@@ -87,5 +87,6 @@ struct Gains
 Gains gains(double progress);
 
 // mpv audio filter chain for normalization, equalizer and echo.
-std::string audio_filter(const Settings &settings);
+std::string audio_filter(const Settings &settings,
+                           const std::string &extra_chain = std::string());
 } // namespace crossfade

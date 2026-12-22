@@ -2324,7 +2324,12 @@ void maybe_start_crossfade()
             ok = g_fade_player->set_pitch_correction(pitch_correction) && ok;
         }
         // Audio filters (normalization + EQ + echo): one chain on both decks.
-        std::string af = crossfade::audio_filter(g_state.settings);
+        // SmoothFilterFade adds a gentle warm treble shelf for its short blend.
+        const bool warm_filter =
+            (g_cf.pending.load() || g_cf.active.load()) && g_cf.automix_active &&
+            g_cf.mix_plan.use_warm_filter;
+        std::string af = crossfade::audio_filter(
+            g_state.settings, warm_filter ? "treble=g=-4:f=6500" : std::string());
         if (scaletempo)
         {
             // Prefer mild scaletempo over scaletempo2 for 0.92x-1.08x BeatMatch.
@@ -2421,8 +2426,17 @@ void maybe_start_crossfade()
                                    .count();
         const double t = std::min(elapsed / cf, 1.0);
         const crossfade::Gains g = crossfade::gains(t);
-        bool ramp_ok = g_fade_player->set_volume(g.incoming * g_cf.user_volume);
-        ramp_ok = g_player->set_volume(g.outgoing * g_cf.user_volume) && ramp_ok;
+        const double user_speed =
+            std::max(0.25, (double)g_state.settings.playback_speed);
+        const automix::RuntimeMixState mix_state =
+            g_cf.automix_active
+                ? automix::runtime_state_at(g_cf.mix_plan, t, user_speed)
+                : automix::reset_runtime_state(user_speed);
+        bool ramp_ok = g_fade_player->set_volume(g.incoming * g_cf.user_volume *
+                                                 mix_state.incoming_gain);
+        ramp_ok = g_player->set_volume(g.outgoing * g_cf.user_volume *
+                                       mix_state.outgoing_gain) &&
+                  ramp_ok;
         ramp_ok = g_fade_player->set_paused(!g_state.playing.load()) && ramp_ok;
         if (!ramp_ok)
         {
@@ -2435,16 +2449,12 @@ void maybe_start_crossfade()
         }
         if (g_cf.automix_active)
         {
-            const double user_speed =
-                std::max(0.25, (double)g_state.settings.playback_speed);
-            const automix::RuntimeMixState st =
-                automix::runtime_state_at(g_cf.mix_plan, t, user_speed);
-            if (std::fabs(st.incoming_speed - g_automix_last_in_speed) > 1e-4)
+            if (std::fabs(mix_state.incoming_speed - g_automix_last_in_speed) > 1e-4)
             {
-                if (!g_fade_player->set_speed(st.incoming_speed))
+                if (!g_fade_player->set_speed(mix_state.incoming_speed))
                     automix_log("fade incoming speed command failed");
                 else
-                    g_automix_last_in_speed = st.incoming_speed;
+                    g_automix_last_in_speed = mix_state.incoming_speed;
             }
             if (std::fabs(user_speed - g_automix_last_out_speed) > 1e-4)
             {
@@ -2611,14 +2621,17 @@ void maybe_start_crossfade()
             s_plan = automix::plan_transition(pin);
             s_have_pick = true;
             {
-                char pbuf[320];
+                char pbuf[420];
                 std::snprintf(pbuf, sizeof(pbuf),
                               "mode=%s reason=\"%s\" out=%.2fs in=%.2fs dur=%.2fs "
-                              "ratio=%.4f bars=%d bass_swap=%d analysis=%s/%s",
+                              "ratio=%.4f bars=%d bass_swap=%d clash=%.2f vocal_dip=%d "
+                              "warm=%d analysis=%s/%s",
                               automix::mode_name(s_plan.mode), s_plan.reason.c_str(),
                               s_plan.out_start_sec, s_plan.in_start_sec,
                               s_plan.duration_sec, s_plan.target_speed_ratio,
                               s_plan.bar_count, s_plan.use_bass_swap ? 1 : 0,
+                              s_plan.vocal_clash_score, s_plan.use_vocal_dip ? 1 : 0,
+                              s_plan.use_warm_filter ? 1 : 0,
                               have_out ? "ok" : (low_power ? "off" : "missing"),
                               have_in ? "ok" : (low_power ? "off" : "missing"));
                 static std::string s_last_plan_log;
@@ -2655,7 +2668,8 @@ void maybe_start_crossfade()
             automix_fallback_reason = plan.reason;
         }
         if (plan.mode == automix::TransitionMode::TrimCrossfade ||
-            plan.mode == automix::TransitionMode::BeatMatch)
+            plan.mode == automix::TransitionMode::BeatMatch ||
+            plan.mode == automix::TransitionMode::SmoothFilterFade)
         {
             // Same post-seek hold as the existing crossfade path.
             static std::uint64_t last_seek_gen = 0;

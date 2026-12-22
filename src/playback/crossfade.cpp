@@ -58,7 +58,7 @@ Gains gains(double progress)
     return g;
 }
 
-std::string audio_filter(const Settings &s)
+std::string audio_filter(const Settings &s, const std::string &extra_chain)
 {
     std::string af;
     auto add_str = [&af](const std::string &filter) {
@@ -155,6 +155,8 @@ std::string audio_filter(const Settings &s)
             append_chain(echo);
         }
     }
+    if (!extra_chain.empty())
+        append_chain(extra_chain.c_str());
     if (!chain.empty())
     {
         if (chain.find(',') == std::string::npos)

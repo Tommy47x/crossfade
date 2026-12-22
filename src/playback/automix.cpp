@@ -4,7 +4,7 @@
 #include "align/align_cache.h"
 #include "align/align_fft.h"
 #include "align/align_onnx.h"
-#include "atomic_file.h"
+#include "align/align_profile.h"
 #include "json_value.h"
 #include "paths.h"
 
@@ -13,7 +13,10 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <cstring>
+#include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -25,6 +28,17 @@
 #ifdef CROSSFADE_ENABLE_ONNX_SYNC
 #include <onnxruntime_cxx_api.h>
 #endif
+#if defined(CROSSFADE_USE_DML) && defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <dml_provider_factory.h>
+#include <windows.h>
+#endif
+#include "atomic_file.h"
 
 namespace automix
 {
@@ -144,41 +158,77 @@ KeyResult estimate_key(const std::vector<float> &samples, double start_sec, doub
         out.camelot = "8B";
         return out;
     }
-    std::array<double, 12> chroma{};
     const int fft_n = 2048;
     const int hop = 1024;
+    const int bins = fft_n / 2 + 1;
+    const size_t frames = (end - start) / (size_t)hop;
     align::FftPlan plan((size_t)fft_n);
     std::vector<align::FftComplex> in((size_t)fft_n), fft_out((size_t)fft_n),
         scratch((size_t)fft_n);
     std::vector<double> window((size_t)fft_n);
     for (int i = 0; i < fft_n; ++i)
         window[(size_t)i] = 0.5 - 0.5 * std::cos(2.0 * kPi * (double)i / (double)(fft_n - 1));
-    const size_t frames = (end - start) / (size_t)hop;
-    const size_t stride = frames > 3000 ? frames / 3000 : 1;
-    for (size_t fi = 0; fi < frames; fi += stride)
+    // Magnitude matrix for harmonic/percussive separation. Temporal median
+    // keeps sustained harmonic partials; subtraction of the per-frame
+    // spectral median rejects broadband drum/transient energy.
+    std::vector<float> mags(frames * (size_t)bins, 0.0f);
+    for (size_t fi = 0; fi < frames; ++fi)
     {
         const size_t base = start + fi * (size_t)hop;
         if (base + (size_t)fft_n > n)
             break;
         for (int i = 0; i < fft_n; ++i)
-            in[(size_t)i] = align::FftComplex((double)samples[base + (size_t)i] *
-                                                  window[(size_t)i],
-                                              0.0);
+            in[(size_t)i] = align::FftComplex(
+                (double)samples[base + (size_t)i] * window[(size_t)i], 0.0);
         plan.transform(in.data(), fft_out.data(), false, scratch);
-        for (int b = 8; b < fft_n / 2; ++b)
+        for (int b = 0; b < bins; ++b)
+            mags[fi * (size_t)bins + (size_t)b] = (float)std::abs(fft_out[(size_t)b]);
+    }
+    std::array<double, 12> chroma{};
+    std::vector<float> frame_vals;
+    frame_vals.reserve(5);
+    for (size_t fi = 0; fi < frames; ++fi)
+    {
+        if (fi * (size_t)hop + start + (size_t)fft_n > n)
+            break;
+        // Estimate broadband percussive floor from a sparse sample of bins.
+        std::vector<float> sample_bins;
+        sample_bins.reserve((size_t)bins / 4);
+        for (int b = 2; b < bins; b += 4)
+            sample_bins.push_back(mags[fi * (size_t)bins + (size_t)b]);
+        std::nth_element(sample_bins.begin(),
+                         sample_bins.begin() + sample_bins.size() / 2,
+                         sample_bins.end());
+        const float perc_floor =
+            sample_bins.empty() ? 0.0f : sample_bins[sample_bins.size() / 2];
+        for (int b = 2; b < bins; ++b)
         {
-            const double freq = (double)b * (double)kSampleRate / (double)fft_n;
-            if (freq < 55.0 || freq > 5000.0)
+            frame_vals.clear();
+            for (int k = -2; k <= 2; ++k)
+            {
+                const long j = (long)fi + k;
+                const long jj = std::max(0L, std::min((long)frames - 1, j));
+                frame_vals.push_back(mags[(size_t)jj * (size_t)bins + (size_t)b]);
+            }
+            std::nth_element(frame_vals.begin(), frame_vals.begin() + 2,
+                             frame_vals.end());
+            const double harmonic =
+                std::max(0.0, (double)frame_vals[2] - 1.6 * (double)perc_floor);
+            if (harmonic <= 1e-9)
                 continue;
-            const double mag2 = std::norm(fft_out[(size_t)b]);
-            if (mag2 <= 1e-9)
+            const double freq = (double)b * (double)kSampleRate / (double)fft_n;
+            if (freq < 65.0 || freq > 1300.0)
                 continue;
             const double midi = 69.0 + 12.0 * std::log2(freq / 440.0);
             const int note = (int)std::lround(midi);
             int pc = note % 12;
             if (pc < 0)
                 pc += 12;
-            chroma[(size_t)pc] += mag2;
+            // C2..C6 weighting: emphasize the mid octaves where harmony is
+            // clearest while keeping bass roots and upper partials present.
+            const double oct = (double)note / 12.0;
+            const double weight = 1.0 / (1.0 + 0.35 * std::fabs(oct - 4.3));
+            chroma[(size_t)pc] += harmonic * harmonic * weight;
         }
     }
     double sum = 0.0;
@@ -429,44 +479,214 @@ struct BeatOnnxResult
     bool ok = false;
     std::vector<double> beats;
     std::vector<double> downbeats;
+    double bpm = 0.0;
+    double confidence = 0.0;
+    std::string provider;
     std::string error;
 };
 
-void peak_pick_beats(const std::vector<float> &logits, int frames, int classes,
-                     int class_index, double frame_sec, int min_frames,
-                     std::vector<double> &out)
+float slaney_hz_to_mel(float hz)
 {
-    out.clear();
-    if (frames <= 0 || classes <= 0 || class_index >= classes)
-        return;
-    std::vector<float> vals((size_t)frames);
-    double mean = 0.0;
-    for (int i = 0; i < frames; ++i)
+    const double f_min = 0.0;
+    const double f_sp = 200.0 / 3.0;
+    double mels = ((double)hz - f_min) / f_sp;
+    const double min_log_hz = 1000.0;
+    const double min_log_mel = (min_log_hz - f_min) / f_sp;
+    const double logstep = std::log(6.4) / 27.0;
+    if (hz >= min_log_hz)
+        mels = min_log_mel + std::log((double)hz / min_log_hz) / logstep;
+    return (float)mels;
+}
+
+double slaney_mel_to_hz(double mel)
+{
+    const double f_min = 0.0;
+    const double f_sp = 200.0 / 3.0;
+    double freqs = f_min + f_sp * mel;
+    const double min_log_hz = 1000.0;
+    const double min_log_mel = (min_log_hz - f_min) / f_sp;
+    const double logstep = std::log(6.4) / 27.0;
+    if (mel >= min_log_mel)
+        freqs = min_log_hz * std::exp(logstep * (mel - min_log_mel));
+    return freqs;
+}
+
+// Beat This! uses 22.05 kHz mono, n_fft=1024, hop=441 (50 fps), Slaney 128
+// mel bands 30..11000 Hz, amplitude spectrum / sqrt(win), log1p(1000*x).
+std::vector<float> beat_mel_spectrogram(const std::vector<float> &audio)
+{
+    constexpr int sr = 22050;
+    constexpr int n_fft = 1024;
+    constexpr int hop = 441;
+    constexpr int n_mels = 128;
+    constexpr double amin = 1e-10;
+    constexpr double log_mul = 1000.0;
+    const double mel_min = slaney_hz_to_mel(30.0f);
+    const double mel_max = slaney_hz_to_mel(11000.0f);
+    std::vector<double> hz_points((size_t)n_mels + 2);
+    for (int i = 0; i < n_mels + 2; ++i)
+        hz_points[(size_t)i] =
+            slaney_mel_to_hz(mel_min + (mel_max - mel_min) * (double)i / (double)(n_mels + 1));
+    std::vector<double> filter((size_t)(n_fft / 2 + 1) * (size_t)n_mels, 0.0);
+    for (int k = 0; k <= n_fft / 2; ++k)
     {
-        vals[(size_t)i] = logits[(size_t)i * (size_t)classes + (size_t)class_index];
-        mean += vals[(size_t)i];
+        const double hz = (double)k * (double)sr / (double)n_fft;
+        for (int m = 0; m < n_mels; ++m)
+        {
+            const double left = hz_points[(size_t)m];
+            const double center = hz_points[(size_t)m + 1];
+            const double right = hz_points[(size_t)m + 2];
+            const double up = center > left ? (hz - left) / (center - left) : 0.0;
+            const double down = right > center ? (right - hz) / (right - center) : 0.0;
+            filter[(size_t)k * (size_t)n_mels + (size_t)m] =
+                std::max(0.0, std::min(up, down));
+        }
     }
-    mean /= (double)std::max(1, frames);
-    double var = 0.0;
-    for (float v : vals)
-        var += ((double)v - mean) * ((double)v - mean);
-    const double sd = std::sqrt(var / (double)std::max(1, frames));
-    const double thresh = mean + 0.35 * sd;
-    int last = -1000000;
-    for (int i = 1; i + 1 < frames; ++i)
+    const int pad = n_fft / 2;
+    const int n_in = (int)audio.size();
+    if (n_in <= 0)
+        return {};
+    std::vector<float> padded;
+    padded.reserve((size_t)n_in + (size_t)(2 * pad));
+    for (int i = pad; i >= 1; --i)
     {
-        const float v = vals[(size_t)i];
-        if (v < thresh || v < vals[(size_t)(i - 1)] || v < vals[(size_t)(i + 1)])
-            continue;
-        if (i - last < min_frames)
-            continue;
-        last = i;
-        out.push_back((double)i * frame_sec);
+        const int idx = std::min(n_in - 1, i);
+        padded.push_back(audio[(size_t)idx]);
     }
+    padded.insert(padded.end(), audio.begin(), audio.end());
+    for (int i = 1; i <= pad; ++i)
+    {
+        const int idx = std::max(0, n_in - 1 - i);
+        padded.push_back(audio[(size_t)idx]);
+    }
+    const int num_frames = ((int)padded.size() - n_fft) / hop + 1;
+    if (num_frames <= 0)
+        return {};
+    std::vector<float> window((size_t)n_fft);
+    for (int i = 0; i < n_fft; ++i)
+        window[(size_t)i] =
+            (float)(0.5 * (1.0 - std::cos(2.0 * kPi * (double)i / (double)n_fft)));
+    align::FftPlan plan((size_t)n_fft);
+    std::vector<align::FftComplex> in((size_t)n_fft), out((size_t)n_fft),
+        scratch((size_t)n_fft);
+    std::vector<double> amp((size_t)(n_fft / 2 + 1));
+    std::vector<float> result((size_t)num_frames * (size_t)n_mels, 0.0f);
+    const double norm = std::sqrt((double)n_fft);
+    for (int f = 0; f < num_frames; ++f)
+    {
+        const int base = f * hop;
+        for (int i = 0; i < n_fft; ++i)
+            in[(size_t)i] = align::FftComplex(
+                (double)padded[(size_t)(base + i)] * window[(size_t)i], 0.0);
+        plan.transform(in.data(), out.data(), false, scratch);
+        for (int k = 0; k <= n_fft / 2; ++k)
+            amp[(size_t)k] = std::abs(out[(size_t)k]) / norm;
+        for (int m = 0; m < n_mels; ++m)
+        {
+            double energy = 0.0;
+            for (int k = 0; k <= n_fft / 2; ++k)
+                energy += amp[(size_t)k] *
+                          filter[(size_t)k * (size_t)n_mels + (size_t)m];
+            result[(size_t)f * (size_t)n_mels + (size_t)m] =
+                (float)std::log1p(log_mul * std::max(energy, amin));
+        }
+    }
+    return result;
+}
+
+void postprocess_beat_logits(const std::vector<float> &beat_logits,
+                             const std::vector<float> &downbeat_logits, int nframes,
+                             double fps, std::vector<double> &beats,
+                             std::vector<double> &downbeats)
+{
+    auto pick = [&](const std::vector<float> &logits) {
+        std::vector<int> peaks;
+        if ((int)logits.size() < nframes)
+            return peaks;
+        for (int i = 0; i < nframes; ++i)
+        {
+            const float v = logits[(size_t)i];
+            if (v <= 0.0f)
+                continue;
+            bool is_max = true;
+            for (int k = -3; k <= 3; ++k)
+            {
+                const int j = i + k;
+                if (j < 0 || j >= nframes)
+                    continue;
+                if (logits[(size_t)j] > v)
+                {
+                    is_max = false;
+                    break;
+                }
+            }
+            if (!is_max)
+                continue;
+            if (!peaks.empty() && i - peaks.back() <= 1)
+                continue;
+            peaks.push_back(i);
+        }
+        return peaks;
+    };
+    std::vector<int> bf = pick(beat_logits);
+    std::vector<int> df = pick(downbeat_logits);
+    // Deduplicate within width 1 using the reference mean-cluster rule.
+    auto dedupe = [](std::vector<int> p) {
+        std::vector<int> out;
+        if (p.empty())
+            return out;
+        double cur = p[0];
+        int c = 1;
+        for (size_t i = 1; i < p.size(); ++i)
+        {
+            if ((double)p[i] - cur <= 1.0)
+            {
+                ++c;
+                cur += ((double)p[i] - cur) / c;
+            }
+            else
+            {
+                out.push_back((int)std::lround(cur));
+                cur = p[i];
+                c = 1;
+            }
+        }
+        out.push_back((int)std::lround(cur));
+        return out;
+    };
+    bf = dedupe(bf);
+    df = dedupe(df);
+    for (int f : bf)
+        beats.push_back((double)f / fps);
+    std::vector<double> down;
+    for (int f : df)
+        down.push_back((double)f / fps);
+    // Move each downbeat to the nearest beat and deduplicate.
+    if (!beats.empty())
+    {
+        for (double &d : down)
+        {
+            double best = d, best_diff = 1e9;
+            for (double b : beats)
+            {
+                const double diff = std::fabs(b - d);
+                if (diff < best_diff)
+                {
+                    best_diff = diff;
+                    best = b;
+                }
+            }
+            d = best;
+        }
+        std::sort(down.begin(), down.end());
+        down.erase(std::unique(down.begin(), down.end()), down.end());
+    }
+    downbeats = std::move(down);
 }
 
 BeatOnnxResult run_beat_this_onnx(const std::string &model_path,
-                                  const std::vector<float> &samples_16k)
+                                  const std::vector<float> &samples_16k,
+                                  const AnalyzeOptions &options)
 {
     BeatOnnxResult res;
     if (model_path.empty())
@@ -476,77 +696,103 @@ BeatOnnxResult run_beat_this_onnx(const std::string &model_path,
     }
     try
     {
-        // Upsample 16k -> 22.05k linear.
+        const double sr_in = (double)kSampleRate;
         const double sr_out = 22050.0;
-        const size_t out_n = (size_t)std::llround((double)samples_16k.size() * sr_out / 16000.0);
+        const size_t out_n =
+            (size_t)std::llround((double)samples_16k.size() * sr_out / sr_in);
         std::vector<float> audio(out_n, 0.0f);
-        const double step = 16000.0 / sr_out;
+        const double step = sr_in / sr_out;
         for (size_t i = 0; i < out_n; ++i)
         {
             const double src = (double)i * step;
             const size_t i0 = (size_t)src;
             const double fr = src - (double)i0;
             if (i0 + 1 < samples_16k.size())
-                audio[i] = (float)((1.0 - fr) * samples_16k[i0] + fr * samples_16k[i0 + 1]);
+                audio[i] = (float)((1.0 - fr) * samples_16k[i0] +
+                                   fr * samples_16k[i0 + 1]);
             else if (i0 < samples_16k.size())
                 audio[i] = samples_16k[i0];
         }
-        const int fft_n = 2048;
-        const int hop = 441; // 20 ms at 22050 = 50 fps
-        const int mel_bins = 128;
-        const int frames = std::max(1, (int)((out_n + (size_t)hop - 1) / (size_t)hop));
-        align::FftPlan plan((size_t)fft_n);
-        std::vector<align::FftComplex> in((size_t)fft_n), fft_out((size_t)fft_n),
-            scratch((size_t)fft_n);
-        std::vector<double> window((size_t)fft_n);
-        for (int i = 0; i < fft_n; ++i)
-            window[(size_t)i] = 0.5 - 0.5 * std::cos(2.0 * kPi * (double)i / (double)(fft_n - 1));
-        // Simple mel filterbank 20..11025 Hz.
-        auto hz_to_mel = [](double hz) { return 2595.0 * std::log10(1.0 + hz / 700.0); };
-        auto mel_to_hz = [](double mel) { return 700.0 * (std::pow(10.0, mel / 2595.0) - 1.0); };
-        const double mel_lo = hz_to_mel(20.0), mel_hi = hz_to_mel(11025.0);
-        std::vector<int> bin_lo((size_t)mel_bins), bin_hi((size_t)mel_bins);
-        for (int m = 0; m < mel_bins; ++m)
+        int nframes = (int)(audio.size() / 441) + 1;
+        const int n_mels = 128;
+        std::vector<float> logmel = beat_mel_spectrogram(audio);
+        if ((int)(logmel.size() / (size_t)n_mels) != nframes)
+            nframes = (int)(logmel.size() / (size_t)n_mels);
+        if (nframes <= 0)
         {
-            const double f0 = mel_to_hz(mel_lo + (mel_hi - mel_lo) * (double)m / (double)mel_bins);
-            const double f1 = mel_to_hz(mel_lo + (mel_hi - mel_lo) * (double)(m + 1) / (double)mel_bins);
-            bin_lo[(size_t)m] = std::max(0, (int)std::floor(f0 * (double)fft_n / sr_out));
-            bin_hi[(size_t)m] = std::min(fft_n / 2,
-                std::max(bin_lo[(size_t)m] + 1,
-                         (int)std::ceil(f1 * (double)fft_n / sr_out)));
+            res.error = "Beat spectrogram is empty";
+            return res;
         }
-        std::vector<float> logmel((size_t)frames * (size_t)mel_bins, -8.0f);
-        for (int f = 0; f < frames; ++f)
-        {
-            const int base = f * hop;
-            for (int i = 0; i < fft_n; ++i)
-            {
-                const int idx = base + i;
-                const double s = idx < (int)audio.size() ? (double)audio[(size_t)idx] : 0.0;
-                in[(size_t)i] = align::FftComplex(s * window[(size_t)i], 0.0);
-            }
-            plan.transform(in.data(), fft_out.data(), false, scratch);
-            for (int m = 0; m < mel_bins; ++m)
-            {
-                double e = 0.0;
-                for (int b = bin_lo[(size_t)m]; b < bin_hi[(size_t)m]; ++b)
-                    e += std::norm(fft_out[(size_t)b]);
-                logmel[(size_t)f * (size_t)mel_bins + (size_t)m] =
-                    (float)std::log(std::max(1e-8, e));
-            }
-        }
-
         Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "crossfade-automix-beat");
         Ort::SessionOptions opts;
-        opts.SetIntraOpNumThreads(1);
+        const int threads = options.threads > 0 ? options.threads : align::default_align_threads();
+        opts.SetIntraOpNumThreads(std::min(threads, 8));
         opts.SetInterOpNumThreads(1);
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        std::string ep = options.ep;
+        for (char &c : ep)
+            c = (char)std::tolower((unsigned char)c);
+        const bool want_dml = ep.empty() || ep == "auto" || ep == "dml";
+        bool used_dml = false;
+        const bool strict = options.require_gpu || align::require_gpu();
+#if defined(CROSSFADE_USE_DML) && defined(_WIN32)
+        if (want_dml)
+        {
+            opts.DisableMemPattern();
+            opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+            OrtStatus *st = OrtSessionOptionsAppendExecutionProvider_DML(
+                opts, std::max(0, options.device_id));
+            if (st)
+            {
+                const char *msg = Ort::GetApi().GetErrorMessage(st);
+                res.error = msg ? msg : "DirectML execution provider unavailable";
+                Ort::GetApi().ReleaseStatus(st);
+                if (strict)
+                    return res;
+                res.error.clear();
+                std::fprintf(stderr, "[AutoMix] Beat This! DirectML unavailable (%s); "
+                                     "falling back to CPU\n",
+                             msg ? msg : "unknown");
+            }
+            else
+            {
+                used_dml = true;
+                // Beat This! is exported with a dynamic time axis named "time".
+                try
+                {
+                    opts.AddFreeDimensionOverrideByName("time", 1500);
+                }
+                catch (const std::exception &e)
+                {
+                    std::fprintf(stderr, "[AutoMix] Beat This! fixed-shape override: %s\n",
+                                 e.what());
+                }
+            }
+        }
+#else
+        if (want_dml && strict)
+        {
+            res.error = "DirectML is not compiled in this build (--require-gpu)";
+            return res;
+        }
+#endif
+        if (want_dml && strict && !used_dml)
+        {
+            if (res.error.empty())
+                res.error = "Beat This! GPU session unavailable (--require-gpu)";
+            return res;
+        }
+        if (want_dml && !used_dml)
+            std::fprintf(stderr, "[AutoMix] Beat This! using CPU execution provider\n");
+        const auto st0 = std::chrono::steady_clock::now();
 #ifdef _WIN32
-        std::wstring wpath = std::filesystem::u8path(model_path).wstring();
+        const std::wstring wpath = std::filesystem::u8path(model_path).wstring();
         Ort::Session session(env, wpath.c_str(), opts);
 #else
         Ort::Session session(env, model_path.c_str(), opts);
 #endif
+        const double load_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - st0).count();
         Ort::AllocatorWithDefaultOptions alloc;
         std::vector<std::string> in_names, out_names;
         for (size_t i = 0; i < session.GetInputCount(); ++i)
@@ -559,110 +805,102 @@ BeatOnnxResult run_beat_this_onnx(const std::string &model_path,
             auto name = session.GetOutputNameAllocated(i, alloc);
             out_names.emplace_back(name.get());
         }
-        if (in_names.empty() || out_names.empty())
+        if (in_names.empty() || out_names.size() < 2)
         {
-            res.error = "Beat model has no inputs/outputs";
+            res.error = "Beat model must have one input and beat/downbeat outputs";
             return res;
         }
-        auto type_info = session.GetInputTypeInfo(0);
-        auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
-        const auto shape = tensor_info.GetShape();
-        bool channel_first = shape.size() >= 3 && shape[1] == mel_bins;
-        const std::array<int64_t, 3> sh_tf = {1, (int64_t)frames, (int64_t)mel_bins};
-        const std::array<int64_t, 3> sh_cf = {1, (int64_t)mel_bins, (int64_t)frames};
-        std::vector<float> input_buf;
-        if (channel_first)
-        {
-            input_buf.assign((size_t)frames * (size_t)mel_bins, 0.0f);
-            for (int f = 0; f < frames; ++f)
-                for (int m = 0; m < mel_bins; ++m)
-                    input_buf[(size_t)m * (size_t)frames + (size_t)f] =
-                        logmel[(size_t)f * (size_t)mel_bins + (size_t)m];
-        }
-        else
-            input_buf = logmel;
+        res.provider = used_dml ? "DirectML" : "CPU";
+        std::fprintf(stderr, "[AutoMix] Beat This! model loaded provider=%s time=%.3fs\n",
+                     res.provider.c_str(), load_sec);
+        const int chunk_size = 1500;
+        const int border = 6;
+        const int step_frames = chunk_size - 2 * border;
+        std::vector<int> starts;
+        for (int start = -border; start < nframes - border; start += step_frames)
+            starts.push_back(start);
+        if (nframes > step_frames)
+            starts.back() = nframes - (chunk_size - border);
+        std::vector<float> beat_full((size_t)nframes, -1000.0f);
+        std::vector<float> down_full((size_t)nframes, -1000.0f);
+        std::vector<std::vector<float>> beat_chunks, down_chunks;
+        beat_chunks.reserve(starts.size());
+        down_chunks.reserve(starts.size());
+        std::vector<float> input((size_t)chunk_size * (size_t)n_mels, 0.0f);
         std::vector<const char *> in_ptrs, out_ptrs;
-        for (const std::string &s : in_names)
+        for (const auto &s : in_names)
             in_ptrs.push_back(s.c_str());
-        for (const std::string &s : out_names)
+        for (const auto &s : out_names)
             out_ptrs.push_back(s.c_str());
-        Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        std::vector<Ort::Value> inputs;
-        inputs.push_back(Ort::Value::CreateTensor<float>(
-            mem, input_buf.data(), input_buf.size(),
-            (channel_first ? sh_cf : sh_tf).data(), 3));
-        std::vector<Ort::Value> outputs = session.Run(
-            Ort::RunOptions{nullptr}, in_ptrs.data(), inputs.data(), inputs.size(),
-            out_ptrs.data(), std::min<size_t>(out_names.size(), 2));
-        if (outputs.empty() || !outputs[0].IsTensor())
+        Ort::MemoryInfo mem =
+            Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        const std::array<int64_t, 3> shape = {1, (int64_t)chunk_size, (int64_t)n_mels};
+        const auto run0 = std::chrono::steady_clock::now();
+        double infer_sec = 0.0;
+        for (int start : starts)
         {
-            res.error = "Beat model returned no tensor";
-            return res;
+            std::fill(input.begin(), input.end(), 0.0f);
+            const int actual_start = std::max(0, start);
+            const int actual_end = std::min(start + chunk_size, nframes);
+            const int left_pad = std::max(0, -start);
+            for (int f = actual_start; f < actual_end; ++f)
+            {
+                const int dst = left_pad + (f - actual_start);
+                if (dst < 0 || dst >= chunk_size)
+                    continue;
+                std::memcpy(&input[(size_t)dst * (size_t)n_mels],
+                            &logmel[(size_t)f * (size_t)n_mels],
+                            (size_t)n_mels * sizeof(float));
+            }
+            std::vector<Ort::Value> inputs;
+            inputs.push_back(Ort::Value::CreateTensor<float>(
+                mem, input.data(), input.size(), shape.data(), shape.size()));
+            const auto ti0 = std::chrono::steady_clock::now();
+            std::vector<Ort::Value> outputs = session.Run(
+                Ort::RunOptions{nullptr}, in_ptrs.data(), inputs.data(), inputs.size(),
+                out_ptrs.data(), out_ptrs.size());
+            infer_sec +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - ti0)
+                    .count();
+            if (outputs.size() < 2 || !outputs[0].IsTensor() || !outputs[1].IsTensor())
+            {
+                res.error = "Beat model returned missing outputs";
+                return res;
+            }
+            auto read = [&](const Ort::Value &v, std::vector<float> &out) {
+                auto info = v.GetTensorTypeAndShapeInfo();
+                const size_t total = info.GetElementCount();
+                out.resize(total);
+                const float *ptr = v.GetTensorData<float>();
+                std::memcpy(out.data(), ptr, total * sizeof(float));
+            };
+            std::vector<float> b, d;
+            read(outputs[0], b);
+            read(outputs[1], d);
+            if ((int)b.size() < chunk_size)
+                b.resize((size_t)chunk_size, -1000.0f);
+            if ((int)d.size() < chunk_size)
+                d.resize((size_t)chunk_size, -1000.0f);
+            beat_chunks.push_back(std::move(b));
+            down_chunks.push_back(std::move(d));
         }
-        auto read_logits = [&](size_t oi, int &out_frames, int &out_classes,
-                               std::vector<float> &out_vals) -> bool {
-            if (oi >= outputs.size() || !outputs[oi].IsTensor())
-                return false;
-            auto info = outputs[oi].GetTensorTypeAndShapeInfo();
-            const auto os = info.GetShape();
-            const size_t total = info.GetElementCount();
-            const float *data = outputs[oi].GetTensorData<float>();
-            out_vals.assign(data, data + total);
-            if (os.size() == 3)
-            {
-                out_frames = (int)os[1];
-                out_classes = (int)os[2];
-            }
-            else if (os.size() == 2)
-            {
-                if ((int)os[0] == frames)
-                {
-                    out_frames = (int)os[0];
-                    out_classes = (int)os[1];
-                }
-                else
-                {
-                    out_classes = (int)os[0];
-                    out_frames = (int)os[1];
-                    // transpose class-first to frame-first
-                    std::vector<float> tr((size_t)out_frames * (size_t)out_classes);
-                    for (int c = 0; c < out_classes; ++c)
-                        for (int f = 0; f < out_frames; ++f)
-                            tr[(size_t)f * (size_t)out_classes + (size_t)c] =
-                                data[(size_t)c * (size_t)out_frames + (size_t)f];
-                    out_vals = std::move(tr);
-                }
-            }
-            else
-            {
-                out_frames = (int)total;
-                out_classes = 1;
-            }
-            return out_frames > 0 && out_classes > 0;
-        };
-        int bf = 0, bc = 0;
-        std::vector<float> beat_logits;
-        if (!read_logits(0, bf, bc, beat_logits))
+        for (int ci = (int)starts.size() - 1; ci >= 0; --ci)
         {
-            res.error = "Beat model output shape is invalid";
-            return res;
+            const int start = starts[(size_t)ci];
+            const auto &b = beat_chunks[(size_t)ci];
+            const auto &d = down_chunks[(size_t)ci];
+            for (int j = border; j < chunk_size - border; ++j)
+            {
+                const int target = start + j;
+                if (target < 0 || target >= nframes)
+                    continue;
+                beat_full[(size_t)target] = b[(size_t)j];
+                down_full[(size_t)target] = d[(size_t)j];
+            }
         }
-        const bool got_downbeat = outputs.size() >= 2 &&
-                                  read_logits(1, bf, bc, beat_logits) &&
-                                  outputs.size() >= 2;
-        // First output is beat logits (and optionally two classes).
-        int bf0 = 0, bc0 = 0;
-        std::vector<float> bvals;
-        read_logits(0, bf0, bc0, bvals);
-        peak_pick_beats(bvals, bf0, bc0, bc0 >= 2 ? 1 : 0, 0.02, 8, res.beats);
-        if (outputs.size() >= 2)
-        {
-            int df = 0, dc = 0;
-            std::vector<float> dvals;
-            if (read_logits(1, df, dc, dvals))
-                peak_pick_beats(dvals, df, dc, dc >= 2 ? 1 : 0, 0.02, 20,
+        const double fps = 22050.0 / 441.0;
+        postprocess_beat_logits(beat_full, down_full, nframes, fps, res.beats,
                                 res.downbeats);
-        }
         if (res.beats.empty())
         {
             res.error = "Beat model produced no beats";
@@ -671,6 +909,39 @@ BeatOnnxResult run_beat_this_onnx(const std::string &model_path,
         if (res.downbeats.empty())
             for (size_t i = 0; i < res.beats.size(); i += 4)
                 res.downbeats.push_back(res.beats[i]);
+        std::vector<double> diffs;
+        for (size_t i = 1; i < res.beats.size(); ++i)
+        {
+            const double d = res.beats[i] - res.beats[i - 1];
+            if (d > 0.15 && d < 2.0)
+                diffs.push_back(d);
+        }
+        if (!diffs.empty())
+        {
+            std::sort(diffs.begin(), diffs.end());
+            const double med = diffs[diffs.size() / 2];
+            if (med > 0.05)
+                res.bpm = 60.0 / med;
+            double sum = 0.0;
+            for (double d : diffs)
+                sum += d;
+            const double mean = sum / (double)diffs.size();
+            double var = 0.0;
+            for (double d : diffs)
+                var += (d - mean) * (d - mean);
+            const double cv = std::sqrt(var / (double)diffs.size()) / std::max(1e-6, mean);
+            res.confidence = clampd(1.0 - cv * 2.5, 0.35, 1.0);
+        }
+        const double total_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - run0)
+                .count();
+        std::fprintf(stderr,
+                     "[AutoMix] Beat This! chunks=%zu provider=%s load=%.3fs infer=%.3fs "
+                     "total=%.3fs beats=%zu downbeats=%zu bpm=%.2f\n",
+                     starts.size(), res.provider.c_str(), load_sec, infer_sec, total_sec,
+                     res.beats.size(), res.downbeats.size(), res.bpm);
+        align::profile_add("beat_this_load", load_sec);
+        align::profile_add("beat_this_infer", infer_sec);
         res.ok = true;
     }
     catch (const std::exception &e)
@@ -681,33 +952,321 @@ BeatOnnxResult run_beat_this_onnx(const std::string &model_path,
 }
 #endif
 
+void fill_vocal_bounds(MixAnalysis &a)
+{
+    if (!a.vocal_density.empty())
+    {
+        const size_t n = a.vocal_density.size();
+        double first = -1.0, last = -1.0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (a.vocal_density[i] >= 0.12f)
+            {
+                if (first < 0.0)
+                    first = (double)i;
+                last = (double)i + 1.0;
+            }
+        }
+        if (first >= 0.0)
+        {
+            a.first_vocal_sec = std::max(0.0, first);
+            a.last_vocal_sec = std::min(a.duration_sec, last);
+        }
+        else
+        {
+            a.first_vocal_sec = -1.0;
+            a.last_vocal_sec = -1.0;
+        }
+    }
+}
+
+void compute_sections(MixAnalysis &a, const std::vector<float> &samples)
+{
+    a.sections.clear();
+    const double dur = a.duration_sec;
+    if (dur < 8.0 || samples.empty())
+        return;
+    const int frames = std::max(4, (int)std::ceil(dur / 0.5));
+    const int dim = 15;
+    std::vector<float> feat((size_t)frames * (size_t)dim, 0.0f);
+    (void)samples;
+    const int fft_n = 2048;
+    align::FftPlan plan((size_t)fft_n);
+    std::vector<align::FftComplex> in((size_t)fft_n), out((size_t)fft_n),
+        scratch((size_t)fft_n);
+    std::vector<double> window((size_t)fft_n);
+    for (int i = 0; i < fft_n; ++i)
+        window[(size_t)i] =
+            0.5 - 0.5 * std::cos(2.0 * kPi * (double)i / (double)(fft_n - 1));
+    for (int f = 0; f < frames; ++f)
+    {
+        std::array<double, 12> chroma{};
+        double mag_sum = 0.0, centroid = 0.0, flux = 0.0;
+        const double t0 = (double)f * 0.5;
+        for (int sub = 0; sub < 2; ++sub)
+        {
+            const size_t base =
+                (size_t)std::max(0.0, (t0 + (double)sub * 0.25) * (double)kSampleRate);
+            if (base + (size_t)fft_n > samples.size())
+                continue;
+            for (int i = 0; i < fft_n; ++i)
+                in[(size_t)i] = align::FftComplex(
+                    (double)samples[base + (size_t)i] * window[(size_t)i], 0.0);
+            plan.transform(in.data(), out.data(), false, scratch);
+            for (int b = 2; b < fft_n / 2; ++b)
+            {
+                const double freq = (double)b * (double)kSampleRate / (double)fft_n;
+                const double mag2 = std::norm(out[(size_t)b]);
+                const double mag = std::sqrt(mag2);
+                mag_sum += mag;
+                centroid += mag * freq;
+                flux += std::fabs(mag - ((size_t)b < 16 ? 0.0 : 0.0));
+                if (freq >= 65.0 && freq <= 2100.0 && mag2 > 1e-10)
+                {
+                    const double midi = 69.0 + 12.0 * std::log2(freq / 440.0);
+                    int pc = (int)std::lround(midi) % 12;
+                    if (pc < 0)
+                        pc += 12;
+                    chroma[(size_t)pc] += mag2;
+                }
+            }
+        }
+        double csum = 0.0;
+        for (double v : chroma)
+            csum += v;
+        if (csum > 1e-12)
+            for (int k = 0; k < 12; ++k)
+                feat[(size_t)f * (size_t)dim + (size_t)k] = (float)(chroma[(size_t)k] / csum);
+        const float energy =
+            f < (int)a.energy_curve.size() ? a.energy_curve[(size_t)f] : 0.0f;
+        const float vocal =
+            !a.vocal_density.empty()
+                ? a.vocal_density[(size_t)std::min((int)a.vocal_density.size() - 1,
+                                                    (int)(t0))]
+                : 0.0f;
+        feat[(size_t)f * (size_t)dim + 12] = energy;
+        feat[(size_t)f * (size_t)dim + 13] = vocal;
+        feat[(size_t)f * (size_t)dim + 14] =
+            mag_sum > 1e-12f ? (float)(centroid / (mag_sum * 11025.0)) : 0.0f;
+    }
+    // Normalize non-chroma features across time.
+    for (int d = 12; d < dim; ++d)
+    {
+        double mean = 0.0, var = 0.0;
+        for (int f = 0; f < frames; ++f)
+            mean += feat[(size_t)f * (size_t)dim + (size_t)d];
+        mean /= (double)frames;
+        for (int f = 0; f < frames; ++f)
+        {
+            const double v = feat[(size_t)f * (size_t)dim + (size_t)d] - mean;
+            var += v * v;
+        }
+        const double sd = std::sqrt(var / (double)frames);
+        for (int f = 0; f < frames; ++f)
+        {
+            const double v = (double)feat[(size_t)f * (size_t)dim + (size_t)d] - mean;
+            // Constant features carry no boundary information; zero them
+            // instead of amplifying floating-point/quantisation noise.
+            feat[(size_t)f * (size_t)dim + (size_t)d] =
+                sd > 1e-3 * std::max(1.0, std::fabs(mean))
+                    ? (float)(v / sd)
+                    : 0.0f;
+        }
+    }
+    // Unit-normalised frame features so cosine similarity is a plain dot
+    // product during the checkerboard novelty scan.
+    std::vector<double> normfeat((size_t)frames * (size_t)dim, 0.0);
+    for (int f = 0; f < frames; ++f)
+    {
+        double ss = 0.0;
+        for (int d = 0; d < dim; ++d)
+        {
+            const double v = feat[(size_t)f * (size_t)dim + (size_t)d];
+            ss += v * v;
+        }
+        const double inv = 1.0 / (std::sqrt(ss) + 1e-9);
+        for (int d = 0; d < dim; ++d)
+            normfeat[(size_t)f * (size_t)dim + (size_t)d] =
+                feat[(size_t)f * (size_t)dim + (size_t)d] * inv;
+    }
+    const int G = 8;
+    std::vector<double> novelty((size_t)frames, 0.0);
+    double max_nov = 0.0;
+    // Foote checkerboard kernel: positive inside the same half-window,
+    // negative across the boundary, Gaussian weighted. Its response peaks
+    // where the texture/harmony changes (verse->chorus, drop, breakdown).
+    for (int i = G; i < frames - G; ++i)
+    {
+        double val = 0.0;
+        double wsum = 0.0;
+        for (int u = -G; u <= G; ++u)
+        {
+            if (u == 0)
+                continue;
+            for (int v = -G; v <= G; ++v)
+            {
+                if (v == 0)
+                    continue;
+                const double w =
+                    std::exp(-(double)(u * u + v * v) / (2.0 * 16.0));
+                const double sign = ((u < 0) == (v < 0)) ? 1.0 : -1.0;
+                const double *a = &normfeat[(size_t)(i + u) * (size_t)dim];
+                const double *b = &normfeat[(size_t)(i + v) * (size_t)dim];
+                double dot = 0.0;
+                for (int d = 0; d < dim; ++d)
+                    dot += a[d] * b[d];
+                val += sign * w * dot;
+                wsum += w;
+            }
+        }
+        novelty[(size_t)i] = std::max(0.0, val / std::max(1e-9, wsum));
+        max_nov = std::max(max_nov, novelty[(size_t)i]);
+    }
+    double mean = 0.0, var = 0.0;
+    for (double v : novelty)
+        mean += v;
+    mean /= (double)frames;
+    for (double v : novelty)
+        var += (v - mean) * (v - mean);
+    const double sd = std::sqrt(var / (double)frames);
+    std::vector<double> bounds;
+    bounds.push_back(a.trim_start_sec > 0.0 ? a.trim_start_sec : 0.0);
+    double last_b = bounds.front();
+    for (int i = G; i < frames - G; ++i)
+    {
+        const double t = (double)i * 0.5;
+        if (t < a.trim_start_sec + 2.0 || t > a.trim_end_sec - 2.0)
+            continue;
+        const double thr =
+            std::max(mean + 0.55 * sd, std::max(0.15 * max_nov, 0.02));
+        if (max_nov < 0.02 || novelty[(size_t)i] < thr)
+            continue;
+        if (novelty[(size_t)i] < novelty[(size_t)(i - 1)] ||
+            novelty[(size_t)i] < novelty[(size_t)(i + 1)])
+            continue;
+        if (t - last_b < 8.0)
+            continue;
+        double snapped = t;
+        if (!a.downbeat_times.empty())
+        {
+            double best_d = 1e9;
+            for (double db : a.downbeat_times)
+            {
+                if (db < a.trim_start_sec || db > a.trim_end_sec)
+                    continue;
+                const double d = std::fabs(db - t);
+                if (d < best_d && d <= 1.6)
+                {
+                    best_d = d;
+                    snapped = db;
+                }
+            }
+        }
+        if (snapped > last_b + 4.0 && snapped < a.trim_end_sec - 2.0)
+        {
+            bounds.push_back(snapped);
+            last_b = snapped;
+        }
+    }
+    if (bounds.size() > 1 && a.trim_end_sec - bounds.back() < 4.0)
+        bounds.pop_back();
+    bounds.push_back(a.trim_end_sec > 0.0 ? a.trim_end_sec : dur);
+    for (size_t i = 0; i + 1 < bounds.size(); ++i)
+    {
+        MixSection sec;
+        sec.start_sec = bounds[i];
+        sec.end_sec = bounds[i + 1];
+        if (sec.end_sec <= sec.start_sec)
+            continue;
+        const int f0 = std::clamp((int)(sec.start_sec / 0.5), 0, frames - 1);
+        const int f1 = std::clamp((int)(sec.end_sec / 0.5), f0 + 1, frames);
+        double e = 0.0, vsum = 0.0;
+        double nov = 0.0;
+        for (int f = f0; f < f1; ++f)
+        {
+            e += f < (int)a.energy_curve.size() ? a.energy_curve[(size_t)f] : 0.0;
+            if (!a.vocal_density.empty())
+                vsum += a.vocal_density[(size_t)std::min(
+                    (int)a.vocal_density.size() - 1, f * 2)];
+            nov = std::max(nov, novelty[(size_t)std::clamp(f, 0, frames - 1)]);
+        }
+        sec.energy = (float)(e / (double)std::max(1, f1 - f0));
+        sec.novelty = max_nov > 1e-9 ? (float)(nov / max_nov) : 0.0f;
+        if (i == 0)
+            sec.label_hint = "intro";
+        else if (i + 2 == bounds.size())
+            sec.label_hint = "outro";
+        else if (sec.energy < 0.45f)
+            sec.label_hint = "breakdown";
+        else
+            sec.label_hint = "body";
+        a.sections.push_back(std::move(sec));
+    }
+}
+
 void compute_mix_cues(MixAnalysis &a, const std::vector<float> &samples)
 {
+    (void)samples;
     const double dur = a.duration_sec;
-    a.mix_in_sec = a.trim_start_sec;
-    if (!a.downbeat_times.empty())
-    {
-        for (double t : a.downbeat_times)
-            if (t >= a.trim_start_sec - 0.05)
+    const double in_floor = a.trim_start_sec;
+    const double in_ceiling = std::max(in_floor, a.trim_end_sec);
+    auto nearest_bar = [&](double target, double lo, double hi) -> double {
+        double best = clampd(target, lo, hi);
+        double best_d = 1e9;
+        const auto &grid = !a.downbeat_times.empty() ? a.downbeat_times : a.beat_times;
+        for (double t : grid)
+        {
+            if (t < lo - 0.05 || t > hi + 0.05)
+                continue;
+            const double d = std::fabs(t - target);
+            if (d < best_d)
             {
-                a.mix_in_sec = t;
-                break;
+                best_d = d;
+                best = t;
             }
-    }
-    else if (!a.beat_times.empty())
-    {
-        for (double t : a.beat_times)
-            if (t >= a.trim_start_sec - 0.05)
-            {
-                a.mix_in_sec = t;
-                break;
-            }
-    }
-    const double max_in = a.trim_start_sec + std::max(8.0, (a.trim_end_sec - a.trim_start_sec) * 0.25);
-    if (a.mix_in_sec < a.trim_start_sec || a.mix_in_sec > max_in)
-        a.mix_in_sec = a.trim_start_sec;
-    a.mix_in_sec = clampd(a.mix_in_sec, 0.0, std::max(0.0, dur - 0.1));
+        }
+        return clampd(best, lo, hi);
+    };
 
+    // Mix-in: never cut off a first verse. If vocals begin immediately (or
+    // within the first couple of seconds), start at trim_start; otherwise snap
+    // to a bar-1 groove before the first vocal entry.
+    if (a.first_vocal_sec >= 0.0 &&
+        a.first_vocal_sec <= a.trim_start_sec + 2.5)
+    {
+        a.mix_in_sec = a.trim_start_sec;
+    }
+    else if (a.first_vocal_sec >= 0.0)
+    {
+        const double latest = std::min(a.trim_end_sec - 0.5, a.first_vocal_sec - 0.25);
+        const double earliest = a.trim_start_sec;
+        if (latest > earliest + 0.5)
+            a.mix_in_sec = nearest_bar(earliest, earliest, latest);
+        else
+            a.mix_in_sec = a.trim_start_sec;
+    }
+    else
+    {
+        double snap = a.trim_start_sec;
+        const auto &grid = !a.downbeat_times.empty() ? a.downbeat_times : a.beat_times;
+        for (double t : grid)
+        {
+            if (t >= a.trim_start_sec - 0.05)
+            {
+                snap = std::max(a.trim_start_sec, t);
+                break;
+            }
+        }
+        const double max_in =
+            a.trim_start_sec + std::max(8.0, (a.trim_end_sec - a.trim_start_sec) * 0.25);
+        if (snap > max_in)
+            snap = a.trim_start_sec;
+        a.mix_in_sec = clampd(snap, 0.0, std::max(0.0, dur - 0.1));
+    }
+
+    // Mix-out: prefer the fade after the last high-energy hook or a
+    // breakdown/outro phrase boundary; never chop the last chorus just after
+    // vocals have entered toward the end.
     double candidate = std::max(a.trim_start_sec + 8.0, a.trim_end_sec - 12.0);
     if (!a.energy_curve.empty())
     {
@@ -728,47 +1287,37 @@ void compute_mix_cues(MixAnalysis &a, const std::vector<float> &samples)
                 candidate = ((double)last_high + 0.5) * 0.5;
         }
     }
-    const double upper = std::max(a.trim_start_sec + 1.0, a.trim_end_sec - 2.0);
-    candidate = clampd(candidate, a.trim_start_sec + 1.0, upper);
-    // Snap to the nearest bar/downbeat boundary around the decay start.
-    if (!a.downbeat_times.empty())
+    // Prefer a section boundary near the candidate when present.
+    if (!a.sections.empty())
     {
-        double best = candidate;
-        double best_d = 1e9;
-        for (double t : a.downbeat_times)
+        double best = candidate, best_d = 1e9;
+        for (const MixSection &sec : a.sections)
         {
-            if (t < a.trim_start_sec || t > upper + 15.0)
+            if (sec.start_sec < a.trim_start_sec + 4.0 || sec.end_sec > in_ceiling)
                 continue;
-            const double d = std::fabs(t - candidate);
-            if (d < best_d)
+            const double d = std::fabs(sec.start_sec - candidate);
+            if (d < best_d && d <= 12.0)
             {
                 best_d = d;
-                best = t;
+                best = sec.start_sec;
             }
         }
-        if (best_d < 1e8)
-            candidate = clampd(best, a.trim_start_sec + 0.5, upper);
+        candidate = best;
     }
-    else if (!a.beat_times.empty())
+    const double upper = std::max(in_floor + 1.0, a.trim_end_sec - 2.0);
+    candidate = clampd(candidate, in_floor + 1.0, upper);
+    candidate = nearest_bar(candidate, in_floor + 0.5, upper);
+    if (a.last_vocal_sec >= 0.0 && a.last_vocal_sec < a.trim_end_sec - 2.0 &&
+        candidate < a.last_vocal_sec)
     {
-        double best = candidate;
-        double best_d = 1e9;
-        for (double t : a.beat_times)
-        {
-            if (t < a.trim_start_sec || t > upper + 4.0)
-                continue;
-            const double d = std::fabs(t - candidate);
-            if (d < best_d)
-            {
-                best_d = d;
-                best = t;
-            }
-        }
-        if (best_d < 1e8)
-            candidate = clampd(best, a.trim_start_sec + 0.5, upper);
+        candidate = nearest_bar(a.last_vocal_sec + 0.25, in_floor + 0.5, upper);
     }
+    if (candidate > a.trim_end_sec - 1.5)
+        candidate = std::max(in_floor + 0.5, a.trim_end_sec - 2.0);
     a.mix_out_sec = clampd(candidate, 0.0, std::max(0.0, dur - 0.5));
-    (void)samples;
+    if (a.mix_out_sec <= a.mix_in_sec + 1.0)
+        a.mix_out_sec = clampd(std::max(a.mix_in_sec + 2.0, dur - 2.0), 0.0,
+                               std::max(0.0, dur - 0.5));
 }
 
 void try_vocal_density(MixAnalysis &a, const std::string &audio_path,
@@ -842,11 +1391,12 @@ const char *mode_name(TransitionMode mode)
     switch (mode)
     {
     case TransitionMode::Gapless: return "Gapless";
-    case TransitionMode::SimpleCrossfade: return "SimpleCrossfade";
-    case TransitionMode::TrimCrossfade: return "TrimCrossfade";
-    case TransitionMode::BeatMatch: return "BeatMatch";
+    case TransitionMode::SimpleCrossfade: return "Crossfade";
+    case TransitionMode::TrimCrossfade: return "SmartTrimFade";
+    case TransitionMode::BeatMatch: return "BeatMatchPhrase";
+    case TransitionMode::SmoothFilterFade: return "SmoothFilterFade";
     }
-    return "SimpleCrossfade";
+    return "Crossfade";
 }
 
 std::string mix_cache_dir()
@@ -905,6 +1455,7 @@ bool save_mix_analysis_json(const std::string &path, const MixAnalysis &a,
     std::string json;
     json.reserve(8192);
     json += "{\"schema_version\":" + std::to_string(a.schema_version);
+    json += ",\"analyzer_schema_version\":" + std::to_string(a.analyzer_schema_version);
     json += ",\"audio_fingerprint\":\"" + json_escape(a.audio_fingerprint) + "\"";
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.5f", a.duration_sec);
@@ -929,6 +1480,25 @@ bool save_mix_analysis_json(const std::string &path, const MixAnalysis &a,
     append_float_array(json, a.energy_curve);
     json += ",\"vocal_density\":";
     append_float_array(json, a.vocal_density);
+    std::snprintf(buf, sizeof(buf), "%.4f", a.first_vocal_sec);
+    json += ",\"first_vocal_sec\":" + std::string(buf);
+    std::snprintf(buf, sizeof(buf), "%.4f", a.last_vocal_sec);
+    json += ",\"last_vocal_sec\":" + std::string(buf);
+    json += ",\"sections\":[";
+    for (size_t i = 0; i < a.sections.size(); ++i)
+    {
+        if (i)
+            json += ",";
+        const MixSection &sec = a.sections[i];
+        char sbuf[192];
+        std::snprintf(sbuf, sizeof(sbuf),
+                      "{\"start_sec\":%.4f,\"end_sec\":%.4f,\"energy\":%.4f,"
+                      "\"novelty\":%.4f,\"label_hint\":\"%s\"}",
+                      sec.start_sec, sec.end_sec, (double)sec.energy,
+                      (double)sec.novelty, json_escape(sec.label_hint).c_str());
+        json += sbuf;
+    }
+    json += "]";
     std::snprintf(buf, sizeof(buf), "%.4f", a.mix_out_sec);
     json += ",\"mix_out_sec\":" + std::string(buf);
     std::snprintf(buf, sizeof(buf), "%.4f", a.mix_in_sec);
@@ -954,6 +1524,10 @@ bool parse_mix_analysis_json(const std::string &json, MixAnalysis &out,
         return false;
     }
     out.schema_version = (int)root.get("schema_version").as_int(0);
+    out.analyzer_schema_version =
+        root.get("analyzer_schema_version").is_number()
+            ? (int)root.get("analyzer_schema_version").as_int(0)
+            : out.schema_version;
     out.audio_fingerprint = root.str("audio_fingerprint");
     out.duration_sec = root.get("duration_sec").as_double(0.0);
     out.bpm = root.get("bpm").as_double(0.0);
@@ -968,6 +1542,26 @@ bool parse_mix_analysis_json(const std::string &json, MixAnalysis &out,
     out.trim_end_sec = root.get("trim_end_sec").as_double(out.duration_sec);
     read_float_array(root, "energy_curve", out.energy_curve);
     read_float_array(root, "vocal_density", out.vocal_density);
+    out.first_vocal_sec = root.get("first_vocal_sec").as_double(-1.0);
+    out.last_vocal_sec = root.get("last_vocal_sec").as_double(-1.0);
+    out.sections.clear();
+    const jsonv::Value &sections = root.get("sections");
+    if (sections.is_array())
+    {
+        for (const jsonv::Value &sv : sections.items())
+        {
+            if (!sv.is_object())
+                continue;
+            MixSection sec;
+            sec.start_sec = sv.get("start_sec").as_double(0.0);
+            sec.end_sec = sv.get("end_sec").as_double(sec.start_sec);
+            sec.energy = (float)sv.get("energy").as_double(0.0);
+            sec.novelty = (float)sv.get("novelty").as_double(0.0);
+            sec.label_hint = sv.str("label_hint");
+            if (sec.end_sec > sec.start_sec)
+                out.sections.push_back(std::move(sec));
+        }
+    }
     out.mix_out_sec = root.get("mix_out_sec").as_double(0.0);
     out.mix_in_sec = root.get("mix_in_sec").as_double(0.0);
     if (out.schema_version <= 0 || out.duration_sec <= 0.0)
@@ -992,7 +1586,9 @@ bool load_cached_mix_analysis(const std::string &audio_path,
     std::string err;
     if (!parse_mix_analysis_json(text, out, err))
         return false;
-    if (out.schema_version != kSchemaVersion || out.audio_fingerprint != fp)
+    if (out.schema_version != kSchemaVersion ||
+        out.analyzer_schema_version != kAnalyzerSchemaVersion ||
+        out.audio_fingerprint != fp)
         return false;
     return true;
 }
@@ -1011,6 +1607,7 @@ bool mix_cache_contains(const std::string &audio_path,
     std::string parse_error;
     return parse_mix_analysis_json(read_all(path), cached, parse_error) &&
            cached.schema_version == kSchemaVersion &&
+           cached.analyzer_schema_version == kAnalyzerSchemaVersion &&
            cached.audio_fingerprint == fp && cached.duration_sec > 0.0;
 }
 
@@ -1059,9 +1656,16 @@ bool analyze_audio(const AnalyzeOptions &options, MixAnalysis &out,
         return false;
     }
     const std::string fp = align::audio_fingerprint(options.audio_path);
-    const std::string beat_model = options.beat_model.empty()
-                                       ? default_beat_model_path()
-                                       : options.beat_model;
+    std::string beat_backend = options.beat_backend;
+    for (char &c : beat_backend)
+        c = (char)std::tolower((unsigned char)c);
+    const bool want_dsp = beat_backend == "dsp" || beat_backend == "builtin" ||
+                          beat_backend == "off";
+    std::string beat_model = options.beat_model.empty()
+                                 ? default_beat_model_path()
+                                 : options.beat_model;
+    if (want_dsp)
+        beat_model.clear();
     const std::string beat_id = beat_model_id_for(beat_model);
     const std::string cache_path =
         mix_cache_path(fp, beat_id);
@@ -1074,6 +1678,7 @@ bool analyze_audio(const AnalyzeOptions &options, MixAnalysis &out,
             std::string perr;
             if (parse_mix_analysis_json(text, cached, perr) &&
                 cached.schema_version == kSchemaVersion &&
+                cached.analyzer_schema_version == kAnalyzerSchemaVersion &&
                 cached.audio_fingerprint == fp)
             {
                 out = cached;
@@ -1109,6 +1714,7 @@ bool analyze_audio(const AnalyzeOptions &options, MixAnalysis &out,
         return false;
     }
     out.schema_version = kSchemaVersion;
+    out.analyzer_schema_version = kAnalyzerSchemaVersion;
     out.audio_fingerprint = fp;
     out.duration_sec = dur;
 
@@ -1195,44 +1801,45 @@ bool analyze_audio(const AnalyzeOptions &options, MixAnalysis &out,
     {
         if (progress)
             progress("Beat This! ONNX", 75);
-        BeatOnnxResult br = run_beat_this_onnx(beat_model, samples);
+        BeatOnnxResult br = run_beat_this_onnx(beat_model, samples, options);
         if (br.ok && !br.beats.empty())
         {
             out.beat_times = std::move(br.beats);
             out.downbeat_times = std::move(br.downbeats);
             out.beat_source = "beat-this-onnx";
-            if (out.bpm_confidence < 0.55)
-                out.bpm_confidence = 0.55;
-            if (out.bpm <= 0.0 && out.beat_times.size() >= 2)
-            {
-                double sum = 0.0;
-                for (size_t i = 1; i < out.beat_times.size(); ++i)
-                    sum += out.beat_times[i] - out.beat_times[i - 1];
-                const double avg = sum / (double)(out.beat_times.size() - 1);
-                if (avg > 0.05)
-                {
-                    double bpm = 60.0 / avg;
-                    while (bpm < 60.0)
-                        bpm *= 2.0;
-                    while (bpm > 190.0)
-                        bpm /= 2.0;
-                    out.bpm = bpm;
-                }
-            }
+            if (br.bpm > 0.0)
+                out.bpm = br.bpm;
+            out.bpm_confidence = std::max(0.55, br.confidence);
         }
         else
         {
-            std::fprintf(stderr, "[crossfade-align] Beat This! model fallback: %s\n",
+            if (options.require_gpu && !br.error.empty())
+            {
+                error = "Beat This! GPU analysis failed: " + br.error;
+                return false;
+            }
+            std::fprintf(stderr, "[AutoMix] Beat This! fallback to DSP: %s\n",
                          br.error.c_str());
         }
+    }
+    else if (!want_dsp && !beat_model.empty())
+    {
+        std::fprintf(stderr, "[AutoMix] Beat This! model missing (%s); using DSP\n",
+                     beat_model.c_str());
     }
 #else
     (void)beat_model;
 #endif
+    if (beat_model.empty() && !want_dsp)
+    {
+        std::fprintf(stderr, "[AutoMix] no Beat This! model configured; using built-in DSP\n");
+    }
 
     if (progress)
         progress("Cue points", 88);
     try_vocal_density(out, options.audio_path, fp);
+    fill_vocal_bounds(out);
+    compute_sections(out, samples);
     compute_mix_cues(out, samples);
 
     if (!save_mix_analysis_json(cache_path, out, error))
@@ -1333,16 +1940,26 @@ RuntimeMixState runtime_state_at(const TransitionPlan &plan, double progress,
                                  double user_speed)
 {
     RuntimeMixState st;
-    st.incoming_speed = speed_at_progress(plan.target_speed_ratio, user_speed, progress);
+    const double p = clampd(progress, 0.0, 1.0);
+    st.incoming_speed = speed_at_progress(plan.target_speed_ratio, user_speed, p);
     if (plan.use_bass_swap)
     {
-        const double p = clampd(progress, 0.0, 1.0);
         const double out_cut = clampd((p - 0.35) / 0.15, 0.0, 1.0);
         const double in_open = clampd((p - 0.50) / 0.15, 0.0, 1.0);
         st.outgoing_low_db = -12.0 * out_cut;
         st.incoming_low_db = -12.0 * (1.0 - in_open);
         st.bass_swap = true;
     }
+    if (plan.use_vocal_dip)
+    {
+        // Duck the outgoing deck in a smooth bell around the middle of the
+        // blend so its vocal tail doesn't collide with the incoming vocal.
+        const double x = clampd((p - 0.5) / 0.38, -1.0, 1.0);
+        const double bell = 0.5 + 0.5 * std::cos(x * kPi);
+        st.outgoing_gain = 1.0 - 0.32 * bell; // ~ -3.4 dB at the midpoint
+        st.vocal_dip = true;
+    }
+    st.warm_filter = plan.use_warm_filter;
     return st;
 }
 
@@ -1352,7 +1969,11 @@ RuntimeMixState reset_runtime_state(double user_speed)
     st.incoming_speed = user_speed;
     st.outgoing_low_db = 0.0;
     st.incoming_low_db = 0.0;
+    st.outgoing_gain = 1.0;
+    st.incoming_gain = 1.0;
     st.bass_swap = false;
+    st.vocal_dip = false;
+    st.warm_filter = false;
     return st;
 }
 
@@ -1375,6 +1996,16 @@ TransitionPlan make_gapless(double out_dur, const char *reason)
 
 std::mutex g_last_decision_mutex;
 std::string g_last_decision_line;
+std::deque<std::string> g_log_ring;
+
+void append_line_locked(const std::string &line)
+{
+    if (line.empty())
+        return;
+    g_log_ring.push_back(line);
+    while (g_log_ring.size() > 60)
+        g_log_ring.pop_front();
+}
 
 TransitionPlan make_simple(const PlannerInput &in, const char *reason)
 {
@@ -1470,6 +2101,62 @@ double snap_to_incoming_grid(const MixAnalysis &in, double t, double limit)
 }
 } // namespace
 
+double average_energy_curve(const MixAnalysis *a)
+{
+    if (!a || a->energy_curve.empty())
+        return 0.5;
+    double sum = 0.0;
+    for (float v : a->energy_curve)
+        sum += v;
+    return sum / (double)a->energy_curve.size();
+}
+
+double first_vocal_of(const MixAnalysis &a)
+{
+    if (a.first_vocal_sec >= 0.0)
+        return a.first_vocal_sec;
+    if (!a.vocal_density.empty())
+    {
+        for (size_t i = 0; i < a.vocal_density.size(); ++i)
+            if (a.vocal_density[i] >= 0.12f)
+                return (double)i;
+    }
+    return -1.0;
+}
+
+double last_vocal_of(const MixAnalysis &a)
+{
+    if (a.last_vocal_sec >= 0.0)
+        return a.last_vocal_sec;
+    if (!a.vocal_density.empty())
+    {
+        for (size_t i = a.vocal_density.size(); i-- > 0;)
+            if (a.vocal_density[i] >= 0.12f)
+                return (double)i + 1.0;
+    }
+    return -1.0;
+}
+
+double vocal_clash_score_at(const MixAnalysis &o, const MixAnalysis &i,
+                            double out_start, double in_start, double dur)
+{
+    if (dur <= 0.0)
+        return 0.0;
+    const double out_end = last_vocal_of(o);
+    const double in_begin = first_vocal_of(i);
+    if (out_end < 0.0 || in_begin < 0.0)
+        return 0.0;
+    // Active vocal intervals relative to the transition start.
+    const double out_active_end = std::min(dur, out_end - out_start);
+    if (out_active_end <= 0.0)
+        return 0.0;
+    const double in_active_start = std::max(0.0, in_begin - in_start);
+    if (in_active_start >= out_active_end)
+        return 0.0;
+    const double overlap = std::min(out_active_end, dur) - in_active_start;
+    return clampd(overlap / dur, 0.0, 1.0);
+}
+
 TransitionPlan plan_transition(const PlannerInput &in)
 {
     double out_dur = in.out_duration_sec;
@@ -1494,19 +2181,78 @@ TransitionPlan plan_transition(const PlannerInput &in)
     if (o.duration_sec <= 0.0 || i.duration_sec <= 0.0)
         return make_simple(in, "invalid mix analysis");
 
-    if (o.bpm <= 0.0 || i.bpm <= 0.0 ||
-        o.bpm_confidence < kHighBeatConfidence ||
+    if (o.bpm <= 0.0 || i.bpm <= 0.0)
+        return make_simple(in, "missing BPM analysis");
+    if (o.bpm_confidence < kHighBeatConfidence ||
         i.bpm_confidence < kHighBeatConfidence)
-        return make_simple(in, "low beat confidence");
+        return make_trim(in, "low beat confidence: smart trim fade");
 
     if (in.fullscreen_video || std::fabs(in.playback_speed - 1.0) > 1e-4)
-        return make_trim(in, "video/custom speed: no tempo shift");
-
-    const TempoMatch match = choose_tempo_ratio(o.bpm, i.bpm, in.max_tempo_shift_pct);
-    if (!match.within_threshold)
-        return make_trim(in, "tempo gap exceeds threshold");
+        return make_trim(in, "video/custom speed: smart trim fade");
 
     const double key_score = camelot_compatibility(o.camelot, i.camelot);
+    const TempoMatch match = choose_tempo_ratio(o.bpm, i.bpm, in.max_tempo_shift_pct);
+    if (!match.within_threshold)
+        return make_trim(in, "tempo gap exceeds threshold: smart trim fade");
+    if (key_score < 0.45)
+        return make_trim(in, "clashing keys: smart trim fade");
+
+    const double avg_energy =
+        0.5 * (average_energy_curve(&o) + average_energy_curve(&i));
+    const bool tempo_neutral = std::fabs(match.ratio - 1.0) <= 0.02;
+
+    if (tempo_neutral && avg_energy < 0.45)
+    {
+        // SmoothFilterFade: similar low-energy/acoustic mood where stretching
+        // would sound artificial. No tempo shift, no loops, equal-power fade.
+        double dur = 6.0;
+        if (in.transition_length == 1)
+            dur = 4.0;
+        else if (in.transition_length == 2)
+            dur = 6.0;
+        else if (in.transition_length == 3)
+            dur = 8.0;
+        if (out_dur > 0.0)
+            dur = std::min(dur, std::max(2.0, out_dur * 0.75));
+        dur = clampd(dur, 2.0, 8.0);
+        double out_start = o.mix_out_sec > 0.0 ? o.mix_out_sec
+                                               : std::max(0.0, out_dur - dur);
+        out_start = clampd(out_start, 0.0, std::max(0.0, out_dur - dur));
+        double in_start = snap_to_incoming_grid(i, std::max(0.0, i.mix_in_sec), in_dur);
+        double clash = vocal_clash_score_at(o, i, out_start, in_start, dur);
+        if (clash > 0.35)
+        {
+            const double last_v = last_vocal_of(o);
+            if (last_v > 0.0)
+            {
+                const double alt = clampd(std::max(out_start, last_v + 0.15), 0.0,
+                                          std::max(0.0, out_dur - dur));
+                const double alt_clash =
+                    vocal_clash_score_at(o, i, alt, in_start, dur);
+                if (alt_clash < clash)
+                {
+                    out_start = alt;
+                    clash = alt_clash;
+                }
+            }
+        }
+        TransitionPlan p;
+        p.mode = TransitionMode::SmoothFilterFade;
+        p.out_start_sec = out_start;
+        p.in_start_sec = in_start;
+        p.duration_sec = dur;
+        p.target_speed_ratio = 1.0;
+        p.bar_count = 0;
+        p.use_bass_swap = false;
+        p.use_vocal_dip = clash > 0.25;
+        p.use_warm_filter = true;
+        p.vocal_clash_score = clash;
+        p.compatibility_score =
+            clampd(0.6 * key_score + 0.4 * (1.0 - std::min(1.0, clash)), 0.0, 1.0);
+        p.reason = "smooth filter fade (low-energy tempo-neutral)";
+        return p;
+    }
+
     double bars = 8;
     if (in.transition_length == 1)
         bars = 4;
@@ -1518,16 +2264,11 @@ TransitionPlan plan_transition(const PlannerInput &in)
     {
         if (key_score >= 0.75)
             bars = 8;
-        else if (key_score >= 0.5)
-            bars = 4;
+        else if (key_score >= 0.55)
+            bars = 8;
         else
-            bars = 2;
+            bars = 4;
     }
-    if (key_score < 0.45)
-        bars = std::min(bars, 4.0); // clashing keys: shorten to 2-4 bars
-    else if (key_score >= 0.85 && in.transition_length == 0)
-        bars = 8;
-
     double duration = bars * 4.0 * (60.0 / o.bpm);
     if (duration > 24.0)
     {
@@ -1544,22 +2285,59 @@ TransitionPlan plan_transition(const PlannerInput &in)
         duration = std::max(2.0, out_dur * 0.5);
         bars = std::max(1.0, std::round(duration / (4.0 * 60.0 / o.bpm)));
     }
-    TransitionPlan p;
-    p.mode = TransitionMode::BeatMatch;
-    p.bar_count = (int)bars;
-    p.duration_sec = duration;
     double out_start = o.mix_out_sec;
     if (out_start <= 0.0)
         out_start = std::max(0.0, out_dur - duration);
     out_start = clampd(out_start, 0.0, std::max(0.0, out_dur - duration));
+    double in_start = snap_to_incoming_grid(i, std::max(0.0, i.mix_in_sec), in_dur);
+    double clash = vocal_clash_score_at(o, i, out_start, in_start, duration);
+    if (clash > 0.35)
+    {
+        // Slide the fade toward the outgoing vocal tail when that clearly
+        // reduces clash (within the allowed phrase window); otherwise shorten
+        // the overlap and mark the optional vocal-pocket dip.
+        const double last_v = last_vocal_of(o);
+        if (last_v > 0.0)
+        {
+            const double alt = clampd(std::max(out_start, last_v + 0.15), 0.0,
+                                      std::max(0.0, out_dur - duration));
+            const double alt_clash = vocal_clash_score_at(o, i, alt, in_start, duration);
+            if (alt_clash + 0.05 < clash)
+            {
+                out_start = alt;
+                clash = alt_clash;
+            }
+        }
+        if (clash > 0.45)
+        {
+            const double shorter = std::max(1.5, duration * 0.7);
+            const double short_clash =
+                vocal_clash_score_at(o, i, out_start, in_start, shorter);
+            if (short_clash < clash)
+            {
+                duration = shorter;
+                clash = short_clash;
+                bars = std::max(1.0, std::round(duration / (4.0 * 60.0 / o.bpm)));
+                out_start = clampd(out_start, 0.0, std::max(0.0, out_dur - duration));
+            }
+        }
+    }
+    TransitionPlan p;
+    p.mode = TransitionMode::BeatMatch;
+    p.bar_count = (int)bars;
+    p.duration_sec = duration;
     p.out_start_sec = out_start;
-    p.in_start_sec = snap_to_incoming_grid(i, std::max(0.0, i.mix_in_sec), in_dur);
+    p.in_start_sec = in_start;
     p.target_speed_ratio = match.ratio;
     p.use_bass_swap = in.bass_swap_enabled && in.bass_swap_supported;
-    p.compatibility_score = clampd(0.55 * key_score +
-                                       0.45 * std::min(o.bpm_confidence, i.bpm_confidence),
-                                   0.0, 1.0);
-    p.reason = "beat match";
+    p.use_vocal_dip = clash > 0.25;
+    p.use_stem_bridge = false; // optional Signalsmith stem-bridge is opt-in/deferred
+    p.vocal_clash_score = clash;
+    p.compatibility_score =
+        clampd(0.45 * key_score + 0.35 * std::min(o.bpm_confidence, i.bpm_confidence) +
+                   0.20 * (1.0 - clash),
+               0.0, 1.0);
+    p.reason = "beat match phrase";
     return p;
 }
 
@@ -1567,12 +2345,86 @@ void set_last_decision_line(const std::string &line)
 {
     std::lock_guard<std::mutex> lock(g_last_decision_mutex);
     g_last_decision_line = line;
+    append_line_locked(line);
 }
 
 std::string last_decision_line()
 {
     std::lock_guard<std::mutex> lock(g_last_decision_mutex);
     return g_last_decision_line;
+}
+
+void push_log_line(const std::string &line)
+{
+    std::lock_guard<std::mutex> lock(g_last_decision_mutex);
+    append_line_locked(line);
+}
+
+std::vector<std::string> recent_log_lines(int max_lines)
+{
+    std::lock_guard<std::mutex> lock(g_last_decision_mutex);
+    if (max_lines <= 0 || g_log_ring.empty())
+        return {};
+    const size_t n = std::min(g_log_ring.size(), (size_t)max_lines);
+    return std::vector<std::string>(g_log_ring.end() - (ptrdiff_t)n, g_log_ring.end());
+}
+
+std::string format_mix_snapshot(const MixAnalysis *a, const MixAnalysis *b,
+                                const TransitionPlan &plan, const char *state)
+{
+    std::string out = "state=";
+    out += state ? state : "Idle";
+    out += " profile=";
+    out += mode_name(plan.mode);
+    out += " reason=";
+    out += plan.reason;
+    out += " out_start=" + std::to_string(plan.out_start_sec);
+    out += " in_start=" + std::to_string(plan.in_start_sec);
+    out += " fade=" + std::to_string(plan.duration_sec);
+    out += " ratio=" + std::to_string(plan.target_speed_ratio);
+    out += " bars=" + std::to_string(plan.bar_count);
+    out += " clash=" + std::to_string(plan.vocal_clash_score);
+    auto describe = [](const char *label, const MixAnalysis *m) {
+        std::string s = std::string(" | ") + label + ":";
+        if (!m)
+            return s + "MISSING";
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "bpm=%.2f conf=%.2f key=%s/%s source=%s/%s trim=%.1f..%.1f "
+                      "mix=%.1f..%.1f vocal=%.1f..%.1f beats=%zu downbeats=%zu "
+                      "sections=%zu",
+                      m->bpm, m->bpm_confidence, m->key.c_str(), m->camelot.c_str(),
+                      m->beat_source.c_str(), m->key_source.c_str(),
+                      m->trim_start_sec, m->trim_end_sec, m->mix_in_sec,
+                      m->mix_out_sec, m->first_vocal_sec, m->last_vocal_sec,
+                      m->beat_times.size(), m->downbeat_times.size(),
+                      m->sections.size());
+        return s + buf;
+    };
+    out += describe("A", a);
+    out += describe("B", b);
+    return out;
+}
+
+std::string format_planner_checklist(const PlannerInput &in,
+                                     const TransitionPlan &plan)
+{
+    std::string out;
+    auto row = [&](const char *name, bool pass) {
+        out += name;
+        out += pass ? "=PASS " : "=FAIL ";
+    };
+    row("analysis", in.out && in.in);
+    row("beat_confidence", in.out && in.in &&
+                               in.out->bpm_confidence >= kHighBeatConfidence &&
+                               in.in->bpm_confidence >= kHighBeatConfidence);
+    row("album_order", !(in.respect_album_order && in.same_album_consecutive));
+    row("exclusive", !in.exclusive_audio);
+    row("podcast_or_long", !in.podcast && !in.long_mix);
+    row("fallback_is_not_gapless", plan.mode != TransitionMode::Gapless);
+    out += "mode=";
+    out += mode_name(plan.mode);
+    return out;
 }
 
 } // namespace automix
