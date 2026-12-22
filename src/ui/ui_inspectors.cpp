@@ -82,8 +82,8 @@ void draw_analysis_block(const char *label, const automix::MixAnalysis *a,
                 ImGui::Text("%6.2f - %6.2f  %-10s  energy %.2f  novelty %.2f",
                             sec.start_sec, sec.end_sec, sec.label_hint.c_str(),
                             (double)sec.energy, (double)sec.novelty);
-            ImGui::EndChild();
         }
+        ImGui::EndChild();
     }
 }
 } // namespace
@@ -187,8 +187,8 @@ void draw_automix_inspector(AppState &state)
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted(snapshot.c_str());
         ImGui::PopTextWrapPos();
-        ImGui::EndChild();
     }
+    ImGui::EndChild();
 
     ImGui::SeparatorText("Recent AutoMix log");
     const std::vector<std::string> lines = automix::recent_log_lines(60);
@@ -201,8 +201,8 @@ void draw_automix_inspector(AppState &state)
         else
             for (const std::string &line : lines)
                 ImGui::TextUnformatted(line.c_str());
-        ImGui::EndChild();
     }
+    ImGui::EndChild();
     ImGui::End();
 }
 
@@ -271,8 +271,8 @@ void draw_autosync_inspector(AppState &state)
         else
             for (const std::string &q : snap.queue_tracks)
                 ImGui::TextUnformatted(q.c_str());
-        ImGui::EndChild();
     }
+    ImGui::EndChild();
 
     ImGui::SeparatorText("Helper / result");
     ImGui::Text("Helper: %s", snap.helper_path.empty() ? "-"
@@ -295,7 +295,7 @@ void draw_autosync_inspector(AppState &state)
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted(line.c_str());
         ImGui::PopTextWrapPos();
-        ImGui::EndChild();
     }
+    ImGui::EndChild();
     ImGui::End();
 }
