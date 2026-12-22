@@ -55,6 +55,13 @@
 
 namespace
 {
+// Progressive lyric highlight tuning (sidebar; shared timing kernel in
+// ui_lyrics_immersive uses the same values).
+constexpr float kSweepFeatherScale = 1.4f; // feather = clamp(font * this, 26..44px)
+constexpr float kSweepSmoothTauSec = 0.030f; // sweep chase tau (25-40 ms)
+constexpr float kActiveWordLiftPx = 1.9f;    // active word buoyancy (1.5-2.2 px)
+constexpr float kLineSettleSec = 0.30f;      // active -> past line settle (250-350 ms)
+
 // Session-local "this track is instrumental" marks made from the Lyrics
 // empty state. Kept separate from fetched payloads so providers can still be
 // retried and an explicit user mark always wins for the session.
@@ -527,7 +534,7 @@ bool draw_sidebar_word_line(const std::vector<LyricWord> &words,
                             int line_index, const LyricsProgressView &progress,
                             double tplay, ImVec4 lit_col, ImVec4 dim_col,
                             float wrap_size, float max_width, int align,
-                            bool motion)
+                            bool motion, int span_id = 0)
 {
     if (words.empty())
         return false;
@@ -607,14 +614,22 @@ bool draw_sidebar_word_line(const std::vector<LyricWord> &words,
 
     const ImU32 lit_u32 = ImGui::ColorConvertFloat4ToU32(lit_col);
     const ImU32 dim_u32 = ImGui::ColorConvertFloat4ToU32(dim_col);
-    const float lift_max = motion ? ui_px(1.3f) : 0.0f;
+    const float lift_max = motion ? ui_px(kActiveWordLiftPx) : 0.0f;
+    const float feather_px =
+        std::clamp(font_size * kSweepFeatherScale, 26.0f, 44.0f);
+    const float smooth_dt =
+        (float)std::clamp((double)ImGui::GetIO().DeltaTime, 0.0, 0.10);
+    const std::uint64_t track_gen = lyrics_track_generation();
+    const std::uint64_t seek_epoch = lyrics_seek_epoch();
     bool line_past = false, line_active = false, line_future = false;
     lyric_progress_line_state(progress, line_index, line_past, line_active,
                               line_future);
+    (void)line_future;
 
     float y = origin.y;
-    for (const Row &row : rows)
+    for (std::size_t ri = 0; ri < rows.size(); ++ri)
     {
+        const Row &row = rows[ri];
         float x = origin.x;
         if (align < 0)
             x = origin.x + side_pad;
@@ -624,7 +639,11 @@ bool draw_sidebar_word_line(const std::vector<LyricWord> &words,
             x = origin.x + (wrap_w - row.draw_w) * 0.5f;
         if (x < origin.x)
             x = origin.x;
+        const float row_x0 = x;
+        const float row_x1 = x + row.draw_w;
 
+        int gap_next_wi = -1;
+        float gap_lead_sweep_x = 0.0f;
         for (std::size_t wi = row.b; wi < row.e; ++wi)
         {
             const LyricWord &w = words[wi];
@@ -641,9 +660,9 @@ bool draw_sidebar_word_line(const std::vector<LyricWord> &words,
                                                   line_past, line_active, font,
                                                   font_size, w_draw[wi])
                     : 0.0f;
-            const bool complete = past_word ||
-                                  (active_word &&
-                                   fill_w >= w_draw[wi] - 0.01f);
+            const bool complete =
+                past_word ||
+                (active_word && fill_w >= w_draw[wi] - 0.01f);
             float lift = 0.0f;
             if (complete)
             {
@@ -651,8 +670,6 @@ bool draw_sidebar_word_line(const std::vector<LyricWord> &words,
                 const float settle = lyric_fill_clamped(
                     (float)((tplay - we) / 0.22));
                 lift = -lift_max * (1.0f - settle * settle);
-                dl->AddText(font, font_size, ImVec2(x, y + lift), lit_u32,
-                            w.text.c_str());
             }
             else if (active_word)
             {
@@ -661,30 +678,163 @@ bool draw_sidebar_word_line(const std::vector<LyricWord> &words,
                                       : 0.0f;
                 const float eo = 1.0f - (1.0f - p01) * (1.0f - p01);
                 lift = -lift_max * eo;
-                // Soft inactive base, then a clipped accent layer that sweeps
-                // left-to-right using each syllable's own laid-out width.
-                dl->AddText(font, font_size, ImVec2(x, y + lift), dim_u32,
-                            w.text.c_str());
-                if (fill_w > 0.01f)
+            }
+            const float draw_y = y + lift;
+
+            if (!active_word)
+            {
+                if (past_word)
                 {
-                    const float clip_x = x + std::min(fill_w, w_draw[wi]);
-                    dl->PushClipRect(ImVec2(x, y + lift - line_h),
-                                     ImVec2(clip_x, y + lift + line_h * 2.0f), true);
-                    if (lit_col.w > 0.1f)
-                    {
-                        const ImU32 halo = ImGui::ColorConvertFloat4ToU32(
-                            ImVec4(lit_col.x, lit_col.y, lit_col.z, lit_col.w * 0.14f));
-                        dl->AddText(font, font_size, ImVec2(x, y + lift - 0.8f), halo, w.text.c_str());
-                        dl->AddText(font, font_size, ImVec2(x, y + lift + 0.8f), halo, w.text.c_str());
-                    }
-                    dl->AddText(font, font_size, ImVec2(x, y + lift), lit_u32,
+                    dl->AddText(font, font_size, ImVec2(x, draw_y), lit_u32,
                                 w.text.c_str());
-                    dl->PopClipRect();
                 }
+                else
+                {
+                    dl->AddText(font, font_size, ImVec2(x, draw_y), dim_u32,
+                                w.text.c_str());
+                    if ((int)wi == gap_next_wi && gap_lead_sweep_x > 0.0f)
+                    {
+                        // Short inter-word gap lead-in: feather the next
+                        // word's leading glyphs into the completed sweep.
+                        const int v0 = dl->VtxBuffer.Size;
+                        dl->AddText(font, font_size, ImVec2(x, draw_y), lit_u32,
+                                    w.text.c_str());
+                        const int v1 = dl->VtxBuffer.Size;
+                        apply_horizontal_alpha_sweep(
+                            dl, v0, v1, gap_lead_sweep_x, feather_px, 1.0f);
+                    }
+                }
+                x += adv_draw[wi];
+                continue;
+            }
+
+            // Compute the exact laid-out active syllable/word segment from the
+            // ratcheted visual-time progress tuple.
+            float fill01 =
+                std::isfinite(progress.fill)
+                    ? std::clamp(progress.fill, 0.0f, 1.0f)
+                    : 0.0f;
+            bool valid_seg = true;
+            if (!w.syllables.empty() && progress.syllable < 0)
+                valid_seg = false;
+            if (!valid_seg)
+                fill01 = 0.0f;
+            float seg_x0 = x;
+            float seg_x1 = x + w_draw[wi];
+            double seg_start = w.start_ms / 1000.0;
+            double seg_end = w.end_ms / 1000.0;
+            const int last_syllable = (int)w.syllables.size() - 1;
+            const bool at_word_tail =
+                w.syllables.empty() || progress.syllable == last_syllable;
+            if (!w.syllables.empty() && progress.syllable >= 0)
+            {
+                float cursor = 0.0f;
+                int si = 0;
+                for (const LyricSyllable &s : w.syllables)
+                {
+                    const float sw = font->CalcTextSizeA(
+                        font_size, FLT_MAX, 0.0f, s.text.c_str()).x;
+                    if (sw <= 0.01f)
+                        continue;
+                    if (si == progress.syllable)
+                    {
+                        seg_x0 = x + cursor;
+                        seg_x1 = seg_x0 + sw;
+                        seg_start = s.start_ms / 1000.0;
+                        seg_end = s.end_ms / 1000.0;
+                        break;
+                    }
+                    cursor += sw;
+                    ++si;
+                }
+            }
+            float target_x = seg_x0 + fill01 * (seg_x1 - seg_x0);
+            float max_x = seg_x1;
+            float min_x = row_x0;
+            const double seg_dur = std::max(0.001, seg_end - seg_start);
+            const float lag_fill = lyric_fill_clamped(
+                (float)((tplay - 0.05 - seg_start) / seg_dur));
+            float lag_floor_x = seg_x0 + lag_fill * (seg_x1 - seg_x0);
+            bool gap_lead = false;
+            if (at_word_tail && fill01 >= 0.999f)
+            {
+                target_x = seg_x1;
+                max_x = seg_x1;
+                if (wi + 1 < row.e)
+                {
+                    const double we = w.end_ms / 1000.0;
+                    const double ns = words[wi + 1].start_ms / 1000.0;
+                    const double gap = ns - we;
+                    if (gap > 0.0 && gap <= 0.180 && tplay >= we && tplay < ns)
+                    {
+                        const float word_end_x = x + w_draw[wi];
+                        const float next_x = x + adv_draw[wi];
+                        const float ratio =
+                            std::clamp((float)((tplay - we) / gap), 0.0f, 1.0f);
+                        target_x =
+                            word_end_x + ratio * (next_x - word_end_x);
+                        max_x = next_x;
+                        const float lag_ratio = std::clamp(
+                            (float)((tplay - 0.05 - we) / gap), 0.0f, 1.0f);
+                        lag_floor_x =
+                            word_end_x + lag_ratio * (next_x - word_end_x);
+                        gap_lead = true;
+                    }
+                }
+            }
+            if (max_x > row_x1)
+                max_x = row_x1;
+            if (max_x < min_x)
+                max_x = min_x;
+            const float sweep_x = ui_lyrics_smooth_sweep(
+                track_gen, seek_epoch, line_index, (int)ri, span_id, target_x,
+                min_x, max_x, lag_floor_x, smooth_dt);
+            if (gap_lead)
+            {
+                gap_next_wi = (int)wi + 1;
+                gap_lead_sweep_x = sweep_x;
+            }
+
+            if (complete)
+            {
+                // Completed active word: crisp full-alpha text, no gradient.
+                dl->AddText(font, font_size, ImVec2(x, draw_y), lit_u32,
+                            w.text.c_str());
             }
             else
             {
-                dl->AddText(font, font_size, ImVec2(x, y), dim_u32, w.text.c_str());
+                // Dim base text first, unclipped.
+                dl->AddText(font, font_size, ImVec2(x, draw_y), dim_u32,
+                            w.text.c_str());
+                if (fill01 > 0.001f && fill_w > 0.01f)
+                {
+                    if (at_word_tail && fill01 >= 0.999f)
+                    {
+                        dl->AddText(font, font_size, ImVec2(x, draw_y),
+                                    lit_u32, w.text.c_str());
+                    }
+                    else
+                    {
+                        const int v0 = dl->VtxBuffer.Size;
+                        if (lit_col.w > 0.1f)
+                        {
+                            const ImU32 halo = ImGui::ColorConvertFloat4ToU32(
+                                ImVec4(lit_col.x, lit_col.y, lit_col.z,
+                                       lit_col.w * 0.14f));
+                            dl->AddText(font, font_size,
+                                        ImVec2(x, draw_y - 0.8f), halo,
+                                        w.text.c_str());
+                            dl->AddText(font, font_size,
+                                        ImVec2(x, draw_y + 0.8f), halo,
+                                        w.text.c_str());
+                        }
+                        dl->AddText(font, font_size, ImVec2(x, draw_y),
+                                    lit_u32, w.text.c_str());
+                        const int v1 = dl->VtxBuffer.Size;
+                        apply_horizontal_alpha_sweep(
+                            dl, v0, v1, sweep_x, feather_px, 1.0f);
+                    }
+                }
             }
             x += adv_draw[wi];
         }
@@ -852,6 +1002,37 @@ void sync_right_panel_for_queue(AppState &state, const Track &display,
 }
 
 } // namespace
+
+void apply_horizontal_alpha_sweep(ImDrawList *draw_list, int v0, int v1,
+                                  float sweep_x, float feather_px,
+                                  float base_alpha)
+{
+    if (!draw_list || v1 <= v0)
+        return;
+    const int n = draw_list->VtxBuffer.Size;
+    v0 = std::clamp(v0, 0, n);
+    v1 = std::clamp(v1, v0, n);
+    if (v1 <= v0)
+        return;
+    const float feather = std::max(0.001f, feather_px);
+    const float half = feather * 0.5f;
+    const float base = std::clamp(base_alpha, 0.0f, 1.0f);
+    for (int i = v0; i < v1; ++i)
+    {
+        ImDrawVert &vtx = draw_list->VtxBuffer[i];
+        // Reversed-edge smoothstep: 1.0 left of the band, tapering to 0.0
+        // right of the band, across ~1.5-2 glyphs at the lit edge.
+        const float t = std::clamp((sweep_x + half - vtx.pos.x) / feather,
+                                  0.0f, 1.0f);
+        const float weight = t * t * (3.0f - 2.0f * t) * base;
+        if (weight >= 0.9995f)
+            continue;
+        ImU32 &col = vtx.col;
+        const ImU32 a = (col >> IM_COL32_A_SHIFT) & 0xFFu;
+        const ImU32 na = (ImU32)((float)a * weight + 0.5f);
+        col = (col & ~IM_COL32_A_MASK) | (na << IM_COL32_A_SHIFT);
+    }
+}
 
 bool lyrics_ui_marked_instrumental(const std::string &id)
 {
@@ -1188,6 +1369,100 @@ void lyrics_clock_tick(const AppState &state, const MpvPlayer &player)
         lyrics_clear_session_latches();
 }
 } // namespace
+
+std::uint64_t lyrics_track_generation()
+{
+    return g_lyrics_clk.track_gen;
+}
+
+std::uint64_t lyrics_seek_epoch()
+{
+    return g_lyrics_clk.seek_epoch;
+}
+
+namespace
+{
+struct SweepRowKey
+{
+    std::uint64_t track_gen = 0;
+    std::uint64_t seek_epoch = 0;
+    int line = -1;
+    int row = -1;
+    int span = 0;
+    bool operator==(const SweepRowKey &o) const
+    {
+        return track_gen == o.track_gen && seek_epoch == o.seek_epoch &&
+               line == o.line && row == o.row && span == o.span;
+    }
+};
+
+struct SweepRowKeyHash
+{
+    std::size_t operator()(const SweepRowKey &k) const
+    {
+        std::uint64_t h = k.track_gen * 0x9E3779B97F4A7C15ull;
+        h ^= k.seek_epoch + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= (std::uint64_t)(k.line + 2) * 0xBF58476D1CE4E5B9ull;
+        h ^= (std::uint64_t)(k.row + 2) * 0x94D049BB133111EBull;
+        h ^= (std::uint64_t)(k.span + 2) * 0xD6E8FEB86659FD93ull;
+        return (std::size_t)(h ^ (h >> 32));
+    }
+};
+
+struct SweepRowState
+{
+    float sweep_x = 0.0f;
+    bool valid = false;
+};
+
+std::unordered_map<SweepRowKey, SweepRowState, SweepRowKeyHash> g_sweep_rows;
+std::uint64_t g_sweep_rows_gen = 0;
+std::uint64_t g_sweep_rows_epoch = 0;
+} // namespace
+
+float ui_lyrics_smooth_sweep(std::uint64_t track_gen, std::uint64_t seek_epoch,
+                             int line_index, int row_index, int span_id,
+                             float target_x, float min_x, float max_x,
+                             float lag_floor_x, float dt)
+{
+    if (track_gen != g_sweep_rows_gen || seek_epoch != g_sweep_rows_epoch)
+    {
+        g_sweep_rows.clear();
+        g_sweep_rows_gen = track_gen;
+        g_sweep_rows_epoch = seek_epoch;
+    }
+    if (max_x < min_x)
+        max_x = min_x;
+    SweepRowKey key{track_gen, seek_epoch, line_index, row_index, span_id};
+    SweepRowState &st = g_sweep_rows[key];
+    const float target = std::clamp(target_x, min_x, max_x);
+    if (!st.valid)
+    {
+        st.valid = true;
+        st.sweep_x = target;
+        return st.sweep_x;
+    }
+    const float prev = st.sweep_x;
+    // Never regress inside the same (gen, epoch, line, row, span) key.
+    const float aim = std::max(prev, target);
+    const float dtc = (float)std::clamp((double)dt, 0.0, 0.10);
+    const float alpha =
+        1.0f - std::exp(-dtc / std::max(0.005f, kSweepSmoothTauSec));
+    float next = prev + (aim - prev) * alpha;
+    if (next < prev)
+        next = prev;
+    // Tight lag clamp: never trail the vocal timestamp by more than ~50 ms.
+    if (lag_floor_x > next)
+        next = std::min(aim, std::max(next, lag_floor_x));
+    if (max_x >= prev)
+        next = std::min(next, max_x);
+    else
+        next = prev;
+    if (next < prev)
+        next = prev;
+    st.sweep_x = next;
+    return st.sweep_x;
+}
 
 double lyrics_visual_time(const AppState &state, const MpvPlayer &player)
 {
@@ -2231,7 +2506,12 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                     snap_lines = true;
                 }
                 const bool animate_lines = ui_animations_enabled() && !snap_lines;
-                const float ease = animate_lines ? 1.0f - std::exp(-tunable("lyrics.morph_rate") * dt) : 1.0f;
+                const float line_settle_rate =
+                    1.0f / std::max(0.05f, kLineSettleSec);
+                const float line_morph_rate =
+                    std::max(1.0f, std::max(tunable("lyrics.morph_rate"),
+                                            line_settle_rate));
+                const float ease = animate_lines ? 1.0f - std::exp(-line_morph_rate * dt) : 1.0f;
                 if (!animate_lines)
                     snap_lines = true;
                 // Constant break size in final screen pixels (the widest the
@@ -2398,7 +2678,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                             drew_bg_w = draw_sidebar_word_line(
                                 rl.bg_words, rl.bg_text, i, bg_progress, tplay,
                                 bg_col, bg_dim, wrap_size * 0.78f, lines_w,
-                                align, ui_animations_enabled());
+                                align, ui_animations_enabled(), 1);
                             if (drew_bg_w && state.playing && ui_animations_enabled())
                                 morphing = true;
                         }

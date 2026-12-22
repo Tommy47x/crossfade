@@ -589,3 +589,21 @@ LyricsProgressView lyrics_current_progress(const AppState &state,
 LyricsProgressView lyrics_bg_progress(const AppState &state,
                                       const MpvPlayer &player,
                                       const Lyrics &lyrics, int line_index);
+// Monotonic per-renderer identity for the shared lyrics clock: used by the
+// progressive highlight smoothing state to reset immediately on track changes
+// and seeks/line clicks (seek_epoch bumps).
+std::uint64_t lyrics_track_generation();
+std::uint64_t lyrics_seek_epoch();
+// Soft feathered horizontal alpha wipe for a batch of freshly emitted lit
+// glyph vertices [v0, v1). Multiplies existing vertex alpha so caller edge
+// fades / backing-vocal opacity remain intact.
+void apply_horizontal_alpha_sweep(ImDrawList *draw_list, int v0, int v1,
+                                  float sweep_x, float feather_px,
+                                  float base_alpha);
+// Critically-damped monotonic sweep chase for one rendered lyric row,
+// keyed by (track_gen, seek_epoch, line, row, span). Never regresses inside
+// the same key; resets automatically on generation/seek epoch changes.
+float ui_lyrics_smooth_sweep(std::uint64_t track_gen, std::uint64_t seek_epoch,
+                             int line_index, int row_index, int span_id,
+                             float target_x, float min_x, float max_x,
+                             float lag_floor_x, float dt);
