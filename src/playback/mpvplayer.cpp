@@ -195,8 +195,8 @@ MpvPlayer::MpvPlayer(const std::string &browser, const std::string &ao)
     std::string ytdl_opts = "cookies-from-browser=" + browser;
     mpv_set_option_string(h, "ytdl-raw-options", ytdl_opts.c_str());
 
-    // Crossfade
-    mpv_set_option_string(h, "audio-crossfade", "5.0");
+    // Gapless hand-off only; the app drives its own crossfade ramp. mpv
+    // removed the old audio-crossfade property, so don't try to set it.
     mpv_set_option_string(h, "gapless-audio", "yes");
 
     mpv_initialize(h);
@@ -374,7 +374,10 @@ std::uint64_t MpvPlayer::load_generation() const
 
 bool MpvPlayer::set_crossfade(double seconds)
 {
-    return set_property("audio-crossfade", std::to_string(seconds));
+    // Legacy API: modern mpv no longer has audio-crossfade (the app performs
+    // its own dual-deck gain ramp). Keep the symbol as a harmless no-op.
+    (void)seconds;
+    return true;
 }
 
 void MpvPlayer::set_muted(bool muted)

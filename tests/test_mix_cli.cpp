@@ -5,6 +5,7 @@
 // beats/downbeats, cue bounds). Temp output/config dirs are cleaned up.
 
 #include "playback/automix.h"
+#include "align/align_onnx.h"
 #include "test_util.h"
 
 #include <cmath>
@@ -413,6 +414,18 @@ int main()
         }
     }
 
+    // --require-gpu must fail loudly rather than silently run CPU/DSP.
+    {
+        const fs::path out = root / "strict_cpu_fail.json";
+        const std::string cmd = quote_arg(cli) + " --mode mix-analyze --audio " +
+                                quote_arg((root / "track120.wav").string()) +
+                                " --out " + quote_arg(out.string()) +
+                                " --beat-backend dsp --require-gpu --force";
+        std::string log;
+        const int rc = run_cli(cmd, log);
+        check(rc != 0, "--require-gpu rejects explicit CPU DSP backend");
+    }
+
     // Optional Beat This! ONNX validation: synthetic 120 BPM click with bar-1
     // accents. Skipped when the model has not been provisioned locally.
     {
@@ -441,7 +454,7 @@ int main()
                     beat_model = p.string();
             }
         }
-        if (!beat_model.empty())
+        if (!beat_model.empty() && align::onnx_sync_compiled())
         {
             const fs::path wav = root / "accent120.wav";
             const fs::path out = root / "accent120.json";
@@ -492,7 +505,9 @@ int main()
         }
         else
         {
-            std::printf("mix_cli: Beat This! model not found; skipped optional GPU beat test\n");
+            std::printf("mix_cli: skipped optional Beat This! GPU beat test (%s)\n",
+                        beat_model.empty() ? "model not found"
+                                           : "ONNX sync disabled in build");
         }
     }
 

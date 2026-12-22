@@ -310,6 +310,198 @@ bool run_simple_fade(const std::filesystem::path &wav_a,
     }
     return true;
 }
+int run_soak(int transitions, const std::filesystem::path &root)
+{
+    namespace fs = std::filesystem;
+    const fs::path wa = root / "soak_a.wav";
+    const fs::path wb = root / "soak_b.wav";
+    if (!write_wav(wa, 1.05, 120.0, 440.0) ||
+        !write_wav(wb, 1.05, 124.0, 660.0))
+    {
+        check(false, "write soak WAV fixtures");
+        return 1;
+    }
+    auto make_plan = [](automix::TransitionMode mode) {
+        automix::TransitionPlan p;
+        p.mode = mode;
+        p.duration_sec = 0.35;
+        p.out_start_sec = 0.58;
+        p.in_start_sec = 0.0;
+        p.target_speed_ratio = mode == automix::TransitionMode::BeatMatch
+                                   ? 120.0 / 124.0
+                                   : 1.0;
+        p.bar_count = mode == automix::TransitionMode::BeatMatch ? 1 : 0;
+        p.vocal_clash_score = 0.4;
+        p.use_vocal_dip = mode == automix::TransitionMode::BeatMatch ||
+                          mode == automix::TransitionMode::SmoothFilterFade;
+        p.use_warm_filter =
+            mode == automix::TransitionMode::SmoothFilterFade;
+        p.use_bass_swap = false;
+        p.reason = "soak";
+        return p;
+    };
+    const automix::TransitionMode modes[5] = {
+        automix::TransitionMode::SimpleCrossfade,
+        automix::TransitionMode::SimpleCrossfade, // missing-analysis fallback
+        automix::TransitionMode::BeatMatch,
+        automix::TransitionMode::SmoothFilterFade,
+        automix::TransitionMode::TrimCrossfade,
+    };
+    const char *names[5] = {"plain", "fallback", "beatmatch", "smooth", "trim"};
+    int counts[5] = {0, 0, 0, 0, 0};
+    int aborts = 0;
+    int errors = 0;
+    bool ok = true;
+
+    // Keep the tail of each soak iteration legible if something fails.
+    for (int it = 0; it < transitions && ok; ++it)
+    {
+        const bool do_abort = (it % 7) == 6;
+        const int mi = it % 5;
+        const automix::TransitionPlan plan = make_plan(modes[mi]);
+        DualDeck d;
+        if (!d.main->set_speed(1.0) || !d.main->set_af("") ||
+            !d.main->set_volume(100.0) || !d.main->play(wa.string()))
+        {
+            ok = false;
+            break;
+        }
+        if (!d.wait_for(
+                [&]() {
+                    return d.main_start_evt && d.main->cached_duration() > 0.5;
+                },
+                3000))
+        {
+            ok = false;
+            break;
+        }
+        // Let the outgoing deck run briefly so the standby starts mid-track.
+        const auto settle_until =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(220);
+        while (std::chrono::steady_clock::now() < settle_until)
+            d.pump(10);
+
+        const bool beat = plan.mode == automix::TransitionMode::BeatMatch;
+        const std::string warm_af =
+            plan.use_warm_filter ? "treble=g=-4:f=6500" : "";
+        if (beat)
+            d.main->set_af("scaletempo");
+        d.main->set_af(warm_af);
+        d.standby->set_speed(beat ? plan.target_speed_ratio : 1.0);
+        d.standby->set_af(beat ? (warm_af.empty() ? "scaletempo"
+                                                  : warm_af + ",scaletempo")
+                               : warm_af);
+        d.standby->set_volume(0.0);
+        if (!d.standby->play_at(wb.string(), 0.0) ||
+            !d.wait_for([&]() { return d.standby_start_evt; }, 2500))
+        {
+            std::fprintf(stderr, "soak: standby start failed it=%d mode=%s\n", it,
+                         names[mi]);
+            ok = false;
+            break;
+        }
+
+        bool swapped = false;
+        bool aborted = false;
+        const auto fade_start = std::chrono::steady_clock::now();
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            d.pump(5);
+            const double elapsed =
+                std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - fade_start)
+                    .count();
+            const double tt =
+                std::min(elapsed / std::max(plan.duration_sec, 0.05), 1.0);
+            const crossfade::Gains g = crossfade::gains(tt);
+            const automix::RuntimeMixState st =
+                automix::runtime_state_at(plan, tt, 1.0);
+            d.main->set_volume(g.outgoing * 100.0 * st.outgoing_gain);
+            d.standby->set_volume(g.incoming * 100.0 * st.incoming_gain);
+            if (beat)
+                d.standby->set_speed(st.incoming_speed);
+            if (do_abort && elapsed >= 0.10)
+            {
+                // Simulate a user seek / queue edit mid-blend.
+                d.main->set_volume(100.0);
+                d.standby->set_volume(0.0);
+                d.standby->stop();
+                d.main->set_speed(1.0);
+                d.standby->set_speed(1.0);
+                d.main->set_af("");
+                d.standby->set_af("");
+                d.pump(30);
+                if (d.main_error || d.standby_error || d.main_end_evt ||
+                    !d.main->is_playing())
+                    ok = false;
+                aborted = true;
+                break;
+            }
+            if (d.main_end_evt)
+            {
+                if (beat &&
+                    std::fabs(d.standby->get_property_double("speed") - 1.0) >
+                        0.12)
+                    ok = false;
+                d.swap_roles();
+                swapped = true;
+                break;
+            }
+        }
+        if (!ok)
+        {
+            std::fprintf(stderr,
+                         "soak fail it=%d mode=%s abort=%d swapped=%d aborted=%d "
+                         "main_err=%d sb_err=%d\n",
+                         it, names[mi], do_abort ? 1 : 0, swapped ? 1 : 0,
+                         aborted ? 1 : 0, d.main_error ? 1 : 0,
+                         d.standby_error ? 1 : 0);
+            break;
+        }
+        if (do_abort)
+        {
+            if (swapped || !aborted)
+                ok = false;
+            else
+                ++aborts;
+        }
+        else
+        {
+            if (!swapped || d.main_error || d.standby_error)
+            {
+                std::fprintf(stderr,
+                             "soak fail it=%d mode=%s swap=%d main_err=%d sb_err=%d\n",
+                             it, names[mi], swapped ? 1 : 0,
+                             d.main_error ? 1 : 0, d.standby_error ? 1 : 0);
+                ok = false;
+                break;
+            }
+            if (af_has_scaletempo(*d.main) != 0.0 ||
+                std::fabs(d.main->get_property_double("speed") - 1.0) > 1e-3 ||
+                std::fabs(d.main->get_property_double("volume") - 100.0) > 1.0)
+            {
+                std::fprintf(stderr, "soak post-swap state failed it=%d mode=%s\n",
+                             it, names[mi]);
+                ok = false;
+                break;
+            }
+            ++counts[mi];
+        }
+        if (d.main_error || d.standby_error)
+            ++errors;
+        d.pump(5);
+    }
+    if (!ok)
+        ++errors;
+    check(ok && errors == 0, "60+ dual-mpv transition soak without errors");
+    std::printf("soak: %d transitions (plain=%d fallback=%d beatmatch=%d "
+                "smooth=%d trim=%d abort=%d) errors=%d\n",
+                transitions, counts[0], counts[1], counts[2], counts[3],
+                counts[4], aborts, errors);
+    return ok && errors == 0 ? 0 : 1;
+}
 } // namespace
 
 int main()
@@ -629,6 +821,18 @@ int main()
         check(d.standby_stop_evt || !d.standby->is_playing(),
               "abort stops standby deck");
         check(!d.standby_error && !d.main_error, "abort has no mpv errors");
+    }
+
+    // Optional soak: CROSSFADE_SOAK_TRANSITIONS=N runs N short dual-deck
+    // transitions across profiles/fallback/abort paths (default 0 = off).
+    if (const char *soak_env = std::getenv("CROSSFADE_SOAK_TRANSITIONS"))
+    {
+        const int n = std::max(0, std::atoi(soak_env));
+        if (n > 0)
+        {
+            const int rc = run_soak(n, root);
+            check(rc == 0, "dual-mpv soak completed cleanly");
+        }
     }
 
     fs::remove_all(root, ec);

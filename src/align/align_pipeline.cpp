@@ -105,9 +105,9 @@ bool run_emissions_window(const std::vector<float> &audio_all, double win_start_
         error = "Alignment audio window is empty";
         return false;
     }
-    // Fixed-shape DML runs one 12 s chunk without overlap so the whole graph
-    // fuses on GPU (much faster than the dynamic 25 s/20 s overlap path);
-    // CPU and anchored runs keep the dynamic 25 s window with 5 s overlap.
+    // Fixed-shape DML runs one short chunk without overlap so the whole graph
+    // fuses on GPU (8 s was fastest on RX550; the dynamic 25 s/20 s overlap
+    // path is CPU-oriented). CPU and anchored runs keep 25 s / 5 s overlap.
     const int64_t model_fixed = model.fixed_sequence_samples();
     const double win_sec =
         model_fixed > 0 ? (double)model_fixed / (double)kAlignSampleRate : 25.0;
@@ -1215,8 +1215,8 @@ bool run_alignment(const AlignOptions &options, const ProgressCallback &progress
     }
 
     // Decide anchor strategy before loading the CTC session: DML uses a
-    // fixed 12 s sequence shape for full-song runs (single fused graph,
-    // lower dispatch overhead); line-anchored windows stay dynamic.
+    // fixed 8 s sequence shape for full-song runs (single fused graph, lower
+    // dispatch overhead); line-anchored windows stay dynamic.
     bool use_anchors = effective_anchors;
     if (use_anchors)
     {
@@ -1237,8 +1237,11 @@ bool run_alignment(const AlignOptions &options, const ProgressCallback &progress
     for (char &c : ep_lower)
         c = (char)std::tolower((unsigned char)c);
     const bool wants_dml = ep_lower.empty() || ep_lower == "auto" || ep_lower == "dml";
+    constexpr int kDmlFullSongChunkSec = 8;
     const int64_t fixed_ctc_samples =
-        (!use_anchors && wants_dml && dml_compiled()) ? (int64_t)12 * kAlignSampleRate : 0;
+        (!use_anchors && wants_dml && dml_compiled())
+            ? (int64_t)kDmlFullSongChunkSec * kAlignSampleRate
+            : 0;
     if (!ctc_model.load(align_model, options.ep, options.threads, error,
                         options.device_id, fixed_ctc_samples))
     {

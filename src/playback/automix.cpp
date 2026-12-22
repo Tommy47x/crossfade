@@ -527,7 +527,11 @@ std::vector<float> beat_mel_spectrogram(const std::vector<float> &audio)
     for (int i = 0; i < n_mels + 2; ++i)
         hz_points[(size_t)i] =
             slaney_mel_to_hz(mel_min + (mel_max - mel_min) * (double)i / (double)(n_mels + 1));
-    std::vector<double> filter((size_t)(n_fft / 2 + 1) * (size_t)n_mels, 0.0);
+    // Sparse triangular filterbank: each FFT bin touches only a few mel
+    // bands, so store non-zero weights per bin instead of scanning all 128
+    // bands per bin (about 15x fewer multiply-adds per frame).
+    std::vector<std::vector<std::pair<int, double>>> filter(
+        (size_t)(n_fft / 2 + 1));
     for (int k = 0; k <= n_fft / 2; ++k)
     {
         const double hz = (double)k * (double)sr / (double)n_fft;
@@ -538,8 +542,9 @@ std::vector<float> beat_mel_spectrogram(const std::vector<float> &audio)
             const double right = hz_points[(size_t)m + 2];
             const double up = center > left ? (hz - left) / (center - left) : 0.0;
             const double down = right > center ? (right - hz) / (right - center) : 0.0;
-            filter[(size_t)k * (size_t)n_mels + (size_t)m] =
-                std::max(0.0, std::min(up, down));
+            const double w = std::max(0.0, std::min(up, down));
+            if (w > 0.0)
+                filter[(size_t)k].emplace_back(m, w);
         }
     }
     const int pad = n_fft / 2;
@@ -581,15 +586,18 @@ std::vector<float> beat_mel_spectrogram(const std::vector<float> &audio)
         plan.transform(in.data(), out.data(), false, scratch);
         for (int k = 0; k <= n_fft / 2; ++k)
             amp[(size_t)k] = std::abs(out[(size_t)k]) / norm;
-        for (int m = 0; m < n_mels; ++m)
+        std::array<double, n_mels> mel{};
+        for (int k = 0; k <= n_fft / 2; ++k)
         {
-            double energy = 0.0;
-            for (int k = 0; k <= n_fft / 2; ++k)
-                energy += amp[(size_t)k] *
-                          filter[(size_t)k * (size_t)n_mels + (size_t)m];
-            result[(size_t)f * (size_t)n_mels + (size_t)m] =
-                (float)std::log1p(log_mul * std::max(energy, amin));
+            const double a = amp[(size_t)k];
+            if (a <= 0.0)
+                continue;
+            for (const auto &entry : filter[(size_t)k])
+                mel[(size_t)entry.first] += a * entry.second;
         }
+        for (int m = 0; m < n_mels; ++m)
+            result[(size_t)f * (size_t)n_mels + (size_t)m] =
+                (float)std::log1p(log_mul * std::max(mel[(size_t)m], amin));
     }
     return result;
 }
@@ -696,6 +704,16 @@ BeatOnnxResult run_beat_this_onnx(const std::string &model_path,
     }
     try
     {
+        std::string ep = options.ep;
+        for (char &c : ep)
+            c = (char)std::tolower((unsigned char)c);
+        const bool want_dml = ep.empty() || ep == "auto" || ep == "dml";
+        const bool strict = options.require_gpu || align::require_gpu();
+        if (strict && !want_dml)
+        {
+            res.error = "--require-gpu rejects --ep " + ep;
+            return res;
+        }
         const double sr_in = (double)kSampleRate;
         const double sr_out = 22050.0;
         const size_t out_n =
@@ -729,12 +747,7 @@ BeatOnnxResult run_beat_this_onnx(const std::string &model_path,
         opts.SetIntraOpNumThreads(std::min(threads, 8));
         opts.SetInterOpNumThreads(1);
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        std::string ep = options.ep;
-        for (char &c : ep)
-            c = (char)std::tolower((unsigned char)c);
-        const bool want_dml = ep.empty() || ep == "auto" || ep == "dml";
         bool used_dml = false;
-        const bool strict = options.require_gpu || align::require_gpu();
 #if defined(CROSSFADE_USE_DML) && defined(_WIN32)
         if (want_dml)
         {
@@ -1564,9 +1577,13 @@ bool parse_mix_analysis_json(const std::string &json, MixAnalysis &out,
     }
     out.mix_out_sec = root.get("mix_out_sec").as_double(0.0);
     out.mix_in_sec = root.get("mix_in_sec").as_double(0.0);
-    if (out.schema_version <= 0 || out.duration_sec <= 0.0)
+    if (out.schema_version <= 0 || !std::isfinite(out.duration_sec) ||
+        out.duration_sec <= 0.0 || !std::isfinite(out.bpm) ||
+        !std::isfinite(out.bpm_confidence) || !std::isfinite(out.mix_out_sec) ||
+        !std::isfinite(out.mix_in_sec) || !std::isfinite(out.trim_start_sec) ||
+        !std::isfinite(out.trim_end_sec))
     {
-        error = "Mix analysis JSON is missing required fields";
+        error = "Mix analysis JSON is missing required or finite fields";
         return false;
     }
     return true;
@@ -1666,10 +1683,33 @@ bool analyze_audio(const AnalyzeOptions &options, MixAnalysis &out,
                                  : options.beat_model;
     if (want_dsp)
         beat_model.clear();
+    if (options.require_gpu)
+    {
+        if (want_dsp)
+        {
+            error = "--require-gpu rejects --beat-backend dsp";
+            return false;
+        }
+        if (beat_model.empty() || !std::filesystem::is_regular_file(beat_model, ec))
+        {
+            error = "--require-gpu requires a Beat This! model file";
+            return false;
+        }
+        std::string ep_l = options.ep;
+        for (char &c : ep_l)
+            c = (char)std::tolower((unsigned char)c);
+        if (!(ep_l.empty() || ep_l == "auto" || ep_l == "dml"))
+        {
+            error = "--require-gpu rejects --ep " + options.ep;
+            return false;
+        }
+    }
     const std::string beat_id = beat_model_id_for(beat_model);
     const std::string cache_path =
         mix_cache_path(fp, beat_id);
-    if (!options.force)
+    // --require-gpu must actually exercise the GPU path; never satisfy it
+    // from a cached sidecar without running DirectML.
+    if (!options.force && !options.require_gpu)
     {
         const std::string text = read_all(cache_path);
         if (!text.empty())
@@ -2010,8 +2050,11 @@ void append_line_locked(const std::string &line)
 TransitionPlan make_simple(const PlannerInput &in, const char *reason)
 {
     double out_dur = in.out_duration_sec;
-    if (out_dur <= 0.0 && in.out)
+    if ((!std::isfinite(out_dur) || out_dur <= 0.0) && in.out &&
+        std::isfinite(in.out->duration_sec))
         out_dur = in.out->duration_sec;
+    if (!std::isfinite(out_dur) || out_dur < 0.0)
+        out_dur = 0.0;
     // Smart AutoMix never silently hard-cuts on missing/pending/stale/error
     // analysis: if the plain crossfade is disabled or 0 s, use a 4 s fallback.
     double dur = in.fallback_crossfade_sec > 0.05
@@ -2036,20 +2079,27 @@ TransitionPlan make_trim(const PlannerInput &in, const char *reason)
 {
     const MixAnalysis *o = in.out;
     const MixAnalysis *i = in.in;
-    double out_dur = in.out_duration_sec > 0.0
+    double out_dur = in.out_duration_sec > 0.0 && std::isfinite(in.out_duration_sec)
                          ? in.out_duration_sec
-                         : (o ? o->duration_sec : 0.0);
-    double in_dur = in.in_duration_sec > 0.0
+                         : (o && std::isfinite(o->duration_sec) ? o->duration_sec : 0.0);
+    double in_dur = in.in_duration_sec > 0.0 && std::isfinite(in.in_duration_sec)
                         ? in.in_duration_sec
-                        : (i ? i->duration_sec : 0.0);
-    if (!o || !i || out_dur <= 0.0 || in_dur <= 0.0)
+                        : (i && std::isfinite(i->duration_sec) ? i->duration_sec : 0.0);
+    if (!o || !i || !std::isfinite(out_dur) || !std::isfinite(in_dur) ||
+        out_dur <= 0.0 || in_dur <= 0.0)
         return make_simple(in, reason);
+    const double o_trim_end =
+        std::isfinite(o->trim_end_sec) && o->trim_end_sec > 0.0 ? o->trim_end_sec
+                                                                 : out_dur;
+    const double i_trim_start =
+        std::isfinite(i->trim_start_sec) && i->trim_start_sec > 0.0
+            ? i->trim_start_sec
+            : 0.0;
     const double out_trim = in.trim_silence
-                                ? clampd(o->trim_end_sec > 0.0 ? o->trim_end_sec : out_dur,
-                                         0.0, out_dur)
+                                ? clampd(o_trim_end, 0.0, out_dur)
                                 : out_dur;
     const double in_trim = in.trim_silence
-                               ? clampd(i->trim_start_sec, 0.0, std::max(0.0, in_dur - 0.2))
+                               ? clampd(i_trim_start, 0.0, std::max(0.0, in_dur - 0.2))
                                : 0.0;
     double dur = 2.4;
     if (in.transition_length == 1)
@@ -2081,7 +2131,11 @@ TransitionPlan make_trim(const PlannerInput &in, const char *reason)
 
 double snap_to_incoming_grid(const MixAnalysis &in, double t, double limit)
 {
-    double best = t;
+    if (!std::isfinite(t))
+        t = 0.0;
+    if (!std::isfinite(limit) || limit < 0.0)
+        limit = 0.0;
+    double best = clampd(t, 0.0, std::max(0.0, limit - 0.05));
     double best_d = 1e9;
     const auto &grid = !in.downbeat_times.empty() ? in.downbeat_times : in.beat_times;
     for (double b : grid)
@@ -2106,9 +2160,16 @@ double average_energy_curve(const MixAnalysis *a)
     if (!a || a->energy_curve.empty())
         return 0.5;
     double sum = 0.0;
+    int count = 0;
     for (float v : a->energy_curve)
-        sum += v;
-    return sum / (double)a->energy_curve.size();
+    {
+        if (std::isfinite((double)v))
+        {
+            sum += (double)v;
+            ++count;
+        }
+    }
+    return count > 0 ? sum / (double)count : 0.5;
 }
 
 double first_vocal_of(const MixAnalysis &a)
@@ -2140,7 +2201,8 @@ double last_vocal_of(const MixAnalysis &a)
 double vocal_clash_score_at(const MixAnalysis &o, const MixAnalysis &i,
                             double out_start, double in_start, double dur)
 {
-    if (dur <= 0.0)
+    if (!std::isfinite(dur) || !std::isfinite(out_start) ||
+        !std::isfinite(in_start) || dur <= 0.0)
         return 0.0;
     const double out_end = last_vocal_of(o);
     const double in_begin = first_vocal_of(i);
@@ -2161,10 +2223,14 @@ TransitionPlan plan_transition(const PlannerInput &in)
 {
     double out_dur = in.out_duration_sec;
     double in_dur = in.in_duration_sec;
-    if (out_dur <= 0.0 && in.out)
+    if ((!std::isfinite(out_dur) || out_dur <= 0.0) && in.out)
         out_dur = in.out->duration_sec;
-    if (in_dur <= 0.0 && in.in)
+    if ((!std::isfinite(in_dur) || in_dur <= 0.0) && in.in)
         in_dur = in.in->duration_sec;
+    if (!std::isfinite(out_dur) || out_dur < 0.0)
+        out_dur = 0.0;
+    if (!std::isfinite(in_dur) || in_dur < 0.0)
+        in_dur = 0.0;
 
     if (in.respect_album_order && in.same_album_consecutive)
         return make_gapless(out_dur, "same-album consecutive track");
@@ -2178,14 +2244,23 @@ TransitionPlan plan_transition(const PlannerInput &in)
         return make_simple(in, "missing mix analysis");
     const MixAnalysis &o = *in.out;
     const MixAnalysis &i = *in.in;
-    if (o.duration_sec <= 0.0 || i.duration_sec <= 0.0)
+    if (!std::isfinite(o.duration_sec) || !std::isfinite(i.duration_sec) ||
+        o.duration_sec <= 0.0 || i.duration_sec <= 0.0)
         return make_simple(in, "invalid mix analysis");
 
-    if (o.bpm <= 0.0 || i.bpm <= 0.0)
+    if (!std::isfinite(o.bpm) || !std::isfinite(i.bpm) || o.bpm <= 0.0 ||
+        i.bpm <= 0.0)
         return make_simple(in, "missing BPM analysis");
+    if (!std::isfinite(o.bpm_confidence) || !std::isfinite(i.bpm_confidence))
+        return make_simple(in, "invalid beat confidence");
     if (o.bpm_confidence < kHighBeatConfidence ||
         i.bpm_confidence < kHighBeatConfidence)
-        return make_trim(in, "low beat confidence: smart trim fade");
+        return make_simple(in, "low beat confidence: plain crossfade");
+
+    const double o_mix_out =
+        std::isfinite(o.mix_out_sec) && o.mix_out_sec > 0.0 ? o.mix_out_sec : 0.0;
+    const double o_energy = average_energy_curve(&o);
+    const double i_energy = average_energy_curve(&i);
 
     if (in.fullscreen_video || std::fabs(in.playback_speed - 1.0) > 1e-4)
         return make_trim(in, "video/custom speed: smart trim fade");
@@ -2197,8 +2272,7 @@ TransitionPlan plan_transition(const PlannerInput &in)
     if (key_score < 0.45)
         return make_trim(in, "clashing keys: smart trim fade");
 
-    const double avg_energy =
-        0.5 * (average_energy_curve(&o) + average_energy_curve(&i));
+    const double avg_energy = 0.5 * (o_energy + i_energy);
     const bool tempo_neutral = std::fabs(match.ratio - 1.0) <= 0.02;
 
     if (tempo_neutral && avg_energy < 0.45)
@@ -2215,10 +2289,12 @@ TransitionPlan plan_transition(const PlannerInput &in)
         if (out_dur > 0.0)
             dur = std::min(dur, std::max(2.0, out_dur * 0.75));
         dur = clampd(dur, 2.0, 8.0);
-        double out_start = o.mix_out_sec > 0.0 ? o.mix_out_sec
-                                               : std::max(0.0, out_dur - dur);
+        double out_start = o_mix_out > 0.0 ? o_mix_out
+                                           : std::max(0.0, out_dur - dur);
         out_start = clampd(out_start, 0.0, std::max(0.0, out_dur - dur));
-        double in_start = snap_to_incoming_grid(i, std::max(0.0, i.mix_in_sec), in_dur);
+        const double i_mix_in =
+            std::isfinite(i.mix_in_sec) && i.mix_in_sec > 0.0 ? i.mix_in_sec : 0.0;
+        double in_start = snap_to_incoming_grid(i, i_mix_in, in_dur);
         double clash = vocal_clash_score_at(o, i, out_start, in_start, dur);
         if (clash > 0.35)
         {
@@ -2285,11 +2361,13 @@ TransitionPlan plan_transition(const PlannerInput &in)
         duration = std::max(2.0, out_dur * 0.5);
         bars = std::max(1.0, std::round(duration / (4.0 * 60.0 / o.bpm)));
     }
-    double out_start = o.mix_out_sec;
+    double out_start = o_mix_out;
     if (out_start <= 0.0)
         out_start = std::max(0.0, out_dur - duration);
     out_start = clampd(out_start, 0.0, std::max(0.0, out_dur - duration));
-    double in_start = snap_to_incoming_grid(i, std::max(0.0, i.mix_in_sec), in_dur);
+    const double i_mix_in =
+        std::isfinite(i.mix_in_sec) && i.mix_in_sec > 0.0 ? i.mix_in_sec : 0.0;
+    double in_start = snap_to_incoming_grid(i, i_mix_in, in_dur);
     double clash = vocal_clash_score_at(o, i, out_start, in_start, duration);
     if (clash > 0.35)
     {
@@ -2345,7 +2423,6 @@ void set_last_decision_line(const std::string &line)
 {
     std::lock_guard<std::mutex> lock(g_last_decision_mutex);
     g_last_decision_line = line;
-    append_line_locked(line);
 }
 
 std::string last_decision_line()

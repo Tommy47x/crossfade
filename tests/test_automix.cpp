@@ -1,9 +1,13 @@
 #include "playback/automix.h"
+#include "align/align_cache.h"
 #include "test_util.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -120,8 +124,9 @@ int main()
             PlannerInput in = base;
             in.in = &low;
             const TransitionPlan p = plan_transition(in);
-            check(p.mode == TransitionMode::TrimCrossfade,
-                  "low beat confidence falls back to SmartTrimFade");
+            check(p.mode == TransitionMode::SimpleCrossfade &&
+                      p.mode != TransitionMode::Gapless,
+                  "low beat confidence falls back to plain Crossfade");
         }
         {
             PlannerInput in = base;
@@ -430,6 +435,165 @@ int main()
                   "incomplete sidecar rejected");
         }
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // ---- NaN/inf planner robustness + parser fuzz / cache rejection ----
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        auto expect_safe = [&](const MixAnalysis &a, const MixAnalysis &b,
+                               const char *label) {
+            PlannerInput in;
+            in.out = &a;
+            in.in = &b;
+            in.out_duration_sec = a.duration_sec;
+            in.in_duration_sec = b.duration_sec;
+            in.fallback_crossfade_sec = 4.0;
+            const TransitionPlan p = plan_transition(in);
+            const bool finite = std::isfinite(p.out_start_sec) &&
+                                std::isfinite(p.in_start_sec) &&
+                                std::isfinite(p.duration_sec) &&
+                                std::isfinite(p.target_speed_ratio);
+            check(finite && p.mode != TransitionMode::Gapless && p.duration_sec >= 0.0,
+                  label);
+        };
+        {
+            MixAnalysis a = good_analysis(240.0, 128.0, "8B");
+            MixAnalysis b = good_analysis(220.0, 124.0, "9B");
+            a.bpm = nan;
+            expect_safe(a, b, "NaN BPM falls back to safe finite plain plan");
+        }
+        {
+            MixAnalysis a = good_analysis(240.0, 128.0, "8B");
+            MixAnalysis b = good_analysis(220.0, 124.0, "9B");
+            a.bpm_confidence = nan;
+            expect_safe(a, b, "NaN confidence falls back safely");
+        }
+        {
+            MixAnalysis a = good_analysis(240.0, 128.0, "8B");
+            MixAnalysis b = good_analysis(220.0, 124.0, "9B");
+            a.duration_sec = inf;
+            expect_safe(a, b, "infinite duration falls back safely");
+        }
+        {
+            MixAnalysis a = good_analysis(240.0, 128.0, "8B");
+            MixAnalysis b = good_analysis(220.0, 124.0, "9B");
+            a.mix_out_sec = nan;
+            a.mix_in_sec = inf;
+            a.trim_end_sec = nan;
+            a.last_vocal_sec = nan;
+            a.first_vocal_sec = nan;
+            a.energy_curve = {nan, inf, -inf, 0.5f};
+            b.mix_in_sec = nan;
+            expect_safe(a, b, "NaN cues/vocal/energy still produce finite plan");
+        }
+        {
+            // Parser fuzz: truncations and deterministic byte mutations must
+            // never crash, and inf/NaN-like JSON numbers must be rejected.
+            const std::filesystem::path dir =
+                std::filesystem::temp_directory_path() / "crossfade_fuzz_automix";
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            std::filesystem::create_directories(dir, ec);
+            MixAnalysis a = good_analysis(60.0, 120.0, "8B");
+            const std::string p = (dir / "valid.json").string();
+            std::string err;
+            check(save_mix_analysis_json(p, a, err), "save valid fuzz seed");
+            std::FILE *f = std::fopen(p.c_str(), "rb");
+            std::string raw;
+            if (f)
+            {
+                char buf[512];
+                size_t n = 0;
+                while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+                    raw.append(buf, n);
+                std::fclose(f);
+            }
+            check(!raw.empty(), "read fuzz seed");
+            bool truncated_ok = true;
+            for (size_t cut = 0; cut < raw.size(); cut += 3)
+            {
+                MixAnalysis tmp;
+                std::string e;
+                parse_mix_analysis_json(raw.substr(0, cut), tmp, e);
+                if (cut < raw.size() / 2)
+                {
+                    // Ensure a genuinely incomplete prefix is rejected.
+                    if (tmp.duration_sec > 0.0 && tmp.schema_version > 0 &&
+                        cut + 16 < raw.size())
+                        truncated_ok = false;
+                }
+            }
+            check(truncated_ok, "truncated sidecar prefixes rejected");
+            uint32_t rng = 0x9e3779b9u;
+            bool mutation_ok = true;
+            for (int iter = 0; iter < 400 && !raw.empty(); ++iter)
+            {
+                std::string m = raw;
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                const size_t pos = rng % m.size();
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                const char alphabet[] = "{}[]\",:0123456789eE-+abcXYZ";
+                m[pos] = alphabet[rng % (sizeof(alphabet) - 1)];
+                MixAnalysis tmp;
+                std::string e;
+                if (parse_mix_analysis_json(m, tmp, e))
+                {
+                    if (!std::isfinite(tmp.duration_sec) ||
+                        !std::isfinite(tmp.bpm) ||
+                        !std::isfinite(tmp.bpm_confidence))
+                        mutation_ok = false;
+                }
+            }
+            check(mutation_ok, "mutated sidecars parse safely or are rejected");
+            MixAnalysis inf_side;
+            std::string inf_err;
+            const bool inf_parsed = parse_mix_analysis_json(
+                "{\"schema_version\":2,\"analyzer_schema_version\":2,"
+                "\"audio_fingerprint\":\"fp\",\"duration_sec\":1e999,"
+                "\"bpm\":120.0,\"bpm_confidence\":0.9}",
+                inf_side, inf_err);
+            check(!inf_parsed, "non-finite duration JSON rejected");
+
+            // Cache path: valid schema/analyzer accepted, stale analyzer
+            // schema or corrupt JSON rejected by mix_cache_contains/load.
+#ifdef _WIN32
+            _putenv_s("CROSSFADE_MIX_CACHE_DIR", (dir / "mixcache").string().c_str());
+#else
+            setenv("CROSSFADE_MIX_CACHE_DIR", (dir / "mixcache").string().c_str(), 1);
+#endif
+            std::filesystem::create_directories(dir / "mixcache", ec);
+            const std::string audio = p; // any existing file gives a fingerprint
+            const std::string fp = align::audio_fingerprint(audio);
+            MixAnalysis seed = a;
+            seed.audio_fingerprint = fp;
+            const std::string cache_file = mix_cache_path(fp, "builtin-dsp");
+            check(save_mix_analysis_json(cache_file, seed, err),
+                  "save valid mix cache sidecar");
+            MixAnalysis loaded;
+            check(load_cached_mix_analysis(audio, "", loaded) &&
+                      mix_cache_contains(audio, ""),
+                  "current schema/analyzer cache accepted");
+            seed.analyzer_schema_version = kAnalyzerSchemaVersion + 1;
+            check(save_mix_analysis_json(cache_file, seed, err),
+                  "save stale analyzer sidecar");
+            check(!load_cached_mix_analysis(audio, "", loaded) &&
+                      !mix_cache_contains(audio, ""),
+                  "stale analyzer schema cache rejected");
+            seed = a;
+            seed.audio_fingerprint = fp;
+            check(save_mix_analysis_json(cache_file, seed, err),
+                  "save valid sidecar again");
+            testutil::write_file(cache_file, "{broken");
+            check(!load_cached_mix_analysis(audio, "", loaded) &&
+                      !mix_cache_contains(audio, ""),
+                  "corrupt mix cache sidecar rejected");
+            std::filesystem::remove_all(dir, ec);
+        }
     }
 
     if (testutil::failures == 0)

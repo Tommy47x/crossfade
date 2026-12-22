@@ -83,6 +83,8 @@ std::string profile_summary()
 void profile_log(const char *prefix)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_order.empty())
+        return;
     std::fprintf(stderr, "[%s]", prefix ? prefix : "timing");
     for (const std::string &stage : g_order)
     {
