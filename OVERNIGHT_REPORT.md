@@ -2,7 +2,9 @@
 
 Date: 2026-12-22
 Branch: `overnight/hardening` (based on `main` @ `12a9c34`, untouched)
-Status: **Release Blocked** (branch left unmerged; no tag, push or release created)
+Status: Overnight gates originally recorded as **Release Blocked** below.
+Subsequent explicit maintainer instruction overrode the release gate; this
+branch is merged and released as `v0.8.1` (see `CHANGELOG.md`).
 
 ## Commit Log (branch only)
 
@@ -122,9 +124,13 @@ Read-only / licensing audit:
 - **Beat This GPU speedup**: DirectML works with fixed session and synthetic validation, but on RX550 it is only ~5 % faster than CPU inference (8.46 s vs 8.90 s for 4 min). No third optimization avenue succeeded beyond sparse Mel (~9 % total speedup) and 1500-frame fixed shape.
 - **DML CTC speedup >1.52×**: chunk-size sweep (12/10/8/6 s, fixed-25 s/dynamic earlier) plateaued at ~28.9 s inference / ~31.4 s total on RX550; no further gains after 3 optimization attempts (per-chunk attention/bandwidth bound, GPU ~88 % utilized).
 
-## Release Blocked
+## Release Blocked (overnight gate state)
 
-Release `v0.8.1` was **not** created, merged, tagged, or pushed. Exact blockers:
+> Note: the blockers below were the state at the end of automated hardening.
+> After explicit maintainer instruction, `v0.8.1` was merged, tagged and
+> pushed with the foreground-GPU Auto-Sync yield included.
+
+Release `v0.8.1` was **not** created at the overnight gate.
 
 1. **Phase 1 "major speedup" gate**: End-to-end GPU lyric sync is verified (`DirectML adapter 0 RX550`, GPU avg 87.9 %, strict `--require-gpu` fails loudly), but apples-to-apples speedup with current ORT 1.24.4 is only **~1.5×** (**1.52× normal: CPU 46.82 s → DML 30.89 s wall; 1.45–1.49× under GPU-counter sampling: 31.38 s total / 32.25 s wall**). This does not meet an honest "major speedup" threshold; earlier ~1.8–1.9× figure compared against an older CPU runtime. Further hardware/algorithm optimization or explicit acceptance of ~1.5× is required.
 2. **No GitHub release tooling**: `gh` CLI is not installed in this environment; even with gates met, publishing would require another authenticated path. No `v0.8.1` tag/merge/push was attempted (respecting strict git rule).
