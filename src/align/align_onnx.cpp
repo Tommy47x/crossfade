@@ -545,12 +545,9 @@ bool create_session(const std::string &model_path, const std::string &ep, int th
                     std::string shape_str;
                     for (int64_t d : st.input_shapes.back())
                         shape_str += (shape_str.empty() ? "" : ",") + std::to_string(d);
-                    std::string sym_str;
-                    for (const char *s : tensor_info.GetSymbolicDimensions())
-                        sym_str += (sym_str.empty() ? "" : ",") + std::string(s ? s : "");
-                    std::fprintf(stderr, "[onnx] input %s shape=[%s] symbolic=[%s]\n",
+                    std::fprintf(stderr, "[onnx] input %s shape=[%s]\n",
                                  st.input_names_storage.back().c_str(),
-                                 shape_str.c_str(), sym_str.c_str());
+                                 shape_str.c_str());
                 }
             }
             for (size_t i = 0; i < nout; ++i)
