@@ -218,6 +218,17 @@ struct Runtime
     uint64_t prev_proc_tick = 0;
     bool have_cpu = false;
     double cpu_ema = -1.0;
+    // Fallback idle tracking. Some Windows sessions (remote/automation/
+    // phantom input) keep GetLastInputInfo() pinned near 0 even when the
+    // pointer and foreground window never change. Track quiet time from
+    // actual pointer/window/button changes and use it once the API proves
+    // stuck pinned at zero.
+    bool idle_probe_init = false;
+    POINT last_cursor{};
+    HWND last_foreground = nullptr;
+    ULONGLONG quiet_since = 0;
+    double last_api_idle = -1.0;
+    int api_pinned_zero_samples = 0;
 #else
     uint64_t prev_total = 0, prev_idle = 0;
     bool have_cpu = false;
@@ -345,14 +356,76 @@ void sample_windows(Runtime &rt, Snapshot &snap, const Config &cfg, int device_i
             snap.battery_saver = true;
     }
 
-    // User idle time.
+    // User idle time. Trust GetLastInputInfo()
+    // while it advances; if it stays pinned near 0 despite an unchanged
+    // pointer/foreground window, fall back to observed quiet time so idle
+    // backfill still starts on sessions with phantom input.
     LASTINPUTINFO lii{};
     lii.cbSize = sizeof(lii);
+    double api_idle = -1.0;
     if (GetLastInputInfo(&lii))
     {
         const DWORD now_tick = GetTickCount();
         if (now_tick >= lii.dwTime)
-            snap.idle_seconds = (double)(now_tick - lii.dwTime) / 1000.0;
+            api_idle = (double)(now_tick - lii.dwTime) / 1000.0;
+    }
+    const ULONGLONG tick64 = GetTickCount64();
+    POINT cur{};
+    const bool have_cursor = GetCursorPos(&cur) != 0;
+    const HWND fg = GetForegroundWindow();
+    bool pointer_moved = false;
+    bool foreground_changed = false;
+    if (rt.idle_probe_init)
+    {
+        if (have_cursor && (cur.x != rt.last_cursor.x || cur.y != rt.last_cursor.y))
+            pointer_moved = true;
+        if (fg != rt.last_foreground)
+            foreground_changed = true;
+    }
+    else
+    {
+        rt.idle_probe_init = true;
+        rt.quiet_since = tick64;
+    }
+    bool button_down = false;
+    for (int vk : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+                   VK_RETURN, VK_SPACE, VK_SHIFT, VK_CONTROL, VK_MENU})
+    {
+        if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+        {
+            button_down = true;
+            break;
+        }
+    }
+    // Also treat any currently held normal key as activity (letters/digits/
+    // arrows) so held-key navigation is never mistaken for idle fallback.
+    if (!button_down)
+    {
+        for (int vk = 'A'; vk <= 'Z' && !button_down; ++vk)
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                button_down = true;
+        for (int vk = VK_LEFT; vk <= VK_DOWN && !button_down; ++vk)
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                button_down = true;
+    }
+    if (pointer_moved || foreground_changed || button_down)
+        rt.quiet_since = tick64;
+    if (have_cursor)
+        rt.last_cursor = cur;
+    rt.last_foreground = fg;
+    if (api_idle >= 0.0)
+    {
+        if (api_idle < 1.0)
+            ++rt.api_pinned_zero_samples;
+        else
+            rt.api_pinned_zero_samples = 0;
+        rt.last_api_idle = api_idle;
+        const double quiet_sec =
+            rt.quiet_since > 0 ? (double)(tick64 - rt.quiet_since) / 1000.0 : 0.0;
+        if (rt.api_pinned_zero_samples >= 4)
+            snap.idle_seconds = quiet_sec;
+        else
+            snap.idle_seconds = api_idle;
     }
 
     // CPU load: system-wide minus Crossfade's own share, smoothed over polls.
