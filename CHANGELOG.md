@@ -2,6 +2,29 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.8.0 - 2026-12-22
+
+### New
+
+- **Polish across library and playback views.** Refined the Artist page, album
+  viewer and song About panel; added balanced circular Artist recommendations,
+  cleaner metadata cards, clickable artist links and richer album details.
+- **Enhanced timeline and chapter navigation.** Seek bars now show clean
+  chapter markers, chapter hover highlights and consistent tooltip timestamps
+  across the dock, inline bar and fullscreen lyrics dock.
+- **Lyrics panel refinements.** Smoother text edge fades, cleaner spacing and
+  adaptive immersive lyrics rendering.
+- **Echo playback effect.** Added a configurable echo effect with quick access
+  in the bottom-bar More menu and delay, decay and mix controls in Settings.
+- **Context menu animation.** The track right-click menu now opens with a
+  steady fade instead of a geometry scale.
+
+### Fixes
+
+- Downloaded audio metadata, artist links and chapter caches handle missing or
+  stale fields more cleanly.
+- Album and Artist history navigation restores scroll position consistently.
+
 ## 0.7.8 - 2026-12-21
 
 ### New
