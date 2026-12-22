@@ -2,6 +2,39 @@
 
 All notable changes to crossfade are documented here.
 
+## 0.8.1 - 2026-12-22
+
+### New
+
+- **DirectML GPU lyric sync.** `crossfade-align` can run the CTC aligner on
+  DirectML with fixed-shape GPU inference and per-stage timing, while
+  `--require-gpu` fails loudly if the GPU path is unavailable.
+- **GPU AutoMix analysis.** Beat This! ONNX beat/downbeat inference with
+  adaptive profiles, structure sections, drum-suppressed key detection and
+  vocal-clash cues; built-in DSP remains the offline fallback.
+- **F3 AutoMix Inspector and F4 Auto-Sync Inspector.** Session-only developer
+  overlays (default off, zero work while closed) with live planner,
+  analysis, queue, governor and helper state; the native backend window moved
+  to F5.
+
+### Fixes
+
+- **Smooth lyrics sweep.** Replaced the hard mid-word highlight clip with a
+  feathered horizontal alpha wipe in the docked Lyrics panel and fullscreen
+  lyrics, including `[bg:...]` backing-vocal spans. Sweep position follows
+  exact word/syllable layout pixels with tight monotonic smoothing, active
+  word lift and UTF-8-safe glyph rendering.
+- **Responsive Auto-Sync.** Automatic background GPU sync now yields to CPU
+  while the Crossfade window is open/visible, keeping UI frames smooth; GPU
+  work resumes when the window is minimized or hidden. Fixed the synced-count
+  indicator and propagated the selected execution provider to AutoMix
+  analysis jobs.
+- Hardened mix-analysis sidecar parsing, planner NaN/inf guards, cache
+  invalidation, strict GPU rejection paths and dual-mpv transition soak
+  coverage.
+- Removed legacy mpv `audio-crossfade` property probing that logged harmless
+  missing-property noise on current mpv builds.
+
 ## 0.8.0 - 2026-12-22
 
 ### New
