@@ -60,6 +60,7 @@ void automix_log(const std::string &line)
     std::fprintf(stderr, "[AutoMix] %s\n", line.c_str());
     std::fflush(stderr);
     diagnostics::log("automix", line);
+    automix::push_log_line(line);
 }
 
 bool automix_bass_swap_supported()
@@ -98,6 +99,7 @@ void automix_reset_for_interruption()
     const bool was_automix = g_cf.automix_active;
     g_cf.automix_active = false;
     g_cf.automix_next_title.clear();
+    g_cf.automix_next_id.clear();
     g_cf.mix_plan = automix::TransitionPlan{};
     const double speed = std::max(0.25, (double)g_state.settings.playback_speed);
     if (g_player)
@@ -2134,6 +2136,7 @@ void promote_fade_player_to_main()
     const double user_speed = std::max(0.25, (double)g_state.settings.playback_speed);
     g_cf.automix_active = false;
     g_cf.automix_next_title.clear();
+    g_cf.automix_next_id.clear();
     g_cf.mix_plan = automix::TransitionPlan{};
     g_automix_last_in_speed = -999.0;
     g_automix_last_out_speed = -999.0;
@@ -2719,6 +2722,7 @@ void maybe_start_crossfade()
             g_cf.mix_plan = plan;
             g_cf.automix_active = true;
             g_cf.automix_next_title = consumed.title;
+            g_cf.automix_next_id = consumed.id;
             g_state.current_track_start_offset = plan.in_start_sec;
             g_state.automix_active = true;
             g_state.automix_next_title = consumed.title;
@@ -2877,6 +2881,7 @@ void maybe_start_crossfade()
     g_cf.automix_active = false;
     g_cf.mix_plan = automix::TransitionPlan{};
     g_cf.automix_next_title.clear();
+    g_cf.automix_next_id.clear();
     g_cf.pending = true;
     g_cf.start = std::chrono::steady_clock::now();
     g_state.current_track_start_offset = 0.0;
@@ -3137,6 +3142,7 @@ void handle_player_event(const std::string &event, MprisPlayer *mpris)
                 std::max(0.25, (double)g_state.settings.playback_speed);
             g_cf.automix_active = false;
             g_cf.automix_next_title.clear();
+    g_cf.automix_next_id.clear();
             g_cf.mix_plan = automix::TransitionPlan{};
             g_automix_last_in_speed = -999.0;
             g_automix_last_out_speed = -999.0;
@@ -3181,6 +3187,7 @@ void handle_player_event(const std::string &event, MprisPlayer *mpris)
             g_cf.mix_plan = automix::TransitionPlan{};
             g_cf.automix_active = false;
             g_cf.automix_next_title.clear();
+    g_cf.automix_next_id.clear();
             g_cf.track = Track{};
             g_cf.index = -1;
             automix_log("abort reason=outgoing-eof-before-standby manual=" +

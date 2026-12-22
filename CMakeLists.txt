@@ -279,6 +279,7 @@ set(SOURCES
     src/app/warm_start.cpp
     src/app/data_transfer.cpp
     src/app/auto_sync.cpp
+    src/app/inspector_format.cpp
     src/app/sync_queue.cpp
     src/app/sync_governor.cpp
     src/core/power.cpp
@@ -334,6 +335,7 @@ set(SOURCES
     src/ui/ui_auto_sync.cpp
     src/ui/ui_backend_debug.cpp
     src/ui/ui_native_backend.cpp
+    src/ui/ui_inspectors.cpp
     src/net/texture.cpp
     src/data/writeback.cpp
     src/party/party.cpp
@@ -640,7 +642,8 @@ if(CROSSFADE_BUILD_TESTS)
     add_test(NAME align COMMAND test_align)
 
     add_executable(test_sync_scheduler tests/test_sync_scheduler.cpp
-        src/app/sync_governor.cpp src/app/sync_queue.cpp)
+        src/app/sync_governor.cpp src/app/sync_queue.cpp
+        src/app/inspector_format.cpp)
     p100_test(test_sync_scheduler)
     if(WIN32)
         target_link_libraries(test_sync_scheduler shell32 dxgi)

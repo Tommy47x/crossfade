@@ -34,6 +34,7 @@ struct State
     automix::TransitionPlan mix_plan;
     bool automix_active = false;
     std::string automix_next_title;
+    std::string automix_next_id;
 
     void clear_track()
     {

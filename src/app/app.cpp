@@ -1652,6 +1652,10 @@ int app_run(int argc, char **argv)
         // without overriding the active cadence or forcing 60 FPS on its own.
         if (auto_sync_busy)
             interval_ms = std::min<long long>(interval_ms, 120);
+        // Developer overlays are opt-in; while open they refresh live at 10 Hz
+        // and while closed they have no effect on wakeups or rendering.
+        if (g_state.show_automix_inspector || g_state.show_autosync_inspector)
+            interval_ms = std::min<long long>(interval_ms, 100);
 
         interval_ms = std::min<long long>(interval_ms,
                                           tunable_int("ui.frame_safety_ms"));
@@ -1953,6 +1957,16 @@ int app_run(int argc, char **argv)
                     else if (hit("native_backend_debug"))
                     {
                         g_state.show_native_backend_debug = !g_state.show_native_backend_debug;
+                        g_state.repaint_requested = true;
+                    }
+                    else if (hit("automix_inspector"))
+                    {
+                        g_state.show_automix_inspector = !g_state.show_automix_inspector;
+                        g_state.repaint_requested = true;
+                    }
+                    else if (hit("autosync_inspector"))
+                    {
+                        g_state.show_autosync_inspector = !g_state.show_autosync_inspector;
                         g_state.repaint_requested = true;
                     }
                     else if (hit("settings"))
@@ -3472,6 +3486,8 @@ int app_run(int argc, char **argv)
 
             draw_backend_debug(g_state);
             draw_native_backend_window(g_state);
+            draw_automix_inspector(g_state);
+            draw_autosync_inspector(g_state);
 
             // Video: the page computed the on-screen size while building the
             // UI; decode/upload the next frame now, before the ImGui draw

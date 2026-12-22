@@ -314,8 +314,12 @@ struct AppState
     int hovered_track_frame = 0;
     // Backend debug window (live command log). Session-only; never persisted.
     bool show_backend_debug = false;
-    // Native (C++) backend: session, timings and per-resolve traces. F3.
+    // Native (C++) backend: session, timings and per-resolve traces. F5.
     bool show_native_backend_debug = false;
+    // Developer overlays (session-only, never persisted): F3 AutoMix
+    // Inspector and F4 Auto-Sync Inspector. Default OFF; zero work while off.
+    bool show_automix_inspector = false;
+    bool show_autosync_inspector = false;
     // Party view: fullscreen QR takeover. Session-only; never persisted.
     bool party_fullscreen = false;
     // Lyrics immersive view: full-window, effects-driven lyrics takeover.

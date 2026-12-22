@@ -1,3 +1,4 @@
+#include "app/inspector_format.h"
 #include "app/sync_governor.h"
 #include "app/sync_queue.h"
 #include "test_util.h"
@@ -226,6 +227,61 @@ int main()
         check(!q6.peek_ready(204.0, 6.0, out), "promotion restarts dwell");
         check(q6.pop_ready(206.0, 6.0, out) && out.tier == Tier::NowPlaying,
               "promoted now-playing entry wins");
+    }
+
+    // ---- F4 Auto-Sync Inspector snapshot formatter ----
+    {
+        inspector::AutosyncSnapshot s;
+        s.enabled = true;
+        s.onnx_compiled = true;
+        s.busy = true;
+        s.auto_started = true;
+        s.tier = 3;
+        s.kind = 1;
+        s.track_id = "abc123";
+        s.stage = "Analyzing";
+        s.percent = 42;
+        s.synced = 7;
+        s.total = 20;
+        s.governor_reason = "Idle backfill";
+        s.paused_one_hour = true;
+        s.pause_remaining_sec = 3599.0;
+        s.queue_now = 1;
+        s.queue_upnext = 0;
+        s.queue_backfill = 4;
+        s.cpu_pct = 18.5;
+        s.gpu_pct = 40.0;
+        s.free_vram_mb = 1200;
+        s.total_vram_mb = 4096;
+        s.idle_sec = 420.0;
+        s.last_error = "decode failed";
+        s.ep = "dml";
+        s.threads = 8;
+        const std::string line = inspector::format_autosync_snapshot(s);
+        check(line.find("state=Running") != std::string::npos &&
+                  line.find("tier=3") != std::string::npos &&
+                  line.find("kind=mix") != std::string::npos &&
+                  line.find("track=abc123") != std::string::npos &&
+                  line.find("percent=42") != std::string::npos &&
+                  line.find("sync=7/20") != std::string::npos,
+              "F4 snapshot formatter carries scheduler state");
+        check(line.find("paused_1h=1") != std::string::npos &&
+                  line.find("queue=1/0/4") != std::string::npos &&
+                  line.find("cpu=18.5") != std::string::npos &&
+                  line.find("gpu=40.0") != std::string::npos &&
+                  line.find("vram=1200/4096") != std::string::npos &&
+                  line.find("error=\"decode failed\"") != std::string::npos &&
+                  line.find("ep=dml") != std::string::npos,
+              "F4 snapshot formatter carries governor/queue/helper fields");
+        inspector::AutosyncSnapshot idle;
+        idle.busy = false;
+        idle.synced = 1;
+        idle.total = 2;
+        const std::string idle_line = inspector::format_autosync_snapshot(idle);
+        check(idle_line.find("state=Idle") != std::string::npos &&
+                  idle_line.find("paused_1h=0") != std::string::npos &&
+                  idle_line.find("state=Running") == std::string::npos,
+              "F4 idle snapshot omits running state");
     }
 
     if (testutil::failures == 0)

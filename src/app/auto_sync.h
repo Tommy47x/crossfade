@@ -1,6 +1,7 @@
 #pragma once
 
 #include "align_types.h"
+#include "inspector_format.h"
 #include "ui.h"
 
 #include <string>
@@ -36,6 +37,8 @@ double pause_remaining_seconds();
 // Returns "On battery", "Fullscreen/game", ... or empty when calm, plus live
 // stats for the Settings card.
 std::string governor_reason(AppState &state);
+// F4 Auto-Sync Inspector snapshot (only called while the overlay is open).
+inspector::AutosyncSnapshot inspector_snapshot(AppState &state);
 bool studio_result_matches(const std::string &track_id);
 int result_line_count();
 std::string result_line_text(int index);

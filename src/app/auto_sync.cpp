@@ -2207,6 +2207,85 @@ std::string governor_reason(AppState &state)
     return g_gov_reason;
 }
 
+inspector::AutosyncSnapshot inspector_snapshot(AppState &state)
+{
+    inspector::AutosyncSnapshot s;
+    const double now = now_seconds();
+    s.enabled = state.settings.auto_sync_mode != 0;
+    s.onnx_compiled = onnx_compiled();
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        s.busy = (g_state.live.started && !g_state.live.done) ||
+                 g_state.pending_valid;
+        if (g_state.live.started && !g_state.live.done)
+        {
+            s.auto_started = g_state.live.job.auto_started;
+            s.manual = !g_state.live.job.auto_started;
+            s.tier = g_state.live.job.tier;
+            s.kind = g_state.live.job.kind;
+            s.track_id = g_state.live.job.track_id;
+            s.stage = g_state.live.stage;
+            s.percent = g_state.live.percent;
+        }
+        else if (g_state.pending_valid)
+        {
+            s.auto_started = g_state.pending.auto_started;
+            s.manual = !g_state.pending.auto_started;
+            s.tier = g_state.pending.tier;
+            s.kind = g_state.pending.kind;
+            s.track_id = g_state.pending.track_id;
+            s.stage = "Queued";
+        }
+        s.has_result = g_state.has_result;
+        s.result_track = g_state.result_track;
+        s.result_lines = (int)g_state.result.lines.size();
+        s.last_error = g_state.error;
+        s.error_track = g_state.error_track;
+    }
+    const std::vector<syncsched::QueueItem> q = g_sched.snapshot();
+    for (const syncsched::QueueItem &item : q)
+    {
+        if (item.tier == syncsched::Tier::NowPlaying)
+            ++s.queue_now;
+        else if (item.tier == syncsched::Tier::UpNext)
+            ++s.queue_upnext;
+        else
+            ++s.queue_backfill;
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "T%d %s", (int)item.tier,
+                      item.track_id.c_str());
+        s.queue_tracks.emplace_back(buf);
+    }
+    s.paused_one_hour = is_pause_one_hour_active();
+    s.pause_remaining_sec = pause_remaining_seconds();
+    s.synced = g_stats_synced;
+    s.total = g_stats_total;
+    s.governor_reason = g_gov_reason.empty() ? "Idle" : g_gov_reason;
+    if (s.paused_one_hour)
+        s.governor_reason = "Paused (Pause 1h)";
+    else if (!s.enabled)
+        s.governor_reason = "Off";
+    s.game_blocked = g_gov_snapshot.game_blocked;
+    s.blocked_process = g_gov_snapshot.blocked_process;
+    s.on_battery = g_gov_snapshot.on_battery;
+    s.battery_saver = g_gov_snapshot.battery_saver;
+    s.foreground_fullscreen = g_gov_snapshot.foreground_fullscreen_other;
+    s.system_busy = g_gov_snapshot.system_busy;
+    s.cpu_pct = g_gov_snapshot.cpu_load_pct;
+    s.gpu_pct = g_gov_snapshot.gpu_load_pct;
+    s.idle_sec = g_gov_snapshot.idle_seconds;
+    s.free_vram_mb = g_gov_snapshot.free_vram_mb;
+    s.total_vram_mb = g_gov_snapshot.total_vram_mb;
+    s.helper_path = helper_path();
+    s.ep = state.settings.auto_sync_ep == 1 ? "dml"
+           : state.settings.auto_sync_ep == 2 ? "cpu"
+                                              : "auto";
+    s.threads = state.settings.auto_sync_threads;
+    s.device_id = state.settings.auto_sync_device_id;
+    (void)now;
+    return s;
+}
+
 void nudge_result_line(AppState &state, int line_index, int delta_ms)
 {
     if (!g_state.has_result || line_index < 0 ||
