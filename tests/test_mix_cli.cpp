@@ -211,13 +211,13 @@ std::string quote_arg(const std::string &arg)
 int run_cli(const std::string &cmd, std::string &output)
 {
     output.clear();
+#ifdef _WIN32
     // cmd.exe strips the first and last quote when the command starts with a
     // quoted path; wrap the whole line in one extra pair for _popen.
     const std::string full = "\"" + cmd + "\"";
-#ifdef _WIN32
     FILE *pipe = _popen(full.c_str(), "r");
 #else
-    FILE *pipe = popen(full.c_str(), "r");
+    FILE *pipe = popen(cmd.c_str(), "r");
 #endif
     if (!pipe)
         return -1;

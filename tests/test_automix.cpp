@@ -483,7 +483,9 @@ int main()
             a.trim_end_sec = nan;
             a.last_vocal_sec = nan;
             a.first_vocal_sec = nan;
-            a.energy_curve = {nan, inf, -inf, 0.5f};
+            const float fnan = std::numeric_limits<float>::quiet_NaN();
+            const float finf = std::numeric_limits<float>::infinity();
+            a.energy_curve = {fnan, finf, -finf, 0.5f};
             b.mix_in_sec = nan;
             expect_safe(a, b, "NaN cues/vocal/energy still produce finite plan");
         }
