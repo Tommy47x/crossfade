@@ -3013,9 +3013,11 @@ void draw_settings_panel(AppState &state)
             }
             else if (dml_ok)
             {
-                ep_status = ep_sel == 0 ? "Auto: DirectML when available, CPU/XNNPACK fallback."
-                                        : (ep_sel == 2 ? "DirectML active (sequential session unloading)."
-                                                       : "CPU execution provider.");
+                ep_status = ep_sel == 0
+                                ? "Auto: DirectML when available; automatic background sync uses CPU while the Crossfade window is visible."
+                                : (ep_sel == 2
+                                       ? "DirectML for background sync when the Crossfade window is minimized/hidden; CPU while the UI is visible to avoid frame drops."
+                                       : "CPU execution provider.");
             }
             else if (ep_sel == 1)
                 ep_status = "CPU execution provider.";

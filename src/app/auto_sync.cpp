@@ -418,6 +418,54 @@ std::string nth_ep_string(int ep)
     return "auto";
 }
 
+#ifdef P100_WINDOWS
+struct WindowVisibilitySearch
+{
+    DWORD pid = 0;
+    bool visible = false;
+};
+
+BOOL CALLBACK find_visible_window_cb(HWND hwnd, LPARAM lp)
+{
+    WindowVisibilitySearch *search = reinterpret_cast<WindowVisibilitySearch *>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != search->pid)
+        return TRUE;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+        return TRUE;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r) || r.right <= r.left || r.bottom <= r.top)
+        return TRUE;
+    search->visible = true;
+    return FALSE;
+}
+#endif
+
+// Automatic GPU jobs compete with the OpenGL UI on single-GPU systems (e.g.
+// RX550) and drop frames while the Crossfade window is on screen. Yield
+// background helpers to CPU while the window is visible; GPU work resumes
+// when the window is minimized or hidden. Manual Re-sync keeps the chosen EP.
+bool gpu_background_job_should_yield_to_ui()
+{
+#ifdef P100_WINDOWS
+    WindowVisibilitySearch search;
+    search.pid = GetCurrentProcessId();
+    EnumWindows(find_visible_window_cb, reinterpret_cast<LPARAM>(&search));
+    return search.visible;
+#else
+    return false;
+#endif
+}
+
+Job effective_job_for_launch(Job job)
+{
+    if (job.auto_started && job.ep != "cpu" &&
+        gpu_background_job_should_yield_to_ui())
+        job.ep = "cpu";
+    return job;
+}
+
 Lyrics build_lyrics_from_result(const align::AlignmentResult &res)
 {
     Lyrics lx;
@@ -616,6 +664,12 @@ std::vector<std::string> build_helper_args(const Job &job)
         }
         if (job.force)
             args.push_back("--force");
+        args.push_back("--ep");
+        args.push_back(job.ep.empty() ? "auto" : job.ep);
+        args.push_back("--threads");
+        args.push_back(std::to_string(job.threads));
+        args.push_back("--device-id");
+        args.push_back(std::to_string(std::max(0, job.device_id)));
         if (job.auto_started)
             args.push_back("--background");
         return args;
@@ -874,30 +928,31 @@ bool start_job(const Job &job, AppState &state)
 {
     bool launch = false;
     bool duplicate = false;
+    const Job eff = effective_job_for_launch(job);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_state.live.started && !g_state.live.done &&
             (g_state.live.started) &&
-            g_state.live.job.cache_key == job.cache_key &&
-            g_state.live.job.track_id == job.track_id)
+            g_state.live.job.cache_key == eff.cache_key &&
+            g_state.live.job.track_id == eff.track_id)
             duplicate = true;
         else if (g_state.pending_valid &&
-                 g_state.pending.cache_key == job.cache_key &&
-                 g_state.pending.track_id == job.track_id)
+                 g_state.pending.cache_key == eff.cache_key &&
+                 g_state.pending.track_id == eff.track_id)
             duplicate = true;
         else if (!g_state.live.started && !g_state.pending_valid)
         {
             g_state.live = LiveState{};
             g_state.live.started = true;
             g_state.live.worker_running = true;
-            g_state.live.job = job;
+            g_state.live.job = eff;
             g_state.live.stage = "Queued";
             g_state.live.percent = 0;
             launch = true;
         }
         else
         {
-            g_state.pending = job;
+            g_state.pending = eff;
             g_state.pending_valid = true;
         }
     }
@@ -906,7 +961,7 @@ bool start_job(const Job &job, AppState &state)
     if (launch)
     {
         g_busy.store(true);
-        launch_job_thread(job);
+        launch_job_thread(eff);
         state.repaint_requested = true;
     }
     else
@@ -1081,6 +1136,7 @@ bool make_mix_job(AppState &state, const Track &track, bool force, Job &job,
     job.beat_model = beat_model;
     job.force = force;
     job.auto_started = true;
+    job.ep = nth_ep_string(state.settings.auto_sync_ep);
     job.device_id = std::max(0, state.settings.auto_sync_device_id);
     job.threads = state.settings.auto_sync_threads;
     return true;
@@ -1841,7 +1897,7 @@ void refresh_sync_stats(AppState &state, double now)
             if (!it.is_regular_file(ec))
                 continue;
             const std::string name = it.path().filename().string();
-            if (name.size() < 8 || name.compare(name.size() - 8, 8, ".lrc.json") != 0)
+            if (name.size() < 9 || name.compare(name.size() - 9, 9, ".lrc.json") != 0)
                 continue;
             const std::string txt = read_file_text(it.path().string());
             const size_t pos = txt.find("\"track_id\":\"");
@@ -2086,6 +2142,7 @@ void poll(AppState &state)
             // Paused by the system governor: requeue silently so cached stems
             // let the job resume once conditions calm down.
             Job retry = done_job;
+            retry.ep = nth_ep_string(state.settings.auto_sync_ep);
             retry.requeue_on_cancel = false;
             retry.auto_started = true;
             const std::string key =
@@ -2277,8 +2334,8 @@ inspector::AutosyncSnapshot inspector_snapshot(AppState &state)
     s.free_vram_mb = g_gov_snapshot.free_vram_mb;
     s.total_vram_mb = g_gov_snapshot.total_vram_mb;
     s.helper_path = helper_path();
-    s.ep = state.settings.auto_sync_ep == 1 ? "dml"
-           : state.settings.auto_sync_ep == 2 ? "cpu"
+    s.ep = state.settings.auto_sync_ep == 1 ? "cpu"
+           : state.settings.auto_sync_ep == 2 ? "dml"
                                               : "auto";
     s.threads = state.settings.auto_sync_threads;
     s.device_id = state.settings.auto_sync_device_id;
