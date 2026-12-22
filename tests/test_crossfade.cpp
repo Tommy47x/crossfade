@@ -132,6 +132,23 @@ int main()
     check(both.find(",lavfi=[equalizer=f=20.0") != std::string::npos,
           "filter eq after comma");
 
+    // Echo rides in the same filter graph and stays silent while disabled.
+    {
+        Settings e;
+        check(crossfade::audio_filter(e).empty(), "echo off");
+        e.echo_enabled = true;
+        const std::string echo = crossfade::audio_filter(e);
+        check(echo.rfind("aecho=0.85:0.90:120|240|360:", 0) == 0, "echo filter prefix");
+        e.echo_enabled = false;
+        e.room_eq_bass_db = 1.0f;
+        e.echo_enabled = true;
+        const std::string combined = crossfade::audio_filter(e);
+        check(combined.rfind("lavfi=[", 0) == 0 && combined.back() == ']',
+              "echo shares lavfi graph");
+        check(combined.find("bass=g=1.00:f=120,aecho=") != std::string::npos,
+              "echo follows tone in chain");
+    }
+
     // Room correction: a separate band set applied after the manual EQ, with
     // its headroom trim first in the chain.
     {

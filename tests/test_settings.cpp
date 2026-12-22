@@ -21,7 +21,10 @@ int main()
     check(s.backdrop_shader, "default shader");
     check(s.warm_stream_resolver, "default warm resolver");
     check(s.playback_speed == 1.0f, "default speed");
+    check(!s.playback_pitch_follows_speed, "default pitch correction on");
     check(!s.eq_enabled, "default eq");
+    check(!s.echo_enabled, "default echo");
+    check(s.echo_delay_ms == 120.0f && s.echo_mix > 0.0f, "default echo tuning");
     check(s.ytdl_browser == "firefox", "default browser");
     check(s.auth_mode == "browser", "default auth");
     check(s.party.public_reach(), "party defaults to a public link");
@@ -52,6 +55,9 @@ int main()
     b = a;
     b.eq_enabled = true;
     check(!(a == b), "eq change compares unequal");
+    b = a;
+    b.echo_enabled = true;
+    check(!(a == b), "echo change compares unequal");
     b = a;
     b.ui_elements["bottom_art"] = 1.2f;
     check(!(a == b), "ui element change compares unequal");

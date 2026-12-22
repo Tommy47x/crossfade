@@ -581,11 +581,10 @@ void draw_sidebar(AppState &state)
     const ImVec2 ws = ImGui::GetWindowSize();
     const float pad = m.space_3;
 
-    // Tonal sidebar surface (slightly darker) + ultra-faint edge instead of a
-    // harsh full-height divider.
+    // Keep the sidebar on the same continuous backdrop surface as the rest
+    // of the app: no opaque panel fill or darker scrim, just an optional
+    // classic hairline when the user enables hard separators.
     const bool light = ui_theme_is_light();
-    dl->AddRectFilled(wp, ImVec2(wp.x + ws.x, wp.y + ws.y),
-                      light ? IM_COL32(0, 0, 0, 6) : IM_COL32(0, 0, 0, 34));
     if (state.settings.classic_separators)
         dl->AddLine(ImVec2(wp.x + ws.x - 1.0f, wp.y),
                     ImVec2(wp.x + ws.x - 1.0f, wp.y + ws.y),
@@ -1691,6 +1690,20 @@ void draw_search_suggestions_overlay(AppState &state)
     ImGui::PopStyleVar(3);
 }
 
+void ui_close_search_overlay(AppState &state)
+{
+    s_suggest_entries.clear();
+    s_suggest_has_query = false;
+    s_suggest_has_item = false;
+    s_suggest_pending = false;
+    s_suggest_suppress = true;
+    s_suggest_field_active = false;
+    s_suggest_overlay_hovered = false;
+    s_suggest_index = -1;
+    state.search_editing = false;
+    state.focus_search_requested = false;
+}
+
 void draw_content_header(AppState &state)
 {
     const AppLayout l = ui_compute_layout(state, ImGui::GetIO());
@@ -1724,26 +1737,12 @@ void draw_content_header(AppState &state)
     const float main_list_w =
         panel_docked ? std::max(0.0f, ws.x - l.lyrics_w - l.gap) : ws.x;
     float toolbar_right = edge_pad <= main_list_w ? main_list_w - edge_pad : 0.0f;
-    if (l.lyrics_open)
+    if (panel_docked && state.settings.classic_separators)
     {
-        // Match the darker scrim used by the right panel body so the top-right
-        // tab slot and the content below read as one continuous surface.
-        const ImU32 scrim = ui_theme_is_light() ? IM_COL32(0, 0, 0, 6)
-                                                : IM_COL32(0, 0, 0, 34);
-        if (panel_docked)
-        {
-            const float panel_x = ws.x - l.lyrics_w;
-            dl->AddRectFilled(ImVec2(wp.x + panel_x, wp.y),
-                              ImVec2(wp.x + ws.x, wp.y + header_h), scrim);
-            if (state.settings.classic_separators)
-                dl->AddLine(ImVec2(wp.x + panel_x, wp.y),
-                            ImVec2(wp.x + panel_x, wp.y + header_h),
-                            ui_overlay_u32(0.04f), 1.0f);
-        }
-        else if (!video_visible)
-        {
-            dl->AddRectFilled(wp, ImVec2(wp.x + ws.x, wp.y + header_h), scrim);
-        }
+        const float panel_x = ws.x - l.lyrics_w;
+        dl->AddLine(ImVec2(wp.x + panel_x, wp.y),
+                    ImVec2(wp.x + panel_x, wp.y + header_h),
+                    ui_overlay_u32(0.04f), 1.0f);
     }
     if (show_tabs)
     {

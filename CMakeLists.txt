@@ -128,6 +128,7 @@ set(SOURCES
     src/ui/ui_album.cpp
     src/ui/ui_artists.cpp
     src/ui/ui_bottom.cpp
+    src/ui/ui_seek.cpp
     src/ui/ui_queue.cpp
     src/ui/ui_radio.cpp
     src/ui/ui_lyrics.cpp

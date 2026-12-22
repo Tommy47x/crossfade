@@ -3,6 +3,7 @@
 #include "tunables.h"
 #include "bans.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
 #include <SDL2/SDL.h>
@@ -1667,7 +1668,10 @@ int app_run(int argc, char **argv)
                     // Global sidebar toggle (S + Ctrl+B alias) and browser-style
                     // Alt+Left / Alt+Right history shortcuts. Handled before
                     // ImGui sees the key so focused widgets never swallow them.
-                    if (!event.key.repeat && !ui_kbd::popup_open())
+                    // Fullscreen takeovers own the viewport, so the hidden shell
+                    // must not react to its layout/navigation shortcuts.
+                    if (!event.key.repeat && !ui_kbd::popup_open() &&
+                        !ui_is_fullscreen(g_state))
                     {
                         const bool sidebar_key =
                             shortcut_matches("toggle_sidebar", key, mods) ||
@@ -1711,6 +1715,7 @@ int app_run(int argc, char **argv)
                     // Navigation keys are swallowed here so ImGui's own nav
                     // never sees a Tab/Enter that we already acted on.
                     const bool kbd_consumed =
+                        !ui_is_fullscreen(g_state) &&
                         ui_kbd::handle_key(g_state, key, mods, event.key.repeat);
                     if (kbd_consumed)
                     {
@@ -1789,7 +1794,8 @@ int app_run(int argc, char **argv)
                 {
                     // Side mouse buttons (X1/X2, buttons 4/5) mirror browser
                     // Back/Forward when no text field is focused.
-                    if (!ImGui::GetIO().WantTextInput && !ui_kbd::popup_open())
+                    if (!ImGui::GetIO().WantTextInput && !ui_kbd::popup_open() &&
+                        !ui_is_fullscreen(g_state))
                     {
                         if (event.button.button == SDL_BUTTON_X1)
                         {
@@ -1862,6 +1868,15 @@ int app_run(int argc, char **argv)
                         else
                             ui_go_back(g_state);
                         g_state.repaint_requested = true;
+                    }
+                    else if (ui_is_fullscreen(g_state) &&
+                             (hit("focus_search") || hit("focus_search_alt") ||
+                              hit("settings") || hit("scroll_top") ||
+                              hit("toggle_lyrics") || hit("queue") ||
+                              hit("party") || hit("toggle_sidebar")))
+                    {
+                        // Shell-only shortcuts are disabled while fullscreen
+                        // video or the lyrics takeover owns the viewport.
                     }
                     else if (hit("debug_demo"))
                     {
@@ -2884,6 +2899,30 @@ int app_run(int argc, char **argv)
             // lyrics panel is opened. Runs entirely off the audio path (disk
             // cache first, then a metadata-only backend call), so cached
             // tracks get lyrics too.
+            // Chapter markers: YouTube chapters are fetched off-thread and
+            // cached separately from mpv's chapter-list (direct stream URLs
+            // don't carry the watch-page chapters).
+            {
+                static std::string s_chapters_for;
+                if (!g_state.current_track_id.empty() &&
+                    g_state.current_track_id != s_chapters_for)
+                {
+                    s_chapters_for = g_state.current_track_id;
+                    const int seq = g_state.playback_chapters_seq.fetch_add(1) + 1;
+                    if (g_state.current_track_id.size() == 11)
+                    {
+                        const std::string cid = g_state.current_track_id;
+                        tasks::spawn("chapters", [cid, seq]() {
+                            load_chapters_worker(cid, seq);
+                        });
+                    }
+                    else
+                    {
+                        std::atomic_store(&g_state.playback_chapters,
+                                          std::shared_ptr<const PlaybackChapters>());
+                    }
+                }
+            }
             {
                 bool want = g_state.lyrics_refresh_requested.exchange(false);
                 if (g_state.lyrics_dirty)
@@ -3240,6 +3279,21 @@ int app_run(int argc, char **argv)
             ImGui::NewFrame();           // now sees io.MouseWheel == 0 → no default scroll
             ui_kbd::frame_begin(g_state);
 
+            const bool fullscreen_view = ui_is_fullscreen(g_state);
+            ui_anim_sidebar_freeze(fullscreen_view);
+            static bool s_was_fullscreen_view = false;
+            if (fullscreen_view && !s_was_fullscreen_view)
+            {
+                // Entering a takeover: release any focused shell field, clear
+                // the deferred search dropdown and close open context menus so
+                // nothing can linger above the fullscreen surface.
+                ImGui::ClearActiveID();
+                ui_close_search_overlay(g_state);
+                ui_kbd::cancel_hints();
+                ImGui::ClosePopupsExceptModals();
+            }
+            s_was_fullscreen_view = fullscreen_view;
+
             process_texture_queue();
             playlist_export_poll(g_state);
 
@@ -3283,22 +3337,39 @@ int app_run(int argc, char **argv)
             apply_cover_accent(g_state);
             ui_backdrop_draw();
 
-            ui_kbd::scope_begin("sidebar");
-            draw_sidebar(g_state);
-            ui_kbd::scope_end();
-            ui_kbd::scope_begin("header");
-            draw_content_header(g_state);
-            ui_kbd::scope_end();
-            ui_kbd::scope_begin("content");
-            draw_main_ui(g_state, *g_player);
-            ui_kbd::scope_end();
-            ui_kbd::scope_begin("bottom");
-            draw_bottom_bar(g_state, *g_player);
-            ui_kbd::scope_end();
-            draw_party_chip(g_state);
-            // Top-most interactive surface of the frame (must be submitted
-            // after the other windows): the search typeahead dropdown.
-            draw_search_suggestions_overlay(g_state);
+            if (fullscreen_view)
+            {
+                // Fullscreen video / lyrics owns the whole viewport. Keep the
+                // entire normal shell off the draw list and out of the input
+                // path so no sidebar, header, tab strip or bottom bar can bleed
+                // through or capture hidden clicks.
+                g_state.search_editing = false;
+                g_state.focus_search_requested = false;
+                resolve_current_track_links(g_state);
+                ui_history_sync_active(g_state);
+                ui_nav_scroll_capture(false);
+                if (g_state.video_active && g_state.video_theater)
+                    draw_video_fullscreen(g_state, *g_player);
+            }
+            else
+            {
+                ui_kbd::scope_begin("sidebar");
+                draw_sidebar(g_state);
+                ui_kbd::scope_end();
+                ui_kbd::scope_begin("header");
+                draw_content_header(g_state);
+                ui_kbd::scope_end();
+                ui_kbd::scope_begin("content");
+                draw_main_ui(g_state, *g_player);
+                ui_kbd::scope_end();
+                ui_kbd::scope_begin("bottom");
+                draw_bottom_bar(g_state, *g_player);
+                ui_kbd::scope_end();
+                draw_party_chip(g_state);
+                // Top-most interactive surface of the frame (must be submitted
+                // after the other windows): the search typeahead dropdown.
+                draw_search_suggestions_overlay(g_state);
+            }
             updater::poll();
             draw_playlist_export_popup(g_state);
             draw_playlist_export_progress(g_state);
@@ -3315,7 +3386,8 @@ int app_run(int argc, char **argv)
             draw_lyrics_immersive(g_state, *g_player);
             draw_song_about(g_state);
             ui_kbd::draw_palette(g_state);
-            ui_kbd::draw_overlay();
+            if (!fullscreen_view)
+                ui_kbd::draw_overlay();
 
             if (show_demo)
             {

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -240,6 +241,82 @@ bool load_about_cache(const std::string &video_id, SongAboutData &out)
     return true;
 }
 
+std::string chapter_cache_dir()
+{
+    return p100_config_path("chapter_cache");
+}
+
+std::string chapter_cache_path(const std::string &video_id)
+{
+    return chapter_cache_dir() + "/" + sanitize_filename(video_id) + ".json";
+}
+
+void save_chapter_cache(const std::string &video_id,
+                        const std::vector<ChapterMarker> &chapters)
+{
+    if (video_id.empty())
+        return;
+    const std::string dir = chapter_cache_dir();
+    mkdir(dir.c_str(), 0755);
+    const std::string path = chapter_cache_path(video_id);
+    const std::string tmp = path + ".tmp";
+    std::ofstream out(tmp);
+    if (!out)
+        return;
+    out << "{\"version\":1,\"chapters\":[";
+    for (size_t i = 0; i < chapters.size(); ++i)
+    {
+        if (i != 0)
+            out << ",";
+        out << "{\"time\":" << chapters[i].time << ",\"title\":\""
+            << json_escape(chapters[i].title) << "\"}";
+    }
+    out << "]}";
+    out.close();
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec)
+        std::filesystem::remove(tmp, ec);
+}
+
+bool load_chapter_cache(const std::string &video_id, std::vector<ChapterMarker> &out)
+{
+    out.clear();
+    if (video_id.empty())
+        return false;
+    std::ifstream in(chapter_cache_path(video_id));
+    if (!in.good())
+        return false;
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    in.close();
+    if (text.empty())
+        return false;
+    jsonv::Value root;
+    std::string parse_error;
+    if (!jsonv::Value::parse(text, root, parse_error) || !root.is_object())
+        return false;
+    const jsonv::Value &arr = root["chapters"];
+    if (!arr.is_array())
+        return false;
+    for (const jsonv::Value &item : arr.items())
+    {
+        if (!item.is_object())
+            continue;
+        const double time = item.num("time", -1.0);
+        if (!std::isfinite(time) || time < 0.0)
+            continue;
+        ChapterMarker marker;
+        marker.time = time;
+        marker.title = item.str("title");
+        out.push_back(std::move(marker));
+    }
+    std::sort(out.begin(), out.end(), [](const ChapterMarker &a, const ChapterMarker &b) {
+        return a.time < b.time;
+    });
+    return true;
+}
+
 void load_downloaded_tracks(AppState &state)
 {
     state.downloaded_tracks = get_cached_tracks();
@@ -275,6 +352,7 @@ void delete_downloaded_track(AppState &state, std::string id)
     // starts clean.
     std::filesystem::remove(lyrics_cache_path(id));
     std::filesystem::remove(about_cache_path(id));
+    std::filesystem::remove(chapter_cache_path(id));
 
     // Drop it from the visible download lists.
     auto erase_id = [&](std::vector<Track> &v)
@@ -326,6 +404,7 @@ void save_album_cache(const Album &album)
     out << "{\"browse_id\":\"" << json_escape(album.browse_id)
         << "\",\"title\":\"" << json_escape(album.title)
         << "\",\"artist\":\"" << json_escape(album.artist)
+        << "\",\"artist_id\":\"" << json_escape(album.artist_id)
         << "\",\"year\":\"" << json_escape(album.year)
         << "\",\"duration\":\"" << json_escape(album.duration)
         << "\",\"description\":\"" << json_escape(album.description)
@@ -362,6 +441,7 @@ bool load_album_cache(const std::string &browse_id, Album &out)
         out.browse_id = browse_id;
     out.title = extract_str_field(json, "title");
     out.artist = extract_str_field(json, "artist");
+    out.artist_id = extract_str_field(json, "artist_id");
     out.year = extract_str_field(json, "year");
     out.duration = extract_str_field(json, "duration");
     out.description = extract_str_field(json, "description");

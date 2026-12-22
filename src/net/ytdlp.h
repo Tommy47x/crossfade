@@ -4,6 +4,7 @@
 #include <atomic>
 #include <functional>
 #include <unordered_map>
+#include "playback_timeline.h"
 
 struct Track
 {
@@ -314,6 +315,9 @@ SongAboutData backend_song_about(const std::string &video_id);
 // Slow part of the About card (yt-dlp): likes, upload date and comments.
 // Call it after backend_song_about so the description can render first.
 SongAboutData backend_song_extras(const std::string &video_id);
+// YouTube chapter markers for a video (yt-dlp watch metadata). Returns true
+// when the backend answered (even with an empty list), false on failure.
+bool backend_chapters(const std::string &video_id, std::vector<ChapterMarker> &out);
 
 // Parse the pairs out of a `playlist` backend response (ytmusicapi's
 // get_playlist JSON). Exposed separately so it can be unit-tested without a
@@ -352,6 +356,7 @@ struct Album
     std::string browse_id;
     std::string title;
     std::string artist;
+    std::string artist_id;
     std::string year;
     std::string duration;
     std::string description;

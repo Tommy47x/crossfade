@@ -3133,9 +3133,10 @@ static void draw_list_page(AppState &state, const AppLayout &layout, float width
 }
 
 // The video page takes over the main content area while the current track is
-// being watched. Everything else (top bar, sidebar, bottom bar) stays exactly
-// as it is, so playback controls, seeking and volume keep their usual place.
-static void draw_video_page(AppState &state, ImVec2 pos, ImVec2 size)
+// being watched. Windowed mode keeps the surrounding shell (top bar, sidebar,
+// bottom bar) in place; theater/fullscreen mode covers the whole window and
+// replaces the regular bottom bar with the immersive playback dock.
+static void draw_video_page(AppState &state, MpvPlayer &player, ImVec2 pos, ImVec2 size)
 {
     ImGuiIO &io = ImGui::GetIO();
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -3241,8 +3242,11 @@ static void draw_video_page(AppState &state, ImVec2 pos, ImVec2 size)
     if (!state.video_active)
         return; // fade-out: the page is not interactive any more
 
-    // Click the picture to pause/resume; double-click toggles theater.
+    // Click the picture to pause/resume; double-click toggles theater. Let
+    // widgets drawn afterwards (close button, playback dock) overlap this
+    // large hit area and receive their own clicks.
     ImGui::SetCursorScreenPos(img_min);
+    ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##video_surface_click", ImVec2(img_w, img_h));
     if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
         state.video_theater = !state.video_theater;
@@ -3254,26 +3258,141 @@ static void draw_video_page(AppState &state, ImVec2 pos, ImVec2 size)
             state.user_play_requested = true;
     }
 
-    // Close the page but keep the audio playing.
+    // In fullscreen, a soft top vignette keeps the title/artist and the exit
+    // button legible over bright or busy video frames.
+    if (state.video_theater)
+    {
+        const float top_h = std::max(ui_px(92.0f), size.y * 0.16f);
+        const ImVec2 v0(win_pos.x, win_pos.y);
+        const ImVec2 v1(win_pos.x + size.x, win_pos.y + top_h);
+        const ImU32 top_col = ui_with_alpha(ui_col(ui_c().bg), 0.52f * a);
+        const ImU32 bot_col = ui_with_alpha(ui_col(ui_c().bg), 0.0f);
+        dl->AddRectFilledMultiColor(v0, v1, top_col, top_col, bot_col, bot_col);
+    }
+
+    // Close the page but keep the audio playing. In fullscreen, the button
+    // exits fullscreen back to the windowed video page instead.
     const float close_size = 34.0f * m.layout_scale;
     ImGui::SetCursorScreenPos(ImVec2(win_end.x - close_size - m.space_3, win_pos.y + m.space_3));
     if (ui_icon_button("##video_close", UiIcon::Close, close_size, false,
-                       IM_COL32(255, 255, 255, alpha), "Back to audio (Esc)"))
-        state.video_close_requested = true;
+                       IM_COL32(255, 255, 255, alpha),
+                       state.video_theater ? "Exit fullscreen (Esc)" : "Back to audio (Esc)"))
+    {
+        if (state.video_theater)
+            state.video_theater = false;
+        else
+            state.video_close_requested = true;
+    }
 
     // Video title (the matched music video's when there is one), ellipsized
-    // against the close button.
+    // against the close button. Fullscreen shows the artist underneath too.
     const float label_x = win_pos.x + m.space_4;
     const float label_w = win_end.x - close_size - m.space_3 * 2.0f - label_x;
     std::string title = state.current_video_title.empty() ? state.current_title
                                                           : state.current_video_title;
     if (title.empty())
         title = "Video";
-    title = ui_ellipsize(g_ui_fonts.medium, 18.0f * m.text_scale, title,
-                         std::max(0.0f, label_w));
-    dl->AddText(g_ui_fonts.medium, 18.0f * m.text_scale,
-                ImVec2(label_x, win_pos.y + m.space_3 + (close_size - 18.0f * m.text_scale) * 0.5f),
-                ui_with_alpha(ui_text_u32(), a), title.c_str());
+    if (state.video_theater)
+    {
+        const float title_fs = 18.0f * m.text_scale;
+        const float artist_fs = 13.0f * m.text_scale;
+        const float title_line =
+            g_ui_fonts.medium->CalcTextSizeA(title_fs, FLT_MAX, 0.0f, "Ag").y;
+        const float artist_line =
+            g_ui_fonts.body->CalcTextSizeA(artist_fs, FLT_MAX, 0.0f, "Ag").y;
+        const bool have_artist = !state.current_artist.empty();
+        const float artist_gap = have_artist ? 2.0f * m.layout_scale : 0.0f;
+        const float block_h =
+            title_line + artist_gap + (have_artist ? artist_line : 0.0f);
+        const float block_y =
+            win_pos.y + m.space_3 + std::max(0.0f, (close_size - block_h) * 0.5f);
+        const std::string title_draw =
+            ui_ellipsize(g_ui_fonts.medium, title_fs, title, std::max(0.0f, label_w));
+        dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(label_x, block_y),
+                    ui_with_alpha(ui_text_u32(), a), title_draw.c_str());
+        if (have_artist)
+        {
+            const std::string artist_draw =
+                ui_ellipsize(g_ui_fonts.body, artist_fs, state.current_artist,
+                             std::max(0.0f, label_w));
+            dl->AddText(g_ui_fonts.body, artist_fs,
+                        ImVec2(label_x, block_y + title_line + artist_gap),
+                        ui_with_alpha(ui_text_dim_u32(), 0.86f * a), artist_draw.c_str());
+        }
+    }
+    else
+    {
+        title = ui_ellipsize(g_ui_fonts.medium, 18.0f * m.text_scale, title,
+                             std::max(0.0f, label_w));
+        dl->AddText(g_ui_fonts.medium, 18.0f * m.text_scale,
+                    ImVec2(label_x, win_pos.y + m.space_3 + (close_size - 18.0f * m.text_scale) * 0.5f),
+                    ui_with_alpha(ui_text_u32(), a), title.c_str());
+    }
+
+    // Theater/fullscreen: the regular bottom bar is hidden by the app loop, so
+    // show the immersive glass dock over the picture instead. It fades away
+    // while the mouse rests and returns on any input, like immersive lyrics.
+    static double s_dock_last_input = 0.0;
+    static ImVec2 s_dock_last_mouse(-1.0f, -1.0f);
+    static float s_dock_chrome = 1.0f;
+    static bool s_dock_active = false;
+    if (state.video_theater)
+    {
+        const double now = ImGui::GetTime();
+        if (!s_dock_active)
+        {
+            s_dock_active = true;
+            s_dock_last_input = now;
+            s_dock_last_mouse = io.MousePos;
+            s_dock_chrome = 1.0f;
+        }
+        if (io.MousePos.x != s_dock_last_mouse.x || io.MousePos.y != s_dock_last_mouse.y ||
+            io.MouseWheel != 0.0f || ImGui::IsMouseClicked(0) ||
+            ImGui::IsMouseClicked(1) || ImGui::IsMouseClicked(2))
+            s_dock_last_input = now;
+        s_dock_last_mouse = io.MousePos;
+        const bool motion = ui_animations_enabled();
+        const float target = (now - s_dock_last_input < 2.5) ? 1.0f : 0.0f;
+        if (!motion)
+            s_dock_chrome = target;
+        else
+        {
+            const float dock_dt = std::min(io.DeltaTime, 0.05f);
+            const float e = 1.0f - std::exp(-9.0f * dock_dt);
+            s_dock_chrome += (target - s_dock_chrome) * e;
+            if (std::fabs(target - s_dock_chrome) > 0.002f)
+                ui_anim_request();
+        }
+        const float dock_a = a * s_dock_chrome;
+        if (dock_a > 0.003f)
+            draw_immersive_playback_dock(state, player, dock_a, motion, nullptr);
+    }
+    else
+    {
+        s_dock_active = false;
+        s_dock_chrome = 1.0f;
+    }
+}
+
+void draw_video_fullscreen(AppState &state, MpvPlayer &player)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    ScopedNoMinSize no_min_size;
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(std::max(1.0f, io.DisplaySize.x),
+                                    std::max(1.0f, io.DisplaySize.y)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ui_backdrop_window_bg());
+    ImGui::Begin("VideoTheater", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+    draw_video_page(state, player, ImGui::GetWindowPos(), ImGui::GetWindowSize());
+    ImGui::End();
 }
 
 void draw_main_ui(AppState &state, MpvPlayer &player)
@@ -3354,37 +3473,14 @@ void draw_main_ui(AppState &state, MpvPlayer &player)
 
     if (state.video_active || state.video_page_alpha > 0.001f)
     {
-        if (state.video_theater && state.video_active)
+        draw_video_page(state, player, ImGui::GetWindowPos(),
+                        ImVec2(list_w, layout.body_size.y));
+        if (layout.lyrics_open && layout.lyrics_docked)
         {
-            ImGuiIO &vio = ImGui::GetIO();
-            const AppLayout theater_layout = ui_compute_layout(state, vio);
-            ImGui::SetNextWindowPos(ImVec2(0, 0));
-            ImGui::SetNextWindowSize(ImVec2(vio.DisplaySize.x,
-                                            std::max(1.0f, vio.DisplaySize.y - theater_layout.bottom_h)));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ui_backdrop_window_bg());
-            ImGui::Begin("VideoTheater", nullptr,
-                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
-                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                             ImGuiWindowFlags_NoBringToFrontOnFocus);
-            ImGui::PopStyleColor();
-            ImGui::PopStyleVar(2);
-            draw_video_page(state, ImGui::GetWindowPos(), ImGui::GetWindowSize());
-            ImGui::End();
-        }
-        else
-        {
-            draw_video_page(state, ImGui::GetWindowPos(),
-                            ImVec2(list_w, layout.body_size.y));
-            if (layout.lyrics_open && layout.lyrics_docked)
-            {
-                ImGui::SetCursorPos(ImVec2(layout.body_size.x - lyrics_w, 0.0f));
-                ui_kbd::scope_begin("lyrics");
-                draw_lyrics_panel(state, player, layout.lyrics_w, layout.body_size.y);
-                ui_kbd::scope_end();
-            }
+            ImGui::SetCursorPos(ImVec2(layout.body_size.x - lyrics_w, 0.0f));
+            ui_kbd::scope_begin("lyrics");
+            draw_lyrics_panel(state, player, layout.lyrics_w, layout.body_size.y);
+            ui_kbd::scope_end();
         }
         ImGui::End();
         return;

@@ -66,6 +66,49 @@ std::unordered_set<std::string> g_instrumental_ids;
 
 // Font scale of the active line (1.0 = ordinary lines).
 
+// Soft edge dissolve applied to lyric text vertices after they are emitted:
+// fades only the glyphs (and word-sync micro halo) near the scroll viewport
+// edges, leaving the album-tinted background untouched and seam-free.
+void fade_draw_vertices(ImDrawList *dl, int start_vtx, float factor)
+{
+    if (!dl || factor >= 0.999f)
+        return;
+    factor = std::clamp(factor, 0.0f, 1.0f);
+    if (factor <= 0.001f)
+    {
+        for (int i = std::max(0, start_vtx); i < dl->VtxBuffer.Size; ++i)
+            dl->VtxBuffer[i].col &= ~IM_COL32_A_MASK;
+        return;
+    }
+    for (int i = std::max(0, start_vtx); i < dl->VtxBuffer.Size; ++i)
+    {
+        ImU32 &col = dl->VtxBuffer[i].col;
+        const ImU32 a = (col >> IM_COL32_A_SHIFT) & 0xFFu;
+        const ImU32 na = (ImU32)(a * factor);
+        col = (col & ~IM_COL32_A_MASK) | (na << IM_COL32_A_SHIFT);
+    }
+}
+
+float lyrics_edge_fade(float centre_y, float view_top, float view_bottom,
+                      float scroll_y, float scroll_max)
+{
+    const float zone = std::max(1.0f, ui_px(50.0f));
+    auto smooth = [](float t) {
+        t = std::clamp(t, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    // Don't dim the first/last visible line when the list is resting at an
+    // extreme edge; blend the geometric edge fade in as scrolling begins.
+    const float ramp = std::max(1.0f, ui_px(12.0f));
+    const float top_w = smooth(scroll_y / ramp);
+    const float bottom_w = smooth(std::max(0.0f, scroll_max - scroll_y) / ramp);
+    const float top_f = smooth((centre_y - view_top) / zone);
+    const float bottom_f = smooth((view_bottom - centre_y) / zone);
+    const float f_top = 1.0f - top_w + top_w * top_f;
+    const float f_bottom = 1.0f - bottom_w + bottom_w * bottom_f;
+    return f_top * f_bottom;
+}
+
 // Draw a single-line string horizontally centred in the available width,
 // using the currently-pushed font/colour. Advances the cursor like Text().
 void centered_text(const char *text)
@@ -928,418 +971,9 @@ void draw_right_panel_tabs(AppState &state, ImVec2 origin)
     }
 }
 
-// Conservative display-only title cleaner for the About header: drop a
-// leading "Artist - " prefix only when it exactly matches the track artist,
-// then wrap to at most two lines instead of hard-truncating.
-static std::string about_clean_title(const std::string &raw_title,
-                                     const std::string &artist)
+static void draw_right_panel_track_header(AppState &state, const Track &display,
+                                         float content_w, float height, bool is_lyrics)
 {
-    auto trim = [](std::string v) {
-        size_t a = 0, b = v.size();
-        while (a < b && (v[a] == ' ' || v[a] == '\t')) ++a;
-        while (b > a && (v[b - 1] == ' ' || v[b - 1] == '\t')) --b;
-        return v.substr(a, b - a);
-    };
-    std::string title = trim(raw_title);
-    const std::string art = trim(artist);
-    if (title.size() > art.size() + 3 && !art.empty())
-    {
-        bool match = true;
-        for (size_t i = 0; i < art.size(); ++i)
-        {
-            const unsigned char a = (unsigned char)title[i];
-            const unsigned char b = (unsigned char)art[i];
-            if (std::tolower(a) != std::tolower(b))
-            {
-                match = false;
-                break;
-            }
-        }
-        if (match)
-        {
-            size_t p = art.size();
-            while (p < title.size() && title[p] == ' ') ++p;
-            size_t dash = 0;
-            if (title.compare(p, 3, "\xE2\x80\x94") == 0) // em dash
-                dash = 3;
-            else if (title.compare(p, 3, "\xE2\x80\x93") == 0) // en dash
-                dash = 3;
-            else if (p < title.size() && title[p] == '-')
-                dash = 1;
-            if (dash > 0)
-            {
-                p += dash;
-                if (p < title.size() && title[p] == ' ')
-                {
-                    while (p < title.size() && title[p] == ' ') ++p;
-                    const std::string stripped = trim(title.substr(p));
-                    if (stripped.size() >= 2)
-                        return stripped;
-                }
-            }
-        }
-    }
-    return title;
-}
-
-static std::string about_ellipsize_px(ImFont *font, float fs, const std::string &text,
-                                      float max_w)
-{
-    if (!font || text.empty() || font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text.c_str()).x <= max_w)
-        return text;
-    const std::string ell = "\xE2\x80\xA6";
-    std::string out = text;
-    while (!out.empty())
-    {
-        while (!out.empty() && ((unsigned char)out.back() & 0xC0) == 0x80)
-            out.pop_back();
-        if (!out.empty())
-            out.pop_back();
-        const std::string cand = out + ell;
-        if (font->CalcTextSizeA(fs, FLT_MAX, 0.0f, cand.c_str()).x <= max_w)
-            return cand;
-    }
-    return ell;
-}
-
-static std::vector<std::string> about_wrap_lines(ImFont *font, float fs,
-                                                 const std::string &text, float max_w,
-                                                 int max_lines)
-{
-    std::vector<std::string> lines;
-    if (!font || text.empty())
-        return lines;
-    std::vector<std::string> words;
-    size_t i = 0;
-    while (i < text.size())
-    {
-        while (i < text.size() && text[i] == ' ') ++i;
-        if (i >= text.size()) break;
-        size_t j = i;
-        while (j < text.size() && text[j] != ' ') ++j;
-        words.push_back(text.substr(i, j - i));
-        i = j;
-    }
-    std::string cur;
-    size_t wi = 0;
-    for (; wi < words.size(); ++wi)
-    {
-        const std::string &w = words[wi];
-        if (max_w > 1.0f &&
-            font->CalcTextSizeA(fs, FLT_MAX, 0.0f, w.c_str()).x > max_w)
-        {
-            // Very long unspaced word: let ellipsize handle it on its own line.
-            if (!cur.empty())
-            {
-                lines.push_back(cur);
-                cur.clear();
-            }
-            if ((int)lines.size() >= max_lines)
-                break;
-            lines.push_back(about_ellipsize_px(font, fs, w, max_w));
-            continue;
-        }
-        const std::string cand = cur.empty() ? w : cur + " " + w;
-        if (!cur.empty() &&
-            font->CalcTextSizeA(fs, FLT_MAX, 0.0f, cand.c_str()).x > max_w)
-        {
-            lines.push_back(cur);
-            cur = w;
-            if ((int)lines.size() >= max_lines)
-                break;
-        }
-        else
-        {
-            cur = cand;
-        }
-    }
-    if (!cur.empty() && (int)lines.size() < max_lines)
-        lines.push_back(cur);
-    if ((int)lines.size() >= max_lines && wi < words.size())
-    {
-        if (lines.empty())
-            lines.push_back("");
-        std::string tail = lines.back();
-        for (; wi < words.size(); ++wi)
-            tail += " " + words[wi];
-        lines.back() = about_ellipsize_px(font, fs, tail, max_w);
-    }
-    else if ((int)lines.size() > max_lines)
-    {
-        lines.resize((size_t)max_lines);
-        lines.back() = about_ellipsize_px(font, fs, lines.back(), max_w);
-    }
-    return lines;
-}
-
-void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float height)
-{
-    const float panel_w = std::max(1.0f, width);
-    const UiMetrics &panel_metrics = ui_m();
-    const float panel_pad_x = std::max(18.0f, 20.0f * panel_metrics.layout_scale);
-    const float panel_pad_y = std::max(panel_metrics.space_3, 12.0f * panel_metrics.layout_scale);
-
-    // One consistent horizontal gutter for the whole panel: header, tabs,
-    // lyrics, empty state and the About tab all share the same content edge,
-    // so long titles/credits and wrapped copy never crowd the border.
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(panel_pad_x, panel_pad_y));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    ImGui::BeginChild("LyricsPanel", ImVec2(panel_w, height),
-                      state.settings.classic_separators ? ImGuiChildFlags_Borders
-                                                        : ImGuiChildFlags_None,
-                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
-    ImGui::PopStyleColor();
-
-    const float content_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-
-    auto snap = std::atomic_load(&state.lyrics);
-
-    const Track display = lyrics_display_track(state);
-    const std::string &current_id = display.id;
-    const bool has_payload = snap && snap->track_id == current_id;
-
-    // Track-change reset for the one-shot Lyrics -> About fallback. If the
-    // panel was only on About because of the previous track's fallback, slide
-    // back to Lyrics so the next track gets a chance to show its own lyrics.
-    if (state.right_panel_track_id != current_id)
-    {
-        const bool return_from_auto_about =
-            state.right_panel_auto_about && state.right_panel_tab == 2 &&
-            state.right_panel_pre_queue_tab < 0;
-        state.right_panel_track_id = current_id;
-        state.right_panel_lyrics_fallback_done = false;
-        if (return_from_auto_about)
-        {
-            state.right_panel_tab = 0;
-            state.right_panel_auto_about = false;
-            state.repaint_requested = true;
-        }
-    }
-
-    // Full-page Queue and docked right panel must never show two copies of
-    // the same Up Next list. The switch is one-shot on page entry and the
-    // previous right-panel tab is restored on the way out.
-    sync_right_panel_for_queue(state, display, snap);
-
-    // If Lyrics has definitively no content for this track, auto-switch to
-    // About exactly once per track. A manual click on the Lyrics pill marks
-    // the fallback consumed, so the empty state stays put instead of bouncing.
-    if (state.right_panel_tab == 0 && has_payload && snap->lyrics.ok &&
-        (snap->lyrics.none || snap->lyrics.lines.empty()) &&
-        !lyrics_marked_instrumental(current_id) &&
-        !state.right_panel_lyrics_fallback_done)
-    {
-        state.right_panel_lyrics_fallback_done = true;
-        state.right_panel_tab = 2;
-        state.right_panel_auto_about = true;
-        state.repaint_requested = true;
-    }
-
-    // Reset the per-track animation/layout state.
-    if (g_anim.track != current_id)
-    {
-        g_anim.track = current_id;
-        g_anim.last_active = -2;
-        g_anim.scroll_init = false;
-        g_anim.scroll_target = 0.0f;
-        g_anim.alpha = 0.0f;
-        g_anim.enter = 0.0f;
-        g_anim.lines.clear();
-        g_anim.auto_scroll = false;
-        g_anim.hold = 0.0f;
-        g_anim.manual_scroll = false;
-        g_anim.resync_alpha = 0.0f;
-        g_anim.resync_hover = 0.0f;
-        g_anim.wait_key = -1;
-        g_anim.wait_presence = 0.0f;
-        g_anim.wait_progress = 0.0f;
-    }
-
-    float panel_dt = ImGui::GetIO().DeltaTime;
-    if (!(panel_dt > 0.0f) || panel_dt > 0.1f)
-        panel_dt = 1.0f / 60.0f;
-    if (!ui_animations_enabled())
-    {
-        g_anim.enter = 1.0f;
-    }
-    else if (g_anim.enter < 1.0f)
-    {
-        const float enter_dur = std::max(0.001f, ui_anim_duration(0.32f));
-        g_anim.enter = std::min(1.0f, g_anim.enter + panel_dt / enter_dur);
-        ui_anim_request();
-    }
-    const float panel_alpha = ui_anim_ease_out(g_anim.enter);
-    const float panel_slide = (1.0f - panel_alpha) * ui_px(10.0f);
-
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, panel_alpha);
-    if (panel_slide > 0.0f)
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + panel_slide);
-
-    const ImVec2 panel_win_pos = ImGui::GetWindowPos();
-    const ImVec2 panel_win_size = ImGui::GetWindowSize();
-    const float tab_content_y = ImGui::GetCursorScreenPos().y;
-
-    // Match the sidebar depth with a subtle dark scrim over the ambient
-    // backdrop. One rect for all tabs (Lyrics / Up Next / About), and no
-    // extra translucent white wash on top of the album-art tint.
-    {
-        ImDrawList *bgdl = ImGui::GetWindowDrawList();
-        const ImU32 scrim = ui_theme_is_light() ? IM_COL32(0, 0, 0, 6)
-                                                : IM_COL32(0, 0, 0, 34);
-        const ImVec2 panel_end(panel_win_pos.x + panel_win_size.x,
-                               panel_win_pos.y + panel_win_size.y);
-        bgdl->AddRectFilled(panel_win_pos, panel_end, scrim);
-        if (state.settings.classic_separators)
-            bgdl->AddLine(panel_win_pos, ImVec2(panel_win_pos.x, panel_end.y),
-                          ui_overlay_u32(0.04f), 1.0f);
-    }
-
-    const int panel_tab = std::clamp(state.right_panel_tab, 0, 2);
-    const double tab_now = ImGui::GetTime();
-    static int s_last_panel_tab = -1;
-    static double s_panel_switch_time = -1.0;
-    if (s_last_panel_tab < 0)
-    {
-        s_last_panel_tab = panel_tab;
-        s_panel_switch_time = -1.0;
-    }
-    else if (s_last_panel_tab != panel_tab)
-    {
-        s_last_panel_tab = panel_tab;
-        s_panel_switch_time = tab_now;
-    }
-    float tab_vis = 1.0f;
-    if (ui_animations_enabled() && s_panel_switch_time >= 0.0)
-    {
-        const float switch_dur = std::max(0.001f, ui_anim_duration(0.24f));
-        const float st = (float)std::clamp(
-            (tab_now - s_panel_switch_time) / (double)switch_dur, 0.0, 1.0);
-        if (st < 1.0f)
-            ui_anim_request();
-        tab_vis = ui_anim_ease_out(st);
-    }
-    const float content_slide = (1.0f - tab_vis) * ui_px(10.0f);
-    if (content_slide > 0.01f)
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + content_slide);
-
-    auto draw_tab_content_fade = [&]() {
-        if (tab_vis >= 0.999f)
-            return;
-        const float x0 = panel_win_pos.x;
-        const float x1 = panel_win_pos.x + panel_win_size.x;
-        const float y0 = tab_content_y;
-        const float y1 = panel_win_pos.y + panel_win_size.y;
-        if (x1 <= x0 + 1.0f || y1 <= y0 + 1.0f)
-            return;
-        ImVec4 bg = ui_backdrop_sample(ImVec2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f));
-        const float scrim = (ui_theme_is_light() ? 6.0f : 34.0f) / 255.0f;
-        bg.x *= 1.0f - scrim;
-        bg.y *= 1.0f - scrim;
-        bg.z *= 1.0f - scrim;
-        bg.w = (1.0f - tab_vis) * 0.78f;
-        ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1),
-                                                      ui_col(bg));
-    };
-
-    if (panel_tab == 1)
-    {
-        const float tab_h = std::max(40.0f, ImGui::GetContentRegionAvail().y);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::BeginChild("##right_queue", ImVec2(content_w, tab_h), ImGuiChildFlags_None,
-                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse |
-                              ImGuiWindowFlags_NoScrollbar);
-        draw_queue_panel(state, player, true);
-        ImGui::EndChild();
-        draw_tab_content_fade();
-        ImGui::PopStyleVar();
-        ImGui::PopStyleVar(); // panel alpha
-        ImGui::EndChild();
-        ImGui::PopStyleVar(); // panel padding
-        return;
-    }
-    if (panel_tab == 2)
-    {
-        if (display.id.empty())
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, ui_c().text_muted);
-            centered_text("Nothing playing.");
-            ImGui::PopStyleColor();
-        }
-        else
-        {
-            const UiMetrics &pm = ui_m();
-            const float ls = pm.layout_scale;
-            ImDrawList *hdl = ImGui::GetWindowDrawList();
-            const float art = std::min(50.0f * ls, content_w * 0.26f);
-            const float gap = 12.0f * ls;
-            const float tx_off = art + gap;
-            const float tw = std::max(40.0f, content_w - tx_off);
-            const std::string clean_title = about_clean_title(
-                display.title.empty() ? "Unknown Title" : display.title, display.artist);
-            const float title_base = 20.0f;
-            const float title_fs = title_base * pm.text_scale;
-            const float title_line =
-                g_ui_fonts.semibold->CalcTextSizeA(title_fs, FLT_MAX, 0.0f, "Ag").y;
-            const float title_step = title_line + 1.0f * ls;
-            const std::vector<std::string> title_lines = about_wrap_lines(
-                g_ui_fonts.semibold, title_fs, clean_title, tw, 2);
-            const float artist_base = 14.5f;
-            const float artist_fs = artist_base * pm.text_scale;
-            const float artist_line =
-                g_ui_fonts.body->CalcTextSizeA(artist_fs, FLT_MAX, 0.0f, "Ag").y;
-            const float artist_gap = 2.0f * ls;
-            const float block_h = (float)title_lines.size() * title_step +
-                                  artist_gap + artist_line;
-            const float header_h = std::max(art, block_h);
-
-            const ImVec2 start = ImGui::GetCursorScreenPos();
-            ImGui::InvisibleButton("##about_header", ImVec2(content_w, header_h));
-            const bool ah = ImGui::IsItemHovered();
-            const bool ac = ImGui::IsItemClicked();
-            if (ah)
-            {
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                ImGui::SetTooltip("Open album");
-            }
-            ui_draw_cover(hdl, display.thumbnail_url, start,
-                          ImVec2(start.x + art, start.y + art), pm.radius_md, 1.0f,
-                          UiIcon::Album, "about_panel", false, true);
-            const float tx = start.x + tx_off;
-            float ty = start.y + std::max(0.0f, (header_h - block_h) * 0.5f);
-            for (const std::string &line : title_lines)
-            {
-                hdl->AddText(g_ui_fonts.semibold, title_fs, ImVec2(tx, ty),
-                             ui_text_u32(), line.c_str());
-                ty += title_step;
-            }
-            const std::string aartist = about_ellipsize_px(
-                g_ui_fonts.body, artist_fs,
-                display.artist.empty() ? "Unknown Artist" : display.artist, tw);
-            hdl->AddText(g_ui_fonts.body, artist_fs,
-                         ImVec2(tx, ty + artist_gap),
-                         ui_with_alpha(ui_text_dim_u32(), 0.92f), aartist.c_str());
-            if (ac)
-            {
-                Track t = display;
-                open_album_from_track(state, t);
-            }
-            ImGui::Dummy(ImVec2(content_w, 10.0f * ls));
-            ui_song_about_inline(state, display, content_w,
-                                 std::max(80.0f, ImGui::GetContentRegionAvail().y));
-        }
-        draw_tab_content_fade();
-        ImGui::PopStyleVar(); // panel alpha
-        ImGui::EndChild();
-        ImGui::PopStyleVar(); // panel padding
-        return;
-    }
-
-    // ---- Header sits pinned to the top of the panel ----
-    // (The whole block used to be vertically centred on the previous frame's
-    // height, which made the header sit low while lyrics were still loading
-    // and then jump up the moment they arrived. Keeping it pinned means the
-    // header never moves.)
-
     // ---- Header: album art + the track the panel is showing (fixed) ----
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
                         ImVec2(ImGui::GetStyle().ItemSpacing.x, ui_px(6.0f)));
@@ -1406,7 +1040,15 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             // Same gesture as the full-screen lyrics button: click the art to
             // dive into the immersive view, click it there to come back.
             if (cover_mouse_clicked || cover_kb.activated)
-                ui_toggle_immersive_lyrics(state);
+            {
+                if (is_lyrics)
+                    ui_toggle_immersive_lyrics(state);
+                else
+                {
+                    Track t = display;
+                    open_album_from_track(state, t);
+                }
+            }
         }
         else
         {
@@ -1414,7 +1056,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
         }
     }
 
-    std::string title = display.title.empty() ? "Lyrics" : display.title;
+    std::string title = display.title.empty() ? (is_lyrics ? "Lyrics" : "Track") : display.title;
     std::string title_str = ui_ellipsize(state.title_font, 34.0f, title, content_w);
     ImGui::PushFont(state.title_font);
     if (centered_link("##lyrics_album_link", title_str.c_str(),
@@ -1551,6 +1193,232 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
     if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
         ImGui::OpenPopup("TrackContextMenu");
 
+
+    ImGui::PopStyleVar();
+}
+
+void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float height)
+{
+    const float panel_w = std::max(1.0f, width);
+    const UiMetrics &panel_metrics = ui_m();
+    const float panel_pad_x = std::max(18.0f, 20.0f * panel_metrics.layout_scale);
+    const float panel_pad_y = std::max(panel_metrics.space_3, 12.0f * panel_metrics.layout_scale);
+
+    // One consistent horizontal gutter for the whole panel: header, tabs,
+    // lyrics, empty state and the About tab all share the same content edge,
+    // so long titles/credits and wrapped copy never crowd the border.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(panel_pad_x, panel_pad_y));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::BeginChild("LyricsPanel", ImVec2(panel_w, height),
+                      state.settings.classic_separators ? ImGuiChildFlags_Borders
+                                                        : ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
+
+    const float content_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+
+    auto snap = std::atomic_load(&state.lyrics);
+
+    const Track display = lyrics_display_track(state);
+    const std::string &current_id = display.id;
+    const bool has_payload = snap && snap->track_id == current_id;
+
+    // Track-change reset for the one-shot Lyrics -> About fallback. If the
+    // panel was only on About because of the previous track's fallback, slide
+    // back to Lyrics so the next track gets a chance to show its own lyrics.
+    if (state.right_panel_track_id != current_id)
+    {
+        const bool return_from_auto_about =
+            state.right_panel_auto_about && state.right_panel_tab == 2 &&
+            state.right_panel_pre_queue_tab < 0;
+        state.right_panel_track_id = current_id;
+        state.right_panel_lyrics_fallback_done = false;
+        if (return_from_auto_about)
+        {
+            state.right_panel_tab = 0;
+            state.right_panel_auto_about = false;
+            state.repaint_requested = true;
+        }
+    }
+
+    // Full-page Queue and docked right panel must never show two copies of
+    // the same Up Next list. The switch is one-shot on page entry and the
+    // previous right-panel tab is restored on the way out.
+    sync_right_panel_for_queue(state, display, snap);
+
+    // If Lyrics has definitively no content for this track, auto-switch to
+    // About exactly once per track. A manual click on the Lyrics pill marks
+    // the fallback consumed, so the empty state stays put instead of bouncing.
+    if (state.right_panel_tab == 0 && has_payload && snap->lyrics.ok &&
+        (snap->lyrics.none || snap->lyrics.lines.empty()) &&
+        !lyrics_marked_instrumental(current_id) &&
+        !state.right_panel_lyrics_fallback_done)
+    {
+        state.right_panel_lyrics_fallback_done = true;
+        state.right_panel_tab = 2;
+        state.right_panel_auto_about = true;
+        state.repaint_requested = true;
+    }
+
+    // Reset the per-track animation/layout state.
+    if (g_anim.track != current_id)
+    {
+        g_anim.track = current_id;
+        g_anim.last_active = -2;
+        g_anim.scroll_init = false;
+        g_anim.scroll_target = 0.0f;
+        g_anim.alpha = 0.0f;
+        g_anim.enter = 0.0f;
+        g_anim.lines.clear();
+        g_anim.auto_scroll = false;
+        g_anim.hold = 0.0f;
+        g_anim.manual_scroll = false;
+        g_anim.resync_alpha = 0.0f;
+        g_anim.resync_hover = 0.0f;
+        g_anim.wait_key = -1;
+        g_anim.wait_presence = 0.0f;
+        g_anim.wait_progress = 0.0f;
+    }
+
+    float panel_dt = ImGui::GetIO().DeltaTime;
+    if (!(panel_dt > 0.0f) || panel_dt > 0.1f)
+        panel_dt = 1.0f / 60.0f;
+    if (!ui_animations_enabled())
+    {
+        g_anim.enter = 1.0f;
+    }
+    else if (g_anim.enter < 1.0f)
+    {
+        const float enter_dur = std::max(0.001f, ui_anim_duration(0.32f));
+        g_anim.enter = std::min(1.0f, g_anim.enter + panel_dt / enter_dur);
+        ui_anim_request();
+    }
+    const float panel_alpha = ui_anim_ease_out(g_anim.enter);
+    const float panel_slide = (1.0f - panel_alpha) * ui_px(10.0f);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, panel_alpha);
+    if (panel_slide > 0.0f)
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + panel_slide);
+
+    const ImVec2 panel_win_pos = ImGui::GetWindowPos();
+    const ImVec2 panel_win_size = ImGui::GetWindowSize();
+
+    // The right panel shares the same continuous backdrop surface as the
+    // main content: no darker scrim or seam around the drawer.
+    if (state.settings.classic_separators)
+    {
+        ImDrawList *bgdl = ImGui::GetWindowDrawList();
+        const ImVec2 panel_end(panel_win_pos.x + panel_win_size.x,
+                               panel_win_pos.y + panel_win_size.y);
+        bgdl->AddLine(panel_win_pos, ImVec2(panel_win_pos.x, panel_end.y),
+                      ui_overlay_u32(0.04f), 1.0f);
+    }
+
+    const int panel_tab = std::clamp(state.right_panel_tab, 0, 2);
+    const double tab_now = ImGui::GetTime();
+    static int s_last_panel_tab = -1;
+    static double s_panel_switch_time = -1.0;
+    if (s_last_panel_tab < 0)
+    {
+        s_last_panel_tab = panel_tab;
+        s_panel_switch_time = -1.0;
+    }
+    else if (s_last_panel_tab != panel_tab)
+    {
+        s_last_panel_tab = panel_tab;
+        s_panel_switch_time = tab_now;
+    }
+    float tab_vis = 1.0f;
+    if (ui_animations_enabled() && s_panel_switch_time >= 0.0)
+    {
+        const float switch_dur = std::max(0.001f, ui_anim_duration(0.24f));
+        const float st = (float)std::clamp(
+            (tab_now - s_panel_switch_time) / (double)switch_dur, 0.0, 1.0);
+        if (st < 1.0f)
+            ui_anim_request();
+        tab_vis = ui_anim_ease_out(st);
+    }
+    const float content_slide = (1.0f - tab_vis) * ui_px(10.0f);
+
+    const bool has_track_header = !display.id.empty();
+    if (has_track_header)
+        draw_right_panel_track_header(state, display, content_w, height, panel_tab == 0);
+    auto finish_shared_header = [&]() {
+        if (!has_track_header)
+            return;
+        ImGui::Dummy(ImVec2(0.0f, ImGui::GetTextLineHeight()));
+        if (state.settings.classic_separators)
+        {
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+        }
+        else
+        {
+            ImGui::Dummy(ImVec2(0.0f, ui_px(12.0f)));
+        }
+    };
+
+    if (panel_tab == 1)
+    {
+        finish_shared_header();
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, panel_alpha * tab_vis);
+        if (content_slide > 0.01f)
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + content_slide);
+        const float tab_h = std::max(40.0f, ImGui::GetContentRegionAvail().y);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::BeginChild("##right_queue", ImVec2(content_w, tab_h), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse |
+                              ImGuiWindowFlags_NoScrollbar);
+        draw_queue_panel(state, player, true);
+        ImGui::EndChild();
+        if (has_track_header)
+            ui_track_context_menu(state, display, false, false, nullptr, nullptr, nullptr);
+        ImGui::PopStyleVar(); // child window padding
+        ImGui::PopStyleVar(); // tab body brightness
+        ImGui::PopStyleVar(); // panel alpha
+        ImGui::EndChild();
+        ImGui::PopStyleVar(); // panel padding
+        return;
+    }
+    if (panel_tab == 2)
+    {
+        finish_shared_header();
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, panel_alpha * tab_vis);
+        if (content_slide > 0.01f)
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + content_slide);
+        if (display.id.empty())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ui_c().text_muted);
+            centered_text("Nothing playing.");
+            ImGui::PopStyleColor();
+        }
+        else
+        {
+            const float avail_h = std::max(80.0f, ImGui::GetContentRegionAvail().y);
+            ui_song_about_inline(state, display, content_w, avail_h);
+        }
+        if (has_track_header)
+            ui_track_context_menu(state, display, false, false, nullptr, nullptr, nullptr);
+        ImGui::PopStyleVar(); // tab body brightness
+        ImGui::PopStyleVar(); // panel alpha
+        ImGui::EndChild();
+        ImGui::PopStyleVar(); // panel padding
+        return;
+    }
+
+    // ---- Header sits pinned to the top of the panel ----
+    // (The whole block used to be vertically centred on the previous frame's
+    // height, which made the header sit low while lyrics were still loading
+    // and then jump up the moment they arrived. Keeping it pinned means the
+    // header never moves.)
+
+    // ---- Header stays steady; only the tab body eases in brightness ----
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, panel_alpha * tab_vis);
+    if (content_slide > 0.01f)
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + content_slide);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                        ImVec2(ImGui::GetStyle().ItemSpacing.x, ui_px(6.0f)));
     // Sync status -- shown for both states, so it's obvious whether the lines
     // can highlight / be clicked to seek. Centred as a single row.
     if (has_payload && snap->lyrics.ok && !snap->lyrics.none)
@@ -1607,7 +1475,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
     }
     else
     {
-        ImGui::Dummy(ImVec2(0.0f, ui_px(12.0f)));
+        ImGui::Dummy(ImVec2(0.0f, ui_px(14.0f)));
     }
 
     bool loading = state.lyrics_loading.load();
@@ -1699,18 +1567,21 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
             // first line.)
             const float remaining = ImGui::GetContentRegionAvail().y;
             const float child_h = remaining > ui_px(40.0f) ? remaining : ui_px(40.0f);
-            // Clearance so the top edge fade never dims the first line.
-            const float soft_fade_px =
-                state.settings.edge_fade_height > 0.5f
-                    ? std::max(42.0f, state.settings.edge_fade_height)
-                    : 0.0f;
-            const float pad = ui_px(soft_fade_px) + ui_px(6.0f);
+            // A little breathing room above the first / below the last line;
+            // edge fades now dissolve text alpha instead of darkening the rail.
+            const float pad = ui_px(14.0f);
 
             // Zero the child's window padding so the lyrics align with the
             // header and the pad measurements stay exact.
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
             ImGui::BeginChild("LyricsScroll", ImVec2(content_w, child_h), ImGuiChildFlags_None,
                               ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
+            ImGui::PopStyleColor();
+            const ImVec2 lyrics_view_pos = ImGui::GetWindowPos();
+            const ImVec2 lyrics_view_size = ImGui::GetWindowSize();
+            const float lyrics_view_top = lyrics_view_pos.y;
+            const float lyrics_view_bottom = lyrics_view_pos.y + lyrics_view_size.y;
 
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(st.ItemSpacing.x, item_sp_y));
 
@@ -1991,6 +1862,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                     ImGui::SetCursorScreenPos(
                         ImVec2(block_screen_min.x + line_gutter, block_screen_min.y));
                     ImGui::PushFont(nullptr, font_base * ls.scale);
+                    ImDrawList *lyric_dl = ImGui::GetWindowDrawList();
+                    const int line_vtx_start = lyric_dl->VtxBuffer.Size;
                     bool drew_word_sync = false;
                     if (is_active && has_words)
                     {
@@ -2012,6 +1885,13 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                     ImGui::PopFont();
                     ImVec2 item_rmin = ImGui::GetItemRectMin();
                     ImVec2 item_rmax = ImGui::GetItemRectMax();
+                    {
+                        const float centre_y = (item_rmin.y + item_rmax.y) * 0.5f;
+                        fade_draw_vertices(
+                            lyric_dl, line_vtx_start,
+                            lyrics_edge_fade(centre_y, lyrics_view_top, lyrics_view_bottom,
+                                             ImGui::GetScrollY(), ImGui::GetScrollMaxY()));
+                    }
 
                     // Echo / background vocal directly below its parent line.
                     if (i < (int)lx.rich.size() && !lx.rich[(std::size_t)i].bg_text.empty())
@@ -2024,6 +1904,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                         ImGui::PushFont(nullptr, font_base * bg_scale);
                         ImVec4 bg_col = col;
                         bg_col.w *= is_active ? 0.86f : 0.62f;
+                        const int bg_vtx_start = lyric_dl->VtxBuffer.Size;
                         bool drew_bg_w = false;
                         if (is_active && !rl.bg_words.empty())
                         {
@@ -2043,8 +1924,15 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                                                   wrap_size * 0.78f, lines_w, align);
                         }
                         ImGui::PopFont();
+                        ImVec2 bg_rmin = ImGui::GetItemRectMin();
                         ImVec2 bg_rmax = ImGui::GetItemRectMax();
                         item_rmax.y = std::max(item_rmax.y, bg_rmax.y);
+                        const float bg_centre_y = (bg_rmin.y + bg_rmax.y) * 0.5f;
+                        fade_draw_vertices(
+                            lyric_dl, bg_vtx_start,
+                            lyrics_edge_fade(bg_centre_y, lyrics_view_top,
+                                             lyrics_view_bottom, ImGui::GetScrollY(),
+                                             ImGui::GetScrollMaxY()));
                     }
 
                     // Architectural accent bar on the leading edge of the
@@ -2159,7 +2047,18 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                         split_lyric_display(lyric_line);
                     if (halves.size() == 2)
                         lyric_line = halves[0] + "\n" + halves[1];
+                    ImDrawList *plain_dl = ImGui::GetWindowDrawList();
+                    const int plain_vtx_start = plain_dl->VtxBuffer.Size;
                     centered_wrapped_text(lyric_line.c_str(), ucol, 0.0f, content_w);
+                    {
+                        const ImVec2 prmin = ImGui::GetItemRectMin();
+                        const ImVec2 prmax = ImGui::GetItemRectMax();
+                        const float centre_y = (prmin.y + prmax.y) * 0.5f;
+                        fade_draw_vertices(
+                            plain_dl, plain_vtx_start,
+                            lyrics_edge_fade(centre_y, lyrics_view_top, lyrics_view_bottom,
+                                             ImGui::GetScrollY(), ImGui::GetScrollMaxY()));
+                    }
                     ImGui::PushID(i);
                     const ImGuiID line_id = ImGui::GetID("##lyric_line_plain");
                     ImGui::PopID();
@@ -2322,27 +2221,8 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
                     g_anim.resync_alpha = 0.0f;
             }
 
-            ui_draw_scroll_edge_fades(state.settings.edge_fade_height);
-            if (state.settings.edge_fade_height > 0.5f)
-            {
-                ImDrawList *fdl = ImGui::GetWindowDrawList();
-                const ImVec2 fwp = ImGui::GetWindowPos();
-                const ImVec2 fws = ImGui::GetWindowSize();
-                const float fade_h = std::min(
-                    ui_px(std::max(42.0f, state.settings.edge_fade_height)),
-                    fws.y * 0.15f);
-                if (fade_h > 1.0f)
-                {
-                    ui_draw_vertical_fade(fdl, ImVec2(fwp.x, fwp.y),
-                                          ImVec2(fwp.x + fws.x, fwp.y + fade_h), true, 0.58f);
-                    ui_draw_vertical_fade(fdl, ImVec2(fwp.x, fwp.y + fws.y - fade_h),
-                                          ImVec2(fwp.x + fws.x, fwp.y + fws.y), false, 0.76f);
-                }
-            }
-
             // Floating Resync pill: surface + accent treatment coherent with
-            // the app's other round/pill controls. Painted after the fades so
-            // it stays crisp over the bottom edge wash.
+            // the app's other round/pill controls.
             if (resync_btn_max.x > resync_btn_min.x && g_anim.resync_alpha > 0.002f)
             {
                 const float a = std::clamp(g_anim.resync_alpha, 0.0f, 1.0f);
@@ -2405,7 +2285,7 @@ void draw_lyrics_panel(AppState &state, MpvPlayer &player, float width, float he
     // the list rows, drawn inside this panel's window.
     ui_track_context_menu(state, display, false, false, nullptr, nullptr, nullptr);
 
-    draw_tab_content_fade();
+    ImGui::PopStyleVar(); // tab body brightness
     ImGui::PopStyleVar(); // lyrics panel enter alpha
     ImGui::EndChild();
     ImGui::PopStyleVar(); // panel padding

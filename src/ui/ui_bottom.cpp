@@ -5,6 +5,7 @@
 #include "ui_components.h"
 #include "ui_kbd.h"
 #include "ui_layout.h"
+#include "ui_seek.h"
 #include "ui_theme.h"
 #include "mpvplayer.h"
 #include "texture.h"
@@ -213,6 +214,9 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         const bool have_dur = edge_dur > 0.0f;
         const bool seekable = !state.crossfade_active;
         const float edge_frac = have_dur ? std::clamp(edge_pos / edge_dur, 0.0f, 1.0f) : 0.0f;
+        const PlaybackTimeline timeline =
+            state.crossfade_active ? PlaybackTimeline{}
+                                   : ui_playback_timeline(state, player);
 
         static bool s_edge_seeking = false;
         static float s_knob_frac = -1.0f;   // spring position (0..1 of the bar)
@@ -337,9 +341,21 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
 
         const float display_frac = std::clamp(s_knob_frac, 0.0f, 1.0f);
         const float edge_h = (edge_hover || s_edge_seeking) ? 4.0f : 2.0f;
+        const float edge_mid_y = wp.y + edge_h * 0.5f;
+        const bool show_preview =
+            have_dur && seekable && !bar_hidden && (edge_hover || s_edge_seeking) &&
+            !popup_open;
+        const SeekHoverInfo edge_hover_info =
+            show_preview
+                ? ui_seek_hover_info(timeline, io.MousePos.x, wp.x, ws.x,
+                                     (double)edge_dur, s_edge_seeking,
+                                     (double)mouse_frac * edge_dur)
+                : SeekHoverInfo{};
         if (state.settings.classic_separators)
             dl->AddRectFilled(ImVec2(wp.x, wp.y), ImVec2(wp.x + ws.x, wp.y + edge_h),
                               ui_border_u32());
+        // Buffered ranges stay off the large top-edge bar; the inline seek
+        // bar and the fullscreen dock are the place for that readout.
         if (display_frac > 0.0f)
             dl->AddRectFilled(ImVec2(wp.x, wp.y),
                               ImVec2(wp.x + ws.x * display_frac, wp.y + edge_h),
@@ -356,6 +372,19 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         // rather than a single wobbly line. ~5 sampled curves of 48 segments
         // -- a few hundred vertices, all stateless.
         const float wave_amp = 3.0f * m.layout_scale * s_hover_amt;
+        const float wave_mid_y = wp.y + edge_h * 0.5f;
+        const float wave_tt = (float)now;
+        auto chapter_wave_y = [&](float x) -> float
+        {
+            if (wave_amp <= 0.05f)
+                return wave_mid_y;
+            const float fx = std::clamp((x - wp.x) / std::max(1.0f, ws.x), 0.0f, 1.0f);
+            const float s = std::sin(fx * ws.x *
+                                         (6.2831853f / (240.0f * std::max(0.001f, m.layout_scale))) -
+                                     wave_tt * 3.2f);
+            const float edge_fade = 0.55f + 0.45f * std::sin(fx * 3.14159265f);
+            return wave_mid_y + s * wave_amp * edge_fade;
+        };
         if (!bar_hidden && !popup_open && wave_amp > 0.15f)
         {
             const float tt = (float)now;
@@ -425,6 +454,15 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
             }
         }
 
+        if (!bar_hidden && !popup_open && have_dur)
+            ui_seek_draw_chapter_markers(fdl, timeline, wp.x, ws.x, (double)edge_dur,
+                                         edge_mid_y, edge_h, 1.0f, edge_pos,
+                                         edge_hover_info.time, show_preview, true,
+                                         chapter_wave_y);
+        if (show_preview)
+            ui_seek_draw_hover_indicator(fdl, edge_hover_info.x,
+                                         chapter_wave_y(edge_hover_info.x), 1.0f);
+
         if (!bar_hidden && !popup_open && s_knob_r > 0.25f)
         {
             const ImVec2 knob_c(wp.x + ws.x * display_frac, wp.y + edge_h * 0.5f);
@@ -439,6 +477,10 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
         }
         else if (!have_dur)
             s_knob_frac = -1.0f; // re-snap position on the next track
+
+        if (show_preview)
+            ui_seek_draw_tooltip(fdl, timeline, edge_hover_info.time, edge_dur,
+                                 edge_hover_info.x, wp.y, 1.0f);
 
         // Keep the loop at full rate while anything here moves: the wave
         // undulates, the springs are mid-flight, or the hover weight eases.
@@ -869,6 +911,8 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     if (duration < 0.0f)
         duration = 0.0f;
     const bool have_duration = duration > 0.0f;
+    const PlaybackTimeline seek_timeline =
+        fading ? PlaybackTimeline{} : ui_playback_timeline(state, player);
     const float time_w = 44.0f * m.layout_scale;
     const float seek_bar_w = std::max(40.0f, center_w - time_w * 2.0f - m.space_2 * 2.0f);
     const float seek_y = block_y + row_h + m.space_2;
@@ -888,11 +932,64 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
                                center_x + time_w + m.space_2 + seek_bar_w + m.space_2,
                                wp.y + seek_y + seek_h + m.space_2);
     ImGui::BeginDisabled(fading);
-    const bool seek_changed =
-        draw_progress_bar("##seek", &seek_value01, seek_bar_w, seek_h,
-                          ui_accent_u32(1.0f), ui_overlay_u32(0.14f),
-                          [&](float t) { return have_duration ? fmt_time((int)(t * duration)) : std::string(); });
+    const ImVec2 seek_origin = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##seek", ImVec2(seek_bar_w, seek_h));
+    const bool seek_active = ImGui::IsItemActive();
+    const bool seek_hovered = ImGui::IsItemHovered();
+    bool seek_changed = false;
+    if (seek_active && seek_bar_w > 0.0f)
+    {
+        float t = (io.MousePos.x - seek_origin.x) / seek_bar_w;
+        t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+        seek_value01 = t;
+        seek_changed = true;
+    }
+    const float seek_track_h = (seek_hovered || seek_active) ? ui_px(4.5f) : ui_px(3.0f);
+    const float seek_track_y = seek_origin.y + (seek_h - seek_track_h) * 0.5f;
+    const float seek_center_y = seek_track_y + seek_track_h * 0.5f;
+    const float seek_round = seek_track_h * 0.5f;
+    if (seek_hovered || seek_active)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImDrawList *seek_dl = ImGui::GetWindowDrawList();
+    seek_dl->AddRectFilled(ImVec2(seek_origin.x, seek_track_y),
+                           ImVec2(seek_origin.x + seek_bar_w, seek_track_y + seek_track_h),
+                           ui_overlay_u32(0.14f), seek_round);
+    ui_seek_draw_buffered_ranges(seek_dl, seek_timeline, seek_origin.x, seek_center_y,
+                                 seek_bar_w, seek_track_h, 1.0f, seek_round);
+    const float seek_fill_w =
+        seek_bar_w * (seek_value01 < 0.0f ? 0.0f : (seek_value01 > 1.0f ? 1.0f : seek_value01));
+    if (seek_fill_w > 0.5f)
+        seek_dl->AddRectFilled(ImVec2(seek_origin.x, seek_track_y),
+                               ImVec2(seek_origin.x + seek_fill_w, seek_track_y + seek_track_h),
+                               ui_accent_u32(1.0f), seek_round);
+    const bool seek_show_hover = have_duration && !fading && (seek_hovered || seek_active);
+    const SeekHoverInfo seek_hover =
+        seek_show_hover
+            ? ui_seek_hover_info(seek_timeline, io.MousePos.x, seek_origin.x,
+                                 seek_bar_w, (double)duration, seek_active,
+                                 (double)seek_value01 * duration)
+            : SeekHoverInfo{};
+    if (have_duration && !fading)
+        ui_seek_draw_chapter_markers(seek_dl, seek_timeline, seek_origin.x,
+                                     seek_bar_w, (double)duration, seek_center_y,
+                                     seek_track_h, 1.0f, current, seek_hover.time,
+                                     seek_show_hover, false);
+    if (seek_show_hover)
+        ui_seek_draw_hover_indicator(seek_dl, seek_hover.x, seek_center_y, 1.0f);
+    if (seek_hovered || seek_active)
+    {
+        const float kr = seek_active ? ui_px(5.6f) : ui_px(4.8f);
+        const ImVec2 kc(seek_origin.x + seek_fill_w, seek_center_y);
+        seek_dl->AddCircleFilled(ImVec2(kc.x, kc.y + ui_px(1.0f)), kr + 1.0f,
+                                 IM_COL32(0, 0, 0, ui_theme_is_light() ? 34 : 80), 20);
+        seek_dl->AddCircleFilled(kc, kr, IM_COL32(250, 250, 252, 250), 20);
+        seek_dl->AddCircle(kc, kr, ui_accent_u32(1.0f), 20, ui_px(1.4f));
+    }
     ImGui::EndDisabled();
+    if (seek_show_hover)
+        ui_seek_draw_tooltip(ImGui::GetForegroundDrawList(), seek_timeline,
+                             seek_hover.time, duration, seek_hover.x, seek_origin.y,
+                             1.0f);
     if (seek_changed && have_duration && !fading)
     {
         seek_target = seek_value01 * duration;
@@ -1052,7 +1149,7 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     const bool sleep_active = state.sleep_armed || state.sleep_at_end_of_track;
     const bool video_on = state.video_active || state.video_loading.load();
     const bool speed_active = std::fabs(state.settings.playback_speed - 1.0f) > 0.01f;
-    const bool more_active = sleep_active || video_on || speed_active;
+    const bool more_active = sleep_active || video_on || speed_active || state.settings.echo_enabled;
     ImGui::SetCursorScreenPos(ImVec2(more_x, icon_y));
     if (ui_icon_button("##bottom_more", UiIcon::More, icon_size, more_active, 0, "More"))
         ImGui::OpenPopup("##bottom_more_popup");
@@ -1060,6 +1157,13 @@ void draw_bottom_bar(AppState &state, MpvPlayer &player)
     {
         if (ImGui::MenuItem(video_on ? "Back to audio" : "Watch video", nullptr, video_on))
             state.video_toggle_requested = true;
+
+        if (ImGui::MenuItem("Echo", nullptr, state.settings.echo_enabled))
+        {
+            state.settings.echo_enabled = !state.settings.echo_enabled;
+            save_settings(state.settings);
+            state.repaint_requested = true;
+        }
 
         if (ImGui::BeginMenu("Sleep timer"))
         {

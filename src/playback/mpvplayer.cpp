@@ -1,5 +1,7 @@
 #include "mpvplayer.h"
 #include "tunables.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <chrono>
@@ -15,6 +17,143 @@ constexpr const char *kAudioFormat = "bestaudio";
 // a progressive single-file fallback when no separate pair is available.
 constexpr const char *kVideoFormat =
     "bv*[vcodec^=avc1][height<=720]+ba/bv*[height<=720]+ba/b[height<=720]";
+
+bool node_number(const mpv_node &node, double &out)
+{
+    double v = 0.0;
+    if (node.format == MPV_FORMAT_DOUBLE)
+        v = node.u.double_;
+    else if (node.format == MPV_FORMAT_INT64)
+        v = (double)node.u.int64;
+    else
+        return false;
+    if (!std::isfinite(v))
+        return false;
+    out = v;
+    return true;
+}
+
+const mpv_node *node_map_value(const mpv_node &map, const char *key)
+{
+    if (map.format != MPV_FORMAT_NODE_MAP || !map.u.list || !key)
+        return nullptr;
+    for (int i = 0; i < map.u.list->num; ++i)
+    {
+        const char *k = map.u.list->keys ? map.u.list->keys[i] : nullptr;
+        if (k && std::strcmp(k, key) == 0)
+            return &map.u.list->values[i];
+    }
+    return nullptr;
+}
+
+double node_map_double(const mpv_node &map, const char *key, double fallback)
+{
+    const mpv_node *v = node_map_value(map, key);
+    double out = 0.0;
+    return v && node_number(*v, out) ? out : fallback;
+}
+
+std::string node_string(const mpv_node &node)
+{
+    if (node.format == MPV_FORMAT_STRING && node.u.string)
+        return std::string(node.u.string);
+    return std::string();
+}
+
+bool valid_duration(double duration)
+{
+    return std::isfinite(duration) && duration > 0.0;
+}
+
+// Parse `demuxer-cache-state` seekable ranges, with a forward-buffer fallback
+// when the demuxer doesn't expose ranges. The caller frees `cache_node`.
+std::vector<BufferedRange> parse_buffered_ranges(const mpv_node &cache_node,
+                                                 double duration,
+                                                 double current_time,
+                                                 double &cache_duration_out)
+{
+    std::vector<BufferedRange> ranges;
+    cache_duration_out = 0.0;
+    if (!valid_duration(duration) || cache_node.format != MPV_FORMAT_NODE_MAP)
+        return ranges;
+    cache_duration_out = node_map_double(cache_node, "demuxer-cache-duration", 0.0);
+    if (cache_duration_out <= 0.0)
+        cache_duration_out = node_map_double(cache_node, "cache-duration", 0.0);
+
+    const mpv_node *ranges_node = node_map_value(cache_node, "seekable-ranges");
+    if (ranges_node && ranges_node->format == MPV_FORMAT_NODE_ARRAY && ranges_node->u.list)
+    {
+        for (int i = 0; i < ranges_node->u.list->num; ++i)
+        {
+            const mpv_node &item = ranges_node->u.list->values[i];
+            if (item.format != MPV_FORMAT_NODE_MAP || !item.u.list)
+                continue;
+            double start = 0.0, end = 0.0;
+            const mpv_node *sv = node_map_value(item, "start");
+            const mpv_node *ev = node_map_value(item, "end");
+            if (!sv || !ev || !node_number(*sv, start) || !node_number(*ev, end))
+                continue;
+            start = std::clamp(start, 0.0, duration);
+            end = std::clamp(end, 0.0, duration);
+            if (end > start + 0.001)
+                ranges.push_back({start, end});
+        }
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const BufferedRange &a, const BufferedRange &b) {
+        return a.start < b.start;
+    });
+    std::vector<BufferedRange> merged;
+    for (const BufferedRange &r : ranges)
+    {
+        if (!merged.empty() && r.start <= merged.back().end + 0.05)
+            merged.back().end = std::max(merged.back().end, r.end);
+        else
+            merged.push_back(r);
+    }
+    ranges.swap(merged);
+    return ranges;
+}
+
+std::vector<ChapterMarker> parse_chapters(const mpv_node &chapter_node, double duration)
+{
+    std::vector<ChapterMarker> chapters;
+    if (!valid_duration(duration))
+        return chapters;
+    if (chapter_node.format != MPV_FORMAT_NODE_ARRAY || !chapter_node.u.list)
+        return chapters;
+    for (int i = 0; i < chapter_node.u.list->num; ++i)
+    {
+        const mpv_node &item = chapter_node.u.list->values[i];
+        if (item.format != MPV_FORMAT_NODE_MAP || !item.u.list)
+            continue;
+        double time = 0.0;
+        const mpv_node *tv = node_map_value(item, "time");
+        if (!tv || !node_number(*tv, time))
+            continue;
+        if (!std::isfinite(time) || time < 0.0 || time >= duration)
+            continue;
+        ChapterMarker marker;
+        marker.time = time;
+        const mpv_node *title = node_map_value(item, "title");
+        if (title)
+            marker.title = node_string(*title);
+        chapters.push_back(std::move(marker));
+    }
+    std::sort(chapters.begin(), chapters.end(), [](const ChapterMarker &a, const ChapterMarker &b) {
+        return a.time < b.time;
+    });
+    return chapters;
+}
+
+bool ranges_cover_track(const std::vector<BufferedRange> &ranges, double duration)
+{
+    if (ranges.empty() || !valid_duration(duration))
+        return false;
+    double covered = 0.0;
+    for (const BufferedRange &r : ranges)
+        covered += std::max(0.0, r.end - r.start);
+    return covered >= duration * 0.999;
+}
 } // namespace
 
 MpvPlayer::MpvPlayer(const std::string &browser)
@@ -154,6 +293,9 @@ bool MpvPlayer::is_core_idle() const
 void MpvPlayer::load_file(const std::string &url, bool video)
 {
     seeked = false; // new file: any prior seek no longer applies
+    const bool local_source =
+        url.rfind("file://", 0) == 0 || url.find("://") == std::string::npos;
+    reset_timeline(local_source, true);
     // Replacing the current file makes mpv report END_FILE reason STOP for it;
     // remember that so process_events() doesn't pass it off as a real stop.
     replacing = true;
@@ -173,6 +315,22 @@ void MpvPlayer::load_file(const std::string &url, bool video)
     mpv_command_async(mpv.get(), 0, cmd);
 }
 
+void MpvPlayer::reset_timeline(bool local_source, bool waiting_for_load)
+{
+    std::lock_guard<std::mutex> lock(timeline_mutex);
+    timeline_state = PlaybackTimeline{};
+    timeline_local_source = local_source;
+    timeline_waiting_load = waiting_for_load;
+    timeline_have_poll = false;
+    ++timeline_generation;
+}
+
+PlaybackTimeline MpvPlayer::playback_timeline() const
+{
+    std::lock_guard<std::mutex> lock(timeline_mutex);
+    return timeline_state;
+}
+
 void MpvPlayer::set_crossfade(double seconds)
 {
     set_property("audio-crossfade", std::to_string(seconds));
@@ -181,6 +339,11 @@ void MpvPlayer::set_crossfade(double seconds)
 void MpvPlayer::set_speed(double speed)
 {
     set_property("speed", std::to_string(speed));
+}
+
+void MpvPlayer::set_pitch_correction(bool enabled)
+{
+    set_property("audio-pitch-correction", enabled ? "yes" : "no");
 }
 
 void MpvPlayer::set_af(const std::string &af)
@@ -228,6 +391,7 @@ void MpvPlayer::set_event_callback(EventCallback cb)
 
 void MpvPlayer::process_events()
 {
+    bool force_timeline_poll = false;
     while (true)
     {
         mpv_event *event = mpv_wait_event(mpv.get(), 0);
@@ -240,6 +404,15 @@ void MpvPlayer::process_events()
         case MPV_EVENT_START_FILE:
             playing = true;
             replacing = false; // any swap marker is spent by now
+            {
+                // Keep the local-file flag set by load_file(); clear old
+                // ranges/chapters and wait for FILE_LOADED before polling.
+                std::lock_guard<std::mutex> lock(timeline_mutex);
+                timeline_state = PlaybackTimeline{};
+                timeline_waiting_load = true;
+                timeline_have_poll = false;
+                ++timeline_generation;
+            }
             type = "start";
             break;
         case MPV_EVENT_FILE_LOADED:
@@ -247,6 +420,11 @@ void MpvPlayer::process_events()
             // START_FILE fires earlier, while the previous file's tracks may
             // still be listed -- callers that inspect track types must wait
             // for this one.
+            {
+                std::lock_guard<std::mutex> lock(timeline_mutex);
+                timeline_waiting_load = false;
+            }
+            force_timeline_poll = true;
             type = "loaded";
             break;
         case MPV_EVENT_END_FILE:
@@ -266,6 +444,13 @@ void MpvPlayer::process_events()
             // the user presses play again. Consume the marker and stay silent.
             if (end->reason == MPV_END_FILE_REASON_STOP && replacing.exchange(false))
                 break;
+            {
+                std::lock_guard<std::mutex> lock(timeline_mutex);
+                timeline_state = PlaybackTimeline{};
+                timeline_waiting_load = false;
+                timeline_have_poll = false;
+                ++timeline_generation;
+            }
             if (end->reason == MPV_END_FILE_REASON_EOF)
                 type = "end";
             else if (end->reason == MPV_END_FILE_REASON_ERROR)
@@ -312,6 +497,104 @@ void MpvPlayer::process_events()
                 event_cb(type);
         }
     }
+    poll_timeline(force_timeline_poll);
+}
+
+void MpvPlayer::poll_timeline(bool force)
+{
+    const auto now = std::chrono::steady_clock::now();
+    std::uint64_t generation = 0;
+    bool local_source = false;
+    {
+        std::lock_guard<std::mutex> lock(timeline_mutex);
+        if (!force)
+        {
+            if (timeline_waiting_load || !playing.load(std::memory_order_relaxed))
+                return;
+            if (timeline_have_poll &&
+                now - timeline_last_poll < std::chrono::milliseconds(125))
+                return;
+        }
+        timeline_last_poll = now;
+        timeline_have_poll = true;
+        generation = timeline_generation;
+        local_source = timeline_local_source;
+    }
+
+    const double current_time = c_time_pos.load(std::memory_order_relaxed);
+    double duration = c_duration.load(std::memory_order_relaxed);
+    std::vector<BufferedRange> ranges;
+    std::vector<ChapterMarker> chapters;
+    {
+        std::lock_guard<std::mutex> lock(prop_mutex);
+        double probed_duration = 0.0;
+        if (mpv_get_property(mpv.get(), "duration", MPV_FORMAT_DOUBLE, &probed_duration) >= 0 &&
+            std::isfinite(probed_duration) && probed_duration > 0.0)
+            duration = probed_duration;
+
+        mpv_node cache_node{};
+        double cache_duration = 0.0;
+        if (mpv_get_property(mpv.get(), "demuxer-cache-state", MPV_FORMAT_NODE,
+                             &cache_node) >= 0 &&
+            valid_duration(duration))
+            ranges = parse_buffered_ranges(cache_node, duration, current_time,
+                                           cache_duration);
+        mpv_free_node_contents(&cache_node);
+        if (ranges.empty() && valid_duration(duration) && !local_source)
+        {
+            double props_cache_duration = 0.0;
+            if (mpv_get_property(mpv.get(), "demuxer-cache-duration", MPV_FORMAT_DOUBLE,
+                                 &props_cache_duration) >= 0 &&
+                std::isfinite(props_cache_duration) && props_cache_duration > 0.0)
+                cache_duration = props_cache_duration;
+            if (cache_duration > 0.0 && std::isfinite(current_time) && current_time >= 0.0)
+            {
+                const double start = std::clamp(current_time, 0.0, duration);
+                const double end = std::clamp(current_time + cache_duration, 0.0, duration);
+                if (end > start + 0.001)
+                    ranges.push_back({start, end});
+            }
+        }
+
+        mpv_node chapter_node{};
+        if (mpv_get_property(mpv.get(), "chapter-list", MPV_FORMAT_NODE,
+                             &chapter_node) >= 0)
+            chapters = parse_chapters(chapter_node, duration);
+        mpv_free_node_contents(&chapter_node);
+    }
+
+    if (!valid_duration(duration))
+    {
+        duration = 0.0;
+        ranges.clear();
+        chapters.clear();
+    }
+    else
+    {
+        // Drop/clamp stale ranges from a previous file or live/NaN values.
+        ranges.erase(std::remove_if(ranges.begin(), ranges.end(),
+                                    [duration](const BufferedRange &r) {
+                                        return !std::isfinite(r.start) ||
+                                               !std::isfinite(r.end) ||
+                                               r.end <= r.start || r.start >= duration;
+                                    }),
+                     ranges.end());
+        for (BufferedRange &r : ranges)
+        {
+            r.start = std::clamp(r.start, 0.0, duration);
+            r.end = std::clamp(r.end, 0.0, duration);
+        }
+        if (local_source || ranges_cover_track(ranges, duration))
+            ranges.clear();
+    }
+
+    std::lock_guard<std::mutex> lock(timeline_mutex);
+    if (generation != timeline_generation)
+        return;
+    timeline_state.buffered_ranges = std::move(ranges);
+    timeline_state.chapters = std::move(chapters);
+    timeline_state.duration = duration;
+    timeline_waiting_load = false;
 }
 
 double MpvPlayer::get_property_double(const std::string &name) const

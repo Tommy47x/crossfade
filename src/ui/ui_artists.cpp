@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <ctime>
 #include <mutex>
 
@@ -845,6 +846,424 @@ void draw_artists_panel(AppState &state)
     ImGui::EndChild();
 }
 
+namespace
+{
+std::string artist_trim_copy(const std::string &in)
+{
+    size_t a = 0, b = in.size();
+    while (a < b && std::isspace((unsigned char)in[a]))
+        ++a;
+    while (b > a && std::isspace((unsigned char)in[b - 1]))
+        --b;
+    return in.substr(a, b - a);
+}
+
+std::string artist_lower_copy(std::string s)
+{
+    for (char &c : s)
+        c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+bool artist_ends_with(const std::string &s, const std::string &suffix)
+{
+    return suffix.size() <= s.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// YouTube metadata sometimes arrives with its unit already attached
+// ("2.24M subscribers", "72.2M monthly audience"). Strip the label so the
+// caller adds one canonical unit instead of repeating it.
+std::string artist_stat_value(std::string raw)
+{
+    static const char *const labels[] = {
+        "monthly audience", "monthly listeners", "monthly listener",
+        "subscribers", "subscriber", "listeners", "listener",
+        "audience", "monthly"};
+    raw = artist_trim_copy(raw);
+    bool changed = true;
+    while (changed && !raw.empty())
+    {
+        changed = false;
+        raw = artist_trim_copy(raw);
+        const std::string lower = artist_lower_copy(raw);
+        for (const char *label : labels)
+        {
+            const std::string suffix(label);
+            if (!artist_ends_with(lower, suffix))
+                continue;
+            const size_t cut = raw.size() - suffix.size();
+            if (cut > 0)
+            {
+                const char prev = raw[cut - 1];
+                if (!(std::isspace((unsigned char)prev) || prev == ',' ||
+                      prev == '.' || prev == '-' || prev == '('))
+                    continue;
+            }
+            raw.resize(cut);
+            raw = artist_trim_copy(raw);
+            changed = true;
+            break;
+        }
+        while (!raw.empty())
+        {
+            const char c = raw.back();
+            if (std::isspace((unsigned char)c) || c == ',' || c == '-' ||
+                c == ':' || c == '.' || c == '(')
+                raw.pop_back();
+            else
+                break;
+        }
+        raw = artist_trim_copy(raw);
+    }
+    return raw;
+}
+
+std::string artist_stat_text(const std::string &raw, const char *unit)
+{
+    const std::string value = artist_stat_value(raw);
+    if (value.empty())
+        return "";
+    return value + " " + unit;
+}
+
+std::string artist_short_audience(const std::string &raw)
+{
+    const std::string trimmed = artist_trim_copy(raw);
+    if (trimmed.empty())
+        return "";
+    const std::string lower = artist_lower_copy(trimmed);
+    const std::string value = artist_stat_value(trimmed);
+    if (value.empty())
+        return trimmed;
+    if (lower.find("monthly") != std::string::npos)
+        return value + " monthly";
+    if (lower.find("subscriber") != std::string::npos)
+        return value + " subscribers";
+    return trimmed;
+}
+
+// Pick a column count that keeps rows evenly filled instead of leaving a
+// lopsided orphan row (10 related artists -> 5 + 5, not 6 + 4).
+int artist_balanced_cols(int count, int max_cols)
+{
+    if (count <= 0 || max_cols <= 0)
+        return 1;
+    const int limit = std::min(count, max_cols);
+    if (count <= limit)
+        return std::max(1, limit);
+    int best = limit;
+    int best_cost = (1 << 30);
+    for (int c = limit; c >= 1; --c)
+    {
+        const int rows = (count + c - 1) / c;
+        const int last = count - (rows - 1) * c;
+        const int waste = c - last;
+        const int cost = rows * 1000 + waste * 10 + (limit - c);
+        if (cost < best_cost)
+        {
+            best_cost = cost;
+            best = c;
+        }
+    }
+    return std::max(1, best);
+}
+
+std::string artist_collapse_whitespace(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size());
+    bool pending_space = false;
+    for (unsigned char c : in)
+    {
+        if (std::isspace(c))
+        {
+            pending_space = !out.empty();
+            continue;
+        }
+        if (pending_space)
+        {
+            out.push_back(' ');
+            pending_space = false;
+        }
+        out.push_back((char)c);
+    }
+    return out;
+}
+
+std::vector<std::string> artist_wrap_lines(ImFont *font, float base_size,
+                                           const std::string &text, float max_width)
+{
+    std::vector<std::string> lines;
+    std::string cur;
+    size_t i = 0;
+    while (i < text.size())
+    {
+        while (i < text.size() && std::isspace((unsigned char)text[i]))
+            ++i;
+        if (i >= text.size())
+            break;
+        size_t j = i;
+        while (j < text.size() && !std::isspace((unsigned char)text[j]))
+            ++j;
+        std::string word = text.substr(i, j - i);
+        i = j;
+        std::string cand = cur.empty() ? word : cur + " " + word;
+        if (!cur.empty() && ui_measure_width(font, base_size, cand) > max_width)
+        {
+            lines.push_back(std::move(cur));
+            cur = std::move(word);
+        }
+        else
+        {
+            cur = std::move(cand);
+        }
+    }
+    if (!cur.empty())
+        lines.push_back(std::move(cur));
+    return lines;
+}
+
+// Append an ellipsis at a word boundary, dropping whole trailing words when
+// the ellipsis would push the line past the card width.
+std::string artist_ellipsize_word(ImFont *font, float base_size, std::string line,
+                                  float max_width)
+{
+    const std::string ellipsis = " \xE2\x80\xA6";
+    while (!line.empty())
+    {
+        const std::string cand = line + ellipsis;
+        if (ui_measure_width(font, base_size, cand) <= max_width)
+            return cand;
+        const size_t sp = line.find_last_of(' ');
+        if (sp == std::string::npos)
+            break;
+        line.erase(sp);
+        while (!line.empty() && line.back() == ' ')
+            line.pop_back();
+    }
+    return ui_ellipsize(font, base_size, line, max_width);
+}
+
+std::unordered_map<ImGuiID, float> g_artist_card_hover;
+float artist_card_hover_value(ImGuiID id, bool hovered)
+{
+    ui_prune_hover_map(g_artist_card_hover);
+    float &h = g_artist_card_hover[id];
+    const float target = hovered ? 1.0f : 0.0f;
+    if (!ui_animations_enabled())
+    {
+        h = target;
+        return h;
+    }
+    h = ui_anim_approach(h, target, 16.0f);
+    if (std::fabs(h - target) > 0.002f)
+        ui_anim_request();
+    return h;
+}
+
+// Local Artist-page cards: circular avatars for "Fans also like", rounded
+// square covers for Albums & Singles. Both get the same subtle hover lift,
+// ring tint and hand cursor; covers also show a quiet play badge.
+MediaCardResult artist_media_card(const char *id, const std::string &title,
+                                  const std::string &meta, const std::string &thumb_url,
+                                  const std::string &scope, float width, float art_size,
+                                  bool circular, bool show_play_badge, float alpha,
+                                  int nav_index)
+{
+    MediaCardResult r;
+    const UiMetrics &m = ui_m();
+    const float ls = m.layout_scale;
+    const float title_base = 19.0f;
+    const float meta_base = 16.0f;
+    const float title_h = title_base * m.text_scale * 1.25f;
+    const float meta_h = meta_base * m.text_scale * 1.25f;
+    const float caption_h = title_h + (meta.empty() ? 0.0f : m.space_1 + meta_h);
+    const float card_h = art_size + m.space_3 + caption_h + m.space_2;
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float card_alpha = std::max(0.0f, std::min(1.0f, alpha));
+
+    ImGui::InvisibleButton(id, ImVec2(width, card_h),
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    if (nav_index >= 0)
+        ui_kbd::hint_row(nav_index, pos, ImVec2(pos.x + width, pos.y + card_h));
+    const bool nav_focused = nav_index >= 0 && ui_kbd::row_focused(nav_index);
+    r.hovered = ImGui::IsItemHovered() || nav_focused;
+    r.clicked = (r.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) ||
+                (nav_index >= 0 && ui_kbd::row_activated(nav_index));
+    r.double_clicked = r.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    r.right_clicked = (r.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ||
+                      (nav_index >= 0 && ui_kbd::row_menu_requested(nav_index));
+    if (nav_index >= 0 && ui_kbd::row_scroll_requested(nav_index))
+        ImGui::SetScrollHereY(0.5f);
+
+    const float ht = artist_card_hover_value(ImGui::GetItemID(), r.hovered || nav_focused);
+    const float lift = ht * 3.0f * ls;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    if (r.hovered || nav_focused)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    const float art_x = circular ? pos.x + (width - art_size) * 0.5f : pos.x;
+    const ImVec2 amin(art_x, pos.y - lift);
+    const ImVec2 amax(art_x + art_size, pos.y - lift + art_size);
+    const ImVec2 ac((amin.x + amax.x) * 0.5f, (amin.y + amax.y) * 0.5f);
+
+    if (ht > 0.001f)
+    {
+        dl->AddRectFilled(ImVec2(pos.x - m.space_2, pos.y - m.space_2 - lift),
+                          ImVec2(pos.x + width + m.space_2, pos.y + card_h + m.space_1 - lift),
+                          ui_overlay_u32(0.036f * ht * card_alpha), m.radius_lg);
+    }
+    ui_draw_cover(dl, thumb_url, amin, amax,
+                  circular ? art_size * 0.5f : m.radius_md, card_alpha,
+                  circular ? UiIcon::Artist : UiIcon::Album, scope.c_str());
+    if (circular)
+    {
+        dl->AddCircle(ac, art_size * 0.5f, ui_overlay_u32(0.11f * card_alpha), 64, 1.0f);
+        if (ht > 0.01f)
+        {
+            dl->AddCircle(ac, art_size * 0.5f + 2.0f * ls,
+                          ui_accent_u32(0.10f * ht * card_alpha), 64, 2.5f);
+            dl->AddCircle(ac, art_size * 0.5f + 1.0f * ls,
+                          ui_accent_u32(0.55f * ht * card_alpha), 64, 1.3f);
+        }
+    }
+    else if (ht > 0.01f)
+    {
+        dl->AddRect(amin, amax, ui_accent_u32(0.55f * ht * card_alpha),
+                    m.radius_md, 0, 1.4f);
+    }
+
+    if (show_play_badge && ht > 0.01f)
+    {
+        const float ba = ht * card_alpha;
+        dl->AddRectFilled(amin, amax, IM_COL32(0, 0, 0, (int)(92.0f * ba)),
+                          circular ? art_size * 0.5f : m.radius_md);
+        const float play_r = std::min(art_size * 0.19f, 22.0f * ls);
+        dl->AddCircleFilled(ac, play_r + 1.0f, IM_COL32(0, 0, 0, (int)(85.0f * ba)), 32);
+        dl->AddCircleFilled(ac, play_r, ui_accent_u32(0.95f * ba), 32);
+        ui_draw_icon(dl, UiIcon::Play, ImVec2(ac.x + 1.5f * ls, ac.y), play_r * 0.92f,
+                     ui_with_alpha(ui_col(ui_c().on_accent), ba), 1.6f);
+    }
+
+    const float tx = pos.x;
+    const float tw = width;
+    const float title_y = pos.y - lift + art_size + m.space_3;
+    const float text_w = std::max(8.0f, tw - (circular ? 6.0f * ls : 0.0f));
+    const std::string title_draw = ui_ellipsize(g_ui_fonts.medium, title_base, title, text_w);
+    const std::string meta_draw = ui_ellipsize(g_ui_fonts.body, meta_base, meta, text_w);
+    dl->PushClipRect(ImVec2(tx, title_y - 1.0f),
+                     ImVec2(tx + tw, title_y + caption_h + 2.0f), true);
+    if (circular)
+    {
+        const float title_fs = title_base * m.text_scale;
+        const ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(title_fs, FLT_MAX, 0.0f,
+                                                            title_draw.c_str());
+        dl->AddText(g_ui_fonts.medium, title_fs,
+                    ImVec2(tx + (tw - ts.x) * 0.5f, title_y),
+                    ui_with_alpha(ui_text_u32(), card_alpha), title_draw.c_str());
+        if (!meta.empty())
+        {
+            const float meta_fs = meta_base * m.text_scale;
+            const ImVec2 ms = g_ui_fonts.body->CalcTextSizeA(meta_fs, FLT_MAX, 0.0f,
+                                                             meta_draw.c_str());
+            dl->AddText(g_ui_fonts.body, meta_fs,
+                        ImVec2(tx + (tw - ms.x) * 0.5f, title_y + title_h + m.space_1),
+                        ui_with_alpha(ui_text_dim_u32(), card_alpha), meta_draw.c_str());
+        }
+    }
+    else
+    {
+        dl->AddText(g_ui_fonts.medium, title_base * m.text_scale, ImVec2(tx, title_y),
+                    ui_with_alpha(ui_text_u32(), card_alpha), title_draw.c_str());
+        if (!meta.empty())
+            dl->AddText(g_ui_fonts.body, meta_base * m.text_scale,
+                        ImVec2(tx, title_y + title_h + m.space_1),
+                        ui_with_alpha(ui_text_dim_u32(), card_alpha), meta_draw.c_str());
+    }
+    dl->PopClipRect();
+    return r;
+}
+
+bool artist_save_pill(const char *id, const char *label, UiIcon icon, ImVec2 pos,
+                      ImVec2 size, bool saved)
+{
+    const UiMetrics &m = ui_m();
+    const float ls = m.layout_scale;
+    const float text_w = g_ui_fonts.medium
+                             ->CalcTextSizeA(16.0f * m.text_scale, FLT_MAX, 0.0f, label)
+                             .x;
+    if (size.y <= 0.0f)
+        size.y = m.control_h;
+    if (size.x <= 0.0f)
+        size.x = 15.0f * ls + 8.0f * ls + text_w + size.y * 0.9f;
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::PushID(id);
+    const ImGuiID uid = ImGui::GetID("##artist_save_pill");
+    ImGui::InvisibleButton("##artist_save_pill", size);
+    const ui_kbd::ItemResult kb = ui_kbd::item(size.y * 0.5f);
+    const bool hovered = ImGui::IsItemHovered() || kb.focused;
+    const bool clicked = ImGui::IsItemClicked() || kb.activated;
+    ImGui::PopID();
+
+    const float hv = ui_pill_hover_value(uid, hovered);
+    const float pulse = ui_pill_pulse_value(uid, ImGui::GetTime(), clicked);
+    const float press = (pulse >= 0.0f && pulse < 0.4f)
+                            ? std::sin(std::clamp(pulse / 0.4f, 0.0f, 1.0f) * 3.14159265f) * 0.02f
+                            : 0.0f;
+    const float scale = 1.0f + 0.015f * hv - press;
+    const ImVec2 centre(pos.x + size.x * 0.5f, pos.y + size.y * 0.5f);
+    auto P = [&](ImVec2 p) {
+        return ImVec2(centre.x + (p.x - centre.x) * scale,
+                      centre.y + (p.y - centre.y) * scale);
+    };
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const float rounding = size.y * 0.5f;
+    if (pulse >= 0.0f && pulse < 1.0f)
+    {
+        const float pr = ui_anim_ease_out(pulse);
+        const float grow = size.y * 0.22f * pr;
+        dl->AddRect(P(ImVec2(pos.x - grow, pos.y - grow)),
+                    P(ImVec2(pos.x + size.x + grow, pos.y + size.y + grow)),
+                    ui_accent_u32(0.45f * (1.0f - pr)), rounding + grow, 0, 1.5f);
+    }
+    if (saved)
+    {
+        dl->AddRectFilled(P(pos), P(ImVec2(pos.x + size.x, pos.y + size.y)),
+                          ui_accent_u32(0.14f + 0.055f * hv), rounding);
+        dl->AddRect(P(pos), P(ImVec2(pos.x + size.x, pos.y + size.y)),
+                    ui_accent_u32(0.40f + 0.18f * hv), rounding, 0, 1.0f);
+    }
+    else
+    {
+        dl->AddRectFilled(P(pos), P(ImVec2(pos.x + size.x, pos.y + size.y)),
+                          ImGui::GetColorU32(ImVec4(1, 1, 1, 0.035f + 0.045f * hv)), rounding);
+        dl->AddRect(P(pos), P(ImVec2(pos.x + size.x, pos.y + size.y)),
+                    ui_with_alpha(ui_border_u32(), 0.7f + 0.3f * hv), rounding, 0, 1.0f);
+    }
+    ImFont *font = g_ui_fonts.medium;
+    const float fs = 16.0f * m.text_scale;
+    const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
+    const float icon_size = 15.0f * ls;
+    const float gap = 8.0f * ls;
+    const float group_w = icon_size + (ts.x > 0.0f ? gap + ts.x : 0.0f);
+    const float gx = pos.x + (size.x - group_w) * 0.5f;
+    const float gy = pos.y + (size.y - ts.y) * 0.5f;
+    const ImU32 text_col = saved
+                               ? ui_accent_text_u32()
+                               : ui_with_alpha(hv > 0.5f ? ui_text_u32() : ui_text_dim_u32(), 1.0f);
+    const ImU32 icon_col = saved
+                               ? ui_accent_text_u32()
+                               : ui_with_alpha(hv > 0.5f ? ui_accent_text_u32() : ui_text_muted_u32(), 1.0f);
+    ui_draw_icon(dl, icon, ImVec2(gx + icon_size * 0.5f, centre.y), icon_size, icon_col, 1.7f);
+    if (ts.x > 0.0f)
+        dl->AddText(font, fs, ImVec2(gx + icon_size + gap, gy), text_col, label);
+    if (hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    return clicked;
+}
+} // namespace
+
 void draw_artist_panel(AppState &state)
 {
     // Fetches publish under this lock; hold it for the whole frame so a
@@ -853,26 +1272,42 @@ void draw_artist_panel(AppState &state)
     const UiMetrics &m = ui_m();
     refresh_saved_artist_metadata(state);
 
-    const float art = std::min(170.0f * m.layout_scale, ImGui::GetContentRegionAvail().x * 0.34f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::BeginChild("ArtistBody", ImVec2(0, 0), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    smooth_scroll_child();
+    ui_scroll_top_begin();
+
+    // ---- Hero header (inside the scroll container) ----
+    const float avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float art = std::min(170.0f * m.layout_scale, avail_w * 0.34f);
     const ImVec2 hero_pos = ImGui::GetCursorScreenPos();
-    TextureInfo ti = state.artist_thumbnail_url.empty() ? TextureInfo{} : texture_info(state.artist_thumbnail_url);
+    TextureInfo ti = state.artist_thumbnail_url.empty() ? TextureInfo{}
+                                                        : texture_info(state.artist_thumbnail_url);
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 center(hero_pos.x + art * 0.5f, hero_pos.y + art * 0.5f);
     if (ti.id)
     {
         float u0, v0, u1, v1;
         cover_uv(ti, art, art, u0, v0, u1, v1);
-        dl->AddImageRounded((ImTextureID)(intptr_t)ti.id, hero_pos, ImVec2(hero_pos.x + art, hero_pos.y + art),
+        dl->AddImageRounded((ImTextureID)(intptr_t)ti.id, hero_pos,
+                            ImVec2(hero_pos.x + art, hero_pos.y + art),
                             ImVec2(u0, v0), ImVec2(u1, v1), IM_COL32_WHITE, art * 0.5f);
     }
     else
     {
-        dl->AddCircleFilled(center, art * 0.5f, ImGui::GetColorU32(ui_c().surface_hover), 48);
+        dl->AddCircleFilled(center, art * 0.5f, ImGui::GetColorU32(ui_c().surface_hover), 64);
         ui_draw_icon(dl, UiIcon::Artist, center, art * 0.24f, ui_text_muted_u32(), 1.4f);
     }
+    // Soft 1px edge around the portrait.
+    dl->AddCircle(center, art * 0.5f - 0.5f * m.layout_scale,
+                  ui_overlay_u32(0.16f), 64, 1.0f);
 
     const float text_x = hero_pos.x + art + m.space_5;
-    const float text_w = std::max(80.0f, hero_pos.x + ImGui::GetContentRegionAvail().x - text_x);
+    const float text_w = std::max(80.0f, hero_pos.x + avail_w - text_x);
     float y = hero_pos.y + m.space_1;
     ui_push_micro();
     ImGui::SetCursorScreenPos(ImVec2(text_x, y));
@@ -880,96 +1315,75 @@ void draw_artist_panel(AppState &state)
     ImGui::PopFont();
     y += 22.0f * m.text_scale;
 
-    std::string title = state.artist_name.empty() ? (state.artist_loading ? "Loading artist..." : "Unknown Artist") : state.artist_name;
-    title = ui_ellipsize(g_ui_fonts.semibold, 34.0f, title, text_w);
-    dl->AddText(g_ui_fonts.semibold, 34.0f * m.text_scale, ImVec2(text_x, y), ui_text_u32(), title.c_str());
-    y += 34.0f * m.text_scale * 1.25f + m.space_1;
+    std::string title = state.artist_name.empty()
+                            ? (state.artist_loading ? "Loading artist..." : "Unknown Artist")
+                            : state.artist_name;
+    const float title_base = 38.0f;
+    const float title_fs = title_base * m.text_scale;
+    title = ui_ellipsize(g_ui_fonts.semibold, title_base, title, text_w);
+    dl->AddText(g_ui_fonts.semibold, title_fs, ImVec2(text_x, y), ui_text_u32(), title.c_str());
+    y += title_fs * 1.22f + m.space_1;
 
     std::string meta;
-    if (!state.artist_subscribers.empty())
-        meta += state.artist_subscribers + " subscribers";
-    if (!state.artist_monthly_listeners.empty())
-        meta += (meta.empty() ? "" : "  ·  ") + state.artist_monthly_listeners + " monthly listeners";
+    auto add_meta = [&](const std::string &part) {
+        if (part.empty())
+            return;
+        if (!meta.empty())
+            meta += "  \xC2\xB7  ";
+        meta += part;
+    };
+    add_meta(artist_stat_text(state.artist_subscribers, "subscribers"));
+    add_meta(artist_stat_text(state.artist_monthly_listeners, "monthly listeners"));
     if (!state.artist_songs.empty())
-        meta += (meta.empty() ? "" : "  ·  ") + std::to_string(state.artist_songs.size()) + " popular songs";
+        add_meta(std::to_string(state.artist_songs.size()) + " popular songs");
     else if (state.artist_loading)
-        meta += (meta.empty() ? "" : "  ·  ") + std::string("Loading...");
+        add_meta("Loading...");
     meta = ui_ellipsize(g_ui_fonts.body, 16.0f, meta, text_w);
-    dl->AddText(g_ui_fonts.body, 16.0f * m.text_scale, ImVec2(text_x, y), ui_text_muted_u32(), meta.c_str());
+    dl->AddText(g_ui_fonts.body, 16.0f * m.text_scale, ImVec2(text_x, y),
+                ui_text_muted_u32(), meta.c_str());
     y += 16.0f * m.text_scale * 1.25f + m.space_3;
 
-    ImGui::SetCursorScreenPos(ImVec2(text_x, y));
-    const ImVec2 row_pos = ImGui::GetCursorScreenPos();
     const float bh = m.button_h;
-    float bx = row_pos.x;
-    if (ui_pill_button("artist_play", "Play all", UiIcon::Play, ImVec2(bx, row_pos.y),
-                       ImVec2(0.0f, bh), true, 1.0f, !state.artist_songs.empty()))
-        play_artist_track(state, 0);
+    const float row_y = y;
+    bool play_clicked = ui_pill_button("artist_play", "Play all", UiIcon::Play,
+                                       ImVec2(text_x, row_y), ImVec2(0.0f, bh), true, 1.0f,
+                                       !state.artist_songs.empty());
+    float bx = ImGui::GetItemRectMax().x + m.space_2;
+    bool shuffle_clicked = ui_pill_button("artist_shuffle", "Shuffle", UiIcon::Shuffle,
+                                          ImVec2(bx, row_y), ImVec2(0.0f, bh), false, 1.0f,
+                                          state.artist_songs.size() > 1);
     bx = ImGui::GetItemRectMax().x + m.space_2;
-    if (!state.artist_browse_id.empty())
+    bool save_clicked = false;
+    const bool has_artist = !state.artist_browse_id.empty();
+    const bool saved_artist = has_artist && is_artist_saved(state, state.artist_browse_id);
+    if (has_artist)
     {
-        const bool saved = is_artist_saved(state, state.artist_browse_id);
-        if (ui_pill_button("artist_save", saved ? "Saved" : "Save artist",
-                           saved ? UiIcon::Check : UiIcon::Artist,
-                           ImVec2(bx, row_pos.y), ImVec2(0.0f, bh), false, 1.0f, true))
-        {
-            if (saved)
-                remove_saved_artist(state, state.artist_browse_id);
-            else
-                save_current_artist(state);
-        }
+        save_clicked = artist_save_pill("artist_save",
+                                        saved_artist ? "Saved" : "Save artist",
+                                        saved_artist ? UiIcon::Check : UiIcon::Bookmark,
+                                        ImVec2(bx, row_y), ImVec2(0.0f, bh), saved_artist);
     }
 
-    const float hero_bottom = std::max(hero_pos.y + art, y + m.button_h) + m.space_4;
+    if (play_clicked && !state.artist_songs.empty())
+        play_artist_track(state, 0);
+    if (shuffle_clicked && state.artist_songs.size() > 1)
+    {
+        state.settings.shuffle_enabled = true;
+        save_settings(state.settings);
+        play_artist_track(state, 0);
+    }
+    if (save_clicked)
+    {
+        if (saved_artist)
+            remove_saved_artist(state, state.artist_browse_id);
+        else
+            save_current_artist(state);
+    }
+
+    const float hero_bottom = std::max(hero_pos.y + art, row_y + bh) + m.space_5;
     ImGui::SetCursorScreenPos(ImVec2(hero_pos.x, hero_bottom));
 
-    ImGui::BeginChild("ArtistBody", ImVec2(0, 0), ImGuiChildFlags_None,
-                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
-    smooth_scroll_child();
-    ui_scroll_top_begin();
-
-    if (!state.artist_description.empty())
-    {
-        ui_section_header("About");
-        // Collapse long bios to a readable teaser and offer the full text on
-        // demand. Keyed by artist so switching profile resets the expansion.
-        static std::string s_about_key;
-        static bool s_about_open = false;
-        if (s_about_key != state.artist_browse_id)
-        {
-            s_about_key = state.artist_browse_id;
-            s_about_open = false;
-        }
-        const std::string &full = state.artist_description;
-        const size_t kTeaser = 500;
-        const bool has_more = full.size() > kTeaser;
-        std::string desc = full;
-        if (has_more && !s_about_open)
-        {
-            size_t cut = kTeaser;
-            // Do not split a UTF-8 sequence in the middle.
-            while (cut > 0 && (static_cast<unsigned char>(full[cut]) & 0xC0) == 0x80)
-                --cut;
-            desc = full.substr(0, cut) + "...";
-        }
-        ui_push_small();
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
-        ImGui::TextColored(ui_c().text_muted, "%s", desc.c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::PopFont();
-        if (has_more)
-        {
-            ImGui::Dummy(ImVec2(0.0f, m.space_1));
-            if (ui_pill_button("artist_about_more", s_about_open ? "Show less" : "Read more",
-                               s_about_open ? UiIcon::ChevronUp : UiIcon::ChevronDown,
-                               ImGui::GetCursorScreenPos(),
-                               ImVec2(0.0f, m.control_h), false, 1.0f, true))
-                s_about_open = !s_about_open;
-        }
-        ui_draw_text_links(full);
-        ImGui::Dummy(ImVec2(0.0f, m.space_4));
-    }
-
+    // ---- Popular songs ----
     ui_section_header("Popular songs", nullptr);
     if (state.artist_songs.empty())
     {
@@ -1005,34 +1419,43 @@ void draw_artist_panel(AppState &state)
         clipper.Begin((int)state.artist_songs.size(), row_pitch);
         ui_kbd::list_include(clipper);
         while (clipper.Step())
-        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
-        {
-            TrackRowOptions opt;
-            opt.show_rank = true;
-            opt.rank = i + 1;
-            opt.show_duration = true;
-            opt.art_size = ui_elem("list_thumb", 44.0f);
-            // Rows that were already on screen keep their finished reveal;
-            // only the freshly appended five get a new, staggered start.
-            double row_reveal = reveal.start;
-            // Stagger from the first visible row; the appended tail keeps its
-            // own per-step start (see above), so its index stays 0.
-            int row_reveal_index = std::max(0, i - clipper.DisplayStart);
-            if (reveal.append_start > 0.0 && i >= reveal.append_from)
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
             {
-                const int step = i - reveal.append_from;
-                row_reveal = reveal.append_start + (double)ui_anim_delay(0.045f * (float)step);
-                row_reveal_index = 0;
+                TrackRowOptions opt;
+                opt.show_rank = true;
+                opt.rank = i + 1;
+                opt.show_duration = true;
+                opt.show_plays = true;
+                opt.art_size = ui_elem("list_thumb", 44.0f);
+                opt.right_pad = 60.0f * m.layout_scale;
+                // Rows that were already on screen keep their finished reveal;
+                // only the freshly appended five get a new, staggered start.
+                double row_reveal = reveal.start;
+                // Stagger from the first visible row; the appended tail keeps
+                // its own per-step start (see above), so its index stays 0.
+                int row_reveal_index = std::max(0, i - clipper.DisplayStart);
+                if (reveal.append_start > 0.0 && i >= reveal.append_from)
+                {
+                    const int step = i - reveal.append_from;
+                    row_reveal = reveal.append_start + (double)ui_anim_delay(0.045f * (float)step);
+                    row_reveal_index = 0;
+                }
+                opt.reveal_start = row_reveal;
+                opt.reveal_index = row_reveal_index;
+                Track t = state.artist_songs[i];
+                if (t.thumbnail_url.empty())
+                    t.thumbnail_url = state.artist_thumbnail_url;
+                if (!t.album.empty())
+                {
+                    const std::string album_norm =
+                        artist_lower_copy(artist_trim_copy(t.album));
+                    const std::string title_norm =
+                        artist_lower_copy(artist_trim_copy(t.title));
+                    // Singles often repeat the song title as the album name.
+                    opt.secondary = album_norm == title_norm ? "Single" : t.album;
+                }
+                ui_track_row(state, t, i, opt);
             }
-            opt.reveal_start = row_reveal;
-            opt.reveal_index = row_reveal_index;
-            Track t = state.artist_songs[i];
-            if (t.thumbnail_url.empty())
-                t.thumbnail_url = state.artist_thumbnail_url;
-            if (!t.album.empty())
-                opt.secondary = t.album;
-            ui_track_row(state, t, i, opt);
-        }
         // The clipper only advances the cursor over visible rows; move it to
         // the real end of the list before placing the footer button. The pitch
         // includes the inter-row gap, so subtract it to sit just under the
@@ -1064,14 +1487,16 @@ void draw_artist_panel(AppState &state)
         }
     }
 
+    // ---- Albums & Singles ----
     if (!state.artist_albums.empty())
     {
-        ImGui::Dummy(ImVec2(0.0f, m.space_4));
+        ImGui::Dummy(ImVec2(0.0f, m.space_5));
         ui_section_header("Albums & Singles", nullptr);
         const float gap = m.card_gap;
         const float available = ImGui::GetContentRegionAvail().x;
-        int cols = std::max(1, (int)((available + gap) / (145.0f * m.layout_scale + gap)));
-        cols = std::min(cols, 6);
+        int max_cols = std::max(1, (int)((available + gap) / (145.0f * m.layout_scale + gap)));
+        max_cols = std::min(max_cols, 6);
+        const int cols = artist_balanced_cols((int)state.artist_albums.size(), max_cols);
         const float col_w = (available - gap * (cols - 1)) / cols;
         const float card_art = std::min(col_w, 180.0f * m.layout_scale);
         auto kbd_grid = ui_kbd::list_begin("artist_albums",
@@ -1083,7 +1508,7 @@ void draw_artist_panel(AppState &state)
             const SavedAlbum &album = state.artist_albums[i];
             const int col = i % cols;
             if (col == 0 && i > 0)
-                ImGui::Dummy(ImVec2(0.0f, m.space_1));
+                ImGui::Dummy(ImVec2(0.0f, m.space_2));
             if (col > 0)
                 ImGui::SameLine(0.0f, gap);
 
@@ -1091,9 +1516,11 @@ void draw_artist_panel(AppState &state)
             std::string am = album.year;
             if (am.empty())
                 am = state.artist_name;
-            MediaCardResult r = ui_media_card("##artist_album", album.title.empty() ? "Unknown Album" : album.title,
-                                              am, album.thumbnail_url, col_w, card_art, false, false,
-                                              1.0f, i);
+            const std::string scope = "artist_album_" + album.browse_id;
+            MediaCardResult r = artist_media_card(
+                "##artist_album",
+                album.title.empty() ? "Unknown Album" : album.title,
+                am, album.thumbnail_url, scope, col_w, card_art, false, true, 1.0f, i);
             if (r.clicked && !r.double_clicked)
                 open_album_view(state, album.browse_id);
             if (r.right_clicked)
@@ -1121,16 +1548,18 @@ void draw_artist_panel(AppState &state)
         }
     }
 
+    // ---- Fans also like ----
     if (!state.artist_related.empty())
     {
-        ImGui::Dummy(ImVec2(0.0f, m.space_4));
+        ImGui::Dummy(ImVec2(0.0f, m.space_5));
         ui_section_header("Fans also like", nullptr);
         const float gap = m.card_gap;
         const float available = ImGui::GetContentRegionAvail().x;
-        int cols = std::max(1, (int)((available + gap) / (145.0f * m.layout_scale + gap)));
-        cols = std::min(cols, 6);
+        int max_cols = std::max(1, (int)((available + gap) / (145.0f * m.layout_scale + gap)));
+        max_cols = std::min(max_cols, 6);
+        const int cols = artist_balanced_cols((int)state.artist_related.size(), max_cols);
         const float col_w = (available - gap * (cols - 1)) / cols;
-        const float card_art = std::min(col_w, 180.0f * m.layout_scale);
+        const float card_art = std::min(col_w, 158.0f * m.layout_scale);
         auto kbd_rel = ui_kbd::list_begin("artist_related",
                                           (int)state.artist_related.size(),
                                           card_art + 96.0f * m.layout_scale, cols);
@@ -1139,21 +1568,119 @@ void draw_artist_panel(AppState &state)
             const SavedArtist &a = state.artist_related[i];
             const int col = i % cols;
             if (col == 0 && i > 0)
-                ImGui::Dummy(ImVec2(0.0f, m.space_1));
+                ImGui::Dummy(ImVec2(0.0f, m.space_2));
             if (col > 0)
                 ImGui::SameLine(0.0f, gap);
             ImGui::PushID(i + 20000);
-            std::string sub = a.subscribers.empty() ? "Artist" : a.subscribers;
-            MediaCardResult r = ui_media_card("##related_artist", a.name, sub,
-                                              a.thumbnail_url, col_w, card_art, false,
-                                              false, 1.0f, i);
+            std::string sub = artist_short_audience(a.subscribers);
+            if (sub.empty())
+                sub = "Artist";
+            const std::string scope = "artist_related_" + a.browse_id;
+            MediaCardResult r = artist_media_card(
+                "##related_artist",
+                a.name.empty() ? "Unknown Artist" : a.name,
+                sub, a.thumbnail_url, scope, col_w, card_art, true, false, 1.0f, i);
             if (r.clicked && !r.double_clicked)
                 open_artist_view(state, a.browse_id, a.name);
             ImGui::PopID();
         }
     }
 
-    ImGui::Dummy(ImVec2(0.0f, m.space_4));
+    // ---- About ----
+    if (!state.artist_description.empty())
+    {
+        ImGui::Dummy(ImVec2(0.0f, m.space_5));
+        ui_section_header("About", nullptr);
+        static std::string s_about_key;
+        static bool s_about_open = false;
+        if (s_about_key != state.artist_browse_id)
+        {
+            s_about_key = state.artist_browse_id;
+            s_about_open = false;
+        }
+        const std::string collapsed =
+            artist_collapse_whitespace(state.artist_description);
+        const float desc_avail = ImGui::GetContentRegionAvail().x;
+        const float card_w = std::min(desc_avail, 760.0f * m.layout_scale);
+        const float card_pad = 14.0f * m.layout_scale;
+        const float body_base = 15.0f;
+        const float body_fs = body_base * m.text_scale;
+        const float line_h = body_fs * 1.52f;
+        const float inner_w = std::max(40.0f, card_w - card_pad * 2.0f);
+        const std::vector<std::string> all_lines =
+            artist_wrap_lines(g_ui_fonts.body, body_base, collapsed, inner_w);
+        const int max_lines = 4;
+        const bool can_expand = (int)all_lines.size() > max_lines;
+        std::vector<std::string> lines;
+        if (s_about_open || !can_expand)
+            lines = all_lines;
+        else
+        {
+            lines.assign(all_lines.begin(), all_lines.begin() + max_lines);
+            if (!lines.empty())
+                lines.back() = artist_ellipsize_word(g_ui_fonts.body, body_base,
+                                                     lines.back(), inner_w);
+        }
+        const float link_fs = 13.5f * m.text_scale;
+        const float link_line = g_ui_fonts.medium->CalcTextSizeA(
+            link_fs, FLT_MAX, 0.0f, "Show less").y;
+        const float toggle_gap = 6.0f * m.layout_scale;
+        const float card_h = card_pad * 2.0f + (float)lines.size() * line_h +
+                             (can_expand ? toggle_gap + link_line : 0.0f);
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const ImVec2 card_max(origin.x + card_w, origin.y + card_h);
+        ImGui::Dummy(ImVec2(card_w, card_h));
+        dl->AddRectFilled(origin, card_max, ui_overlay_u32(0.032f), m.radius_md);
+        dl->AddRect(origin, card_max, ui_overlay_u32(0.055f), m.radius_md, 0, 1.0f);
+        const ImU32 body_col = ui_with_alpha(ui_text_u32(), 0.80f);
+        float ty = origin.y + card_pad;
+        for (const std::string &line : lines)
+        {
+            dl->AddText(g_ui_fonts.body, body_fs, ImVec2(origin.x + card_pad, ty),
+                        body_col, line.c_str());
+            ty += line_h;
+        }
+        if (can_expand)
+        {
+            const char *toggle_label = s_about_open ? "Show less" : "Read more";
+            const float lw = g_ui_fonts.medium->CalcTextSizeA(
+                link_fs, FLT_MAX, 0.0f, toggle_label).x;
+            const ImVec2 lmin(origin.x + card_pad, ty + toggle_gap);
+            const ImVec2 lmax(lmin.x + lw, lmin.y + link_line);
+            const float chev = 10.0f * m.layout_scale;
+            const ImVec2 cmin(lmax.x + 5.0f * m.layout_scale,
+                              lmin.y + (link_line - chev) * 0.5f);
+            const ImVec2 cmax(cmin.x + chev, cmin.y + chev);
+            const ImVec2 clip_min = dl->GetClipRectMin();
+            const ImVec2 clip_max = dl->GetClipRectMax();
+            const bool visible = lmax.y >= clip_min.y && lmin.y <= clip_max.y &&
+                                 lmax.x >= clip_min.x && lmin.x <= clip_max.x;
+            const bool hovered = visible && ImGui::IsWindowHovered() &&
+                                 (ImGui::IsMouseHoveringRect(lmin, lmax) ||
+                                  ImGui::IsMouseHoveringRect(cmin, cmax));
+            if (hovered)
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                dl->AddLine(ImVec2(lmin.x, lmax.y - 0.5f),
+                            ImVec2(lmax.x, lmax.y - 0.5f),
+                            ui_accent_text_u32(), std::max(1.0f, ui_px(1.1f)));
+            }
+            const ImU32 link_col = hovered ? ui_accent_text_u32()
+                                           : ui_with_alpha(ui_accent_text_u32(), 0.86f);
+            dl->AddText(g_ui_fonts.medium, link_fs, lmin, link_col, toggle_label);
+            ui_draw_icon(dl, s_about_open ? UiIcon::ChevronUp : UiIcon::ChevronDown,
+                         ImVec2(cmin.x + chev * 0.5f, cmin.y + chev * 0.5f),
+                         chev, link_col, 1.6f);
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            {
+                s_about_open = !s_about_open;
+                state.repaint_requested = true;
+            }
+        }
+        ui_draw_text_links(state.artist_description);
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, m.space_5));
     ui_draw_scroll_edge_fades(state.settings.edge_fade_height);
     ImGui::EndChild();
 }

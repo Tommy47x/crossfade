@@ -2143,6 +2143,14 @@ void maybe_start_crossfade()
         g_player->set_speed((double)g_applied_speed);
         g_fade_player->set_speed((double)g_applied_speed);
     }
+    static int g_applied_pitch_correction = -1;
+    const bool pitch_correction = !g_state.settings.playback_pitch_follows_speed;
+    if (g_applied_pitch_correction != (int)pitch_correction)
+    {
+        g_applied_pitch_correction = (int)pitch_correction;
+        g_player->set_pitch_correction(pitch_correction);
+        g_fade_player->set_pitch_correction(pitch_correction);
+    }
 
     // Audio filters (normalization + EQ): one chain on both instances.
     static std::string g_applied_af;

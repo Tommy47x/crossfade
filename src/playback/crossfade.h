@@ -81,6 +81,6 @@ struct Gains
 // Perceptually even constant-power ramp. `progress` is 0..1.
 Gains gains(double progress);
 
-// mpv audio filter chain for normalization + the five-band equalizer.
+// mpv audio filter chain for normalization, equalizer and echo.
 std::string audio_filter(const Settings &settings);
 } // namespace crossfade

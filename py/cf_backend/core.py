@@ -341,6 +341,44 @@ def track_to_dict(track):
     }
 
 
+def get_chapters(video_id):
+    """YouTube chapter markers (yt-dlp extracts them from the watch page)."""
+    try:
+        from yt_dlp import YoutubeDL
+    except ImportError:
+        return {'chapters': [], 'error': 'yt-dlp unavailable'}
+    browser = (os.environ.get('P100_BROWSER') or '').strip()
+    opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'skip_download': True,
+        'ignore_no_formats_error': True,
+        'format': 'bestaudio/best',
+    }
+    _apply_ytdlp_cookies(opts, browser)
+    try:
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                'https://www.youtube.com/watch?v=' + video_id, download=False) or {}
+    except Exception as e:
+        return {'error': str(e)[:200], 'kind': 'network', 'chapters': []}
+    chapters = []
+    for ch in (info.get('chapters') or []):
+        if not isinstance(ch, dict):
+            continue
+        start = ch.get('start_time')
+        if start is None:
+            start = ch.get('time')
+        if start is None:
+            continue
+        try:
+            start = float(start)
+        except (TypeError, ValueError):
+            continue
+        chapters.append({'time': start, 'title': str(ch.get('title') or '')})
+    return {'chapters': chapters}
+
+
 def get_song_extras(video_id):
     """Like count and top comments for the About panel (yt-dlp does the
     authenticated watch fetch; ytmusicapi does not expose either)."""
@@ -448,12 +486,13 @@ def get_album_data(yt, browse_id):
         return {'error': 'Album not found'}
 
     artists = album.get('artists') or []
+    artist_name = ''
+    artist_id = ''
     if artists and isinstance(artists[0], dict):
         artist_name = ', '.join(a.get('name', '') for a in artists)
+        artist_id = artists[0].get('id') or artists[0].get('browseId') or ''
     elif artists:
         artist_name = ', '.join(str(a) for a in artists)
-    else:
-        artist_name = ''
 
     thumbs = album.get('thumbnails') or []
     thumb_url = ''
@@ -487,6 +526,7 @@ def get_album_data(yt, browse_id):
         'browse_id': browse_id,
         'title': album_title,
         'artist': artist_name,
+        'artist_id': artist_id,
         'year': str(year),
         'track_count': album.get('trackCount') or len(tracks),
         'duration': album.get('duration') or '',
@@ -4180,6 +4220,8 @@ def execute_command(yt, cmd, arg, guest=False):
             result = analyze_audio(_json_arg(arg))
         elif cmd == 'meta':
             result = get_track_meta(yt, arg) if arg else {'error': 'Missing video_id'}
+        elif cmd == 'chapters':
+            result = get_chapters(arg) if arg else {'error': 'Missing video_id'}
         elif cmd == 'song_extras':
             result = get_song_extras(arg) if arg else {'error': 'Missing video_id'}
         elif cmd == 'library_playlists':

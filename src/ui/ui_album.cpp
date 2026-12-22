@@ -10,6 +10,7 @@
 #include "ui_notify.h"
 #include <thread>
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 
 // The Saved Albums tab shares the Radio/Stats motion design: one start stamp
@@ -118,6 +119,10 @@ static void fetch_album_into(AppState &state, const std::string &browse_id)
         state.album_browse_id = album.browse_id.empty() ? browse_id : album.browse_id;
         state.album_title = album.title;
         state.album_artist = album.artist;
+        state.album_artist_id = album.artist_id;
+        if (state.album_artist_id.empty())
+            for (const Track &tr : album.tracks)
+                if (!tr.artist_id.empty()) { state.album_artist_id = tr.artist_id; break; }
         state.album_year = album.year;
         state.album_duration = album.duration;
         state.album_description = album.description;
@@ -165,6 +170,7 @@ void open_album_view(AppState &state, const std::string &browse_id)
     state.album_browse_id = browse_id;
     state.album_title.clear();
     state.album_artist.clear();
+    state.album_artist_id.clear();
     state.album_year.clear();
     state.album_duration.clear();
     state.album_description.clear();
@@ -180,6 +186,10 @@ void open_album_view(AppState &state, const std::string &browse_id)
         state.album_browse_id = cached.browse_id.empty() ? browse_id : cached.browse_id;
         state.album_title = cached.title;
         state.album_artist = cached.artist;
+        state.album_artist_id = cached.artist_id;
+        if (state.album_artist_id.empty())
+            for (const Track &tr : cached.tracks)
+                if (!tr.artist_id.empty()) { state.album_artist_id = tr.artist_id; break; }
         state.album_year = cached.year;
         state.album_duration = cached.duration;
         state.album_description = cached.description;
@@ -223,6 +233,7 @@ void open_album_from_track(AppState &state, const Track &track)
     state.album_browse_id.clear();
     state.album_title = track.album;
     state.album_artist = track.artist;
+    state.album_artist_id = track.artist_id;
     state.album_year.clear();
     state.album_duration.clear();
     state.album_description.clear();
@@ -257,6 +268,10 @@ void open_album_from_track(AppState &state, const Track &track)
                     state.album_artist = album.artist.empty() ? track.artist : album.artist;
                 else
                     state.album_artist = album.artist;
+                state.album_artist_id = album.artist_id.empty() ? state.album_artist_id : album.artist_id;
+                if (state.album_artist_id.empty())
+                    for (const Track &tr : album.tracks)
+                        if (!tr.artist_id.empty()) { state.album_artist_id = tr.artist_id; break; }
                 state.album_year = album.year;
                 state.album_duration = album.duration;
                 state.album_description = album.description;
@@ -450,11 +465,54 @@ void draw_albums_panel(AppState &state)
         remove_saved_album(state, state.saved_albums[remove_index].browse_id);
 }
 
+static std::vector<std::string> album_wrap_description(ImFont *font, float base_size,
+                                                       const std::string &text,
+                                                       float max_width)
+{
+    std::vector<std::string> lines;
+    std::string cur;
+    size_t i = 0;
+    while (i < text.size())
+    {
+        while (i < text.size() && std::isspace((unsigned char)text[i]))
+            ++i;
+        if (i >= text.size())
+            break;
+        size_t j = i;
+        while (j < text.size() && !std::isspace((unsigned char)text[j]))
+            ++j;
+        std::string word = text.substr(i, j - i);
+        i = j;
+        std::string cand = cur.empty() ? word : cur + " " + word;
+        if (!cur.empty() && ui_measure_width(font, base_size, cand) > max_width)
+        {
+            lines.push_back(std::move(cur));
+            cur = std::move(word);
+        }
+        else
+        {
+            cur = std::move(cand);
+        }
+    }
+    if (!cur.empty())
+        lines.push_back(std::move(cur));
+    return lines;
+}
+
 void draw_album_panel(AppState &state)
 {
     std::lock_guard<std::recursive_mutex> album_lock(state.album_mutex);
     const UiMetrics &m = ui_m();
     refresh_saved_album_metadata(state);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::BeginChild("AlbumScroll", ImVec2(0, 0), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    smooth_scroll_child();
+    ui_scroll_top_begin();
 
     const float art = std::min(170.0f * m.layout_scale, ImGui::GetContentRegionAvail().x * 0.34f);
     const ImVec2 hero_pos = ImGui::GetCursorScreenPos();
@@ -489,10 +547,43 @@ void draw_album_panel(AppState &state)
     dl->AddText(g_ui_fonts.semibold, 34.0f * m.text_scale, ImVec2(text_x, y), ui_text_u32(), title.c_str());
     y += 34.0f * m.text_scale * 1.25f + m.space_1;
 
+    bool album_artist_clicked = false;
+    bool album_artist_hovered = false;
     std::string artist = state.album_artist.empty() ? "Unknown Artist" : state.album_artist;
     artist = ui_ellipsize(g_ui_fonts.medium, 20.0f, artist, text_w);
-    dl->AddText(g_ui_fonts.medium, 20.0f * m.text_scale, ImVec2(text_x, y), ui_text_dim_u32(), artist.c_str());
-    y += 20.0f * m.text_scale * 1.25f + m.space_1;
+    const float artist_fs = 20.0f * m.text_scale;
+    const ImVec2 artist_size = g_ui_fonts.medium->CalcTextSizeA(
+        artist_fs, FLT_MAX, 0.0f, artist.c_str());
+    const ImVec2 artist_min(text_x, y);
+    const ImVec2 artist_max(artist_min.x + artist_size.x, artist_min.y + artist_size.y);
+    if (!state.album_artist.empty())
+    {
+        const ImVec2 clip_min = dl->GetClipRectMin();
+        const ImVec2 clip_max = dl->GetClipRectMax();
+        const bool visible = artist_max.y >= clip_min.y && artist_min.y <= clip_max.y &&
+                             artist_max.x >= clip_min.x && artist_min.x <= clip_max.x;
+        album_artist_hovered = visible && ImGui::IsWindowHovered() &&
+                               ImGui::IsMouseHoveringRect(artist_min, artist_max);
+        album_artist_clicked = album_artist_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    }
+    if (album_artist_hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    {
+        const ImU32 acol =
+            state.album_artist.empty()
+                ? ui_text_dim_u32()
+                : (album_artist_hovered
+                       ? ui_with_alpha(ui_accent_text_u32(), 0.98f)
+                       : ui_with_alpha(ui_text_u32(), 0.86f));
+        dl->AddText(g_ui_fonts.medium, artist_fs, artist_min, acol, artist.c_str());
+        if (album_artist_hovered)
+        {
+            const float uy = artist_min.y + artist_size.y - ui_px(0.5f);
+            dl->AddLine(ImVec2(artist_min.x, uy), ImVec2(artist_max.x, uy),
+                        ui_accent_text_u32(), std::max(1.0f, ui_px(1.2f)));
+        }
+    }
+    y += artist_fs * 1.25f + m.space_1;
 
     std::string meta;
     if (!state.album_year.empty())
@@ -606,21 +697,86 @@ void draw_album_panel(AppState &state)
 
     if (!state.album_description.empty())
     {
-        std::string desc = state.album_description;
-        if (desc.size() > 420)
-            desc = desc.substr(0, 417) + "...";
-        ui_push_small();
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
-        ImGui::TextColored(ui_c().text_muted, "%s", desc.c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::PopFont();
-        ImGui::Dummy(ImVec2(0.0f, m.space_4));
+        static std::string s_desc_album;
+        static bool s_desc_expanded = false;
+        if (s_desc_album != state.album_browse_id)
+        {
+            s_desc_album = state.album_browse_id;
+            s_desc_expanded = false;
+        }
+        const float desc_avail = ImGui::GetContentRegionAvail().x;
+        const float card_w = std::min(desc_avail, 760.0f * m.layout_scale);
+        const float card_pad = 12.0f * m.layout_scale;
+        const float body_base = 14.5f;
+        const float body_fs = body_base * m.text_scale;
+        const float line_h = body_fs * 1.46f;
+        const float inner_w = std::max(1.0f, card_w - card_pad * 2.0f);
+        const std::vector<std::string> all_lines =
+            album_wrap_description(g_ui_fonts.body, body_base,
+                                   state.album_description, inner_w);
+        const bool can_expand = all_lines.size() > 3;
+        std::vector<std::string> lines;
+        if (s_desc_expanded || !can_expand)
+            lines = all_lines;
+        else
+        {
+            lines.assign(all_lines.begin(), all_lines.begin() + 3);
+            if (!lines.empty())
+                lines.back() = ui_ellipsize(g_ui_fonts.body, body_base,
+                                            lines.back() + " \xE2\x80\xA6", inner_w);
+        }
+        const bool has_toggle = can_expand;
+        const float toggle_fs = 13.0f * m.text_scale;
+        const float toggle_line =
+            g_ui_fonts.medium->CalcTextSizeA(toggle_fs, FLT_MAX, 0.0f, "Show more").y;
+        const float toggle_gap = 3.0f * m.layout_scale;
+        const float card_h = card_pad * 2.0f + (float)lines.size() * line_h +
+                             (has_toggle ? toggle_gap + toggle_line : 0.0f);
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const ImVec2 card_max(origin.x + card_w, origin.y + card_h);
+        ImGui::Dummy(ImVec2(card_w, card_h));
+        dl->AddRectFilled(origin, card_max, ui_overlay_u32(0.03f), m.radius_sm);
+        dl->AddRect(origin, card_max, ui_overlay_u32(0.05f), m.radius_sm, 0, 1.0f);
+        const ImU32 body_col = ui_with_alpha(ui_text_u32(), 0.76f);
+        float ty = origin.y + card_pad;
+        for (const std::string &line : lines)
+        {
+            dl->AddText(g_ui_fonts.body, body_fs, ImVec2(origin.x + card_pad, ty),
+                        body_col, line.c_str());
+            ty += line_h;
+        }
+        if (has_toggle)
+        {
+            const char *toggle_label = s_desc_expanded ? "Show less" : "Read more";
+            const float toggle_w = g_ui_fonts.medium->CalcTextSizeA(
+                toggle_fs, FLT_MAX, 0.0f, toggle_label).x;
+            const ImVec2 lmin(origin.x + card_pad, ty + toggle_gap);
+            const ImVec2 lmax(lmin.x + toggle_w, lmin.y + toggle_line);
+            const ImVec2 clip_min = dl->GetClipRectMin();
+            const ImVec2 clip_max = dl->GetClipRectMax();
+            const bool visible = lmax.y >= clip_min.y && lmin.y <= clip_max.y &&
+                                 lmax.x >= clip_min.x && lmin.x <= clip_max.x;
+            const bool hovered = visible && ImGui::IsWindowHovered() &&
+                                 ImGui::IsMouseHoveringRect(lmin, lmax);
+            if (hovered)
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                dl->AddLine(ImVec2(lmin.x, lmax.y - ui_px(0.5f)),
+                            ImVec2(lmax.x, lmax.y - ui_px(0.5f)),
+                            ui_accent_text_u32(), std::max(1.0f, ui_px(1.1f)));
+            }
+            dl->AddText(g_ui_fonts.medium, toggle_fs, lmin,
+                        hovered ? ui_accent_text_u32()
+                                : ui_with_alpha(ui_accent_text_u32(), 0.86f),
+                        toggle_label);
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            {
+                s_desc_expanded = !s_desc_expanded;
+                state.repaint_requested = true;
+            }
+        }
+        ImGui::Dummy(ImVec2(0.0f, 14.0f * m.layout_scale));
     }
-
-    ImGui::BeginChild("AlbumTracks", ImVec2(0, 0), ImGuiChildFlags_None,
-                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
-    smooth_scroll_child();
-    ui_scroll_top_begin();
 
     if (state.album_tracks.empty())
     {
@@ -643,8 +799,21 @@ void draw_album_panel(AppState &state)
         }
         else
             ui_empty_state(UiIcon::Album, "No playable tracks", "This album has no tracks available");
-        ui_draw_scroll_edge_fades(state.settings.edge_fade_height);
+        ui_draw_scroll_edge_fades(0.0f);
         ImGui::EndChild();
+        if (album_artist_clicked)
+        {
+            if (!state.album_artist_id.empty())
+                open_artist_view(state, state.album_artist_id, state.album_artist);
+            else if (!state.album_tracks.empty())
+            {
+                Track t = state.album_tracks.front();
+                t.artist = state.album_artist;
+                open_artist_from_track(state, t);
+            }
+            else
+                open_artist_by_name(state, state.album_artist, "");
+        }
         return;
     }
 
@@ -667,6 +836,10 @@ void draw_album_panel(AppState &state)
         opt.reveal_start = reveal_start;
         // Stagger from the first visible row; see ui_reveal_base().
         opt.reveal_index = std::max(0, i - clipper.DisplayStart);
+        // Keep the duration column clear of the floating back-to-top button
+        // and make the artist subtitle a clickable link.
+        opt.right_pad = 60.0f * m.layout_scale;
+        opt.artist_link = true;
         Track row = state.album_tracks[i];
         // Album tracks from the backend carry no per-track art, so use the
         // album cover for every row (and keep it even if a stale per-track
@@ -676,6 +849,19 @@ void draw_album_panel(AppState &state)
         ui_track_row(state, row, i, opt);
     }
     ImGui::Dummy(ImVec2(0.0f, m.space_4));
-    ui_draw_scroll_edge_fades(state.settings.edge_fade_height);
+    ui_draw_scroll_edge_fades(0.0f);
     ImGui::EndChild();
+    if (album_artist_clicked)
+    {
+        if (!state.album_artist_id.empty())
+            open_artist_view(state, state.album_artist_id, state.album_artist);
+        else if (!state.album_tracks.empty())
+        {
+            Track t = state.album_tracks.front();
+            t.artist = state.album_artist;
+            open_artist_from_track(state, t);
+        }
+        else
+            open_artist_by_name(state, state.album_artist, "");
+    }
 }

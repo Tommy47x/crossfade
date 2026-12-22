@@ -5,6 +5,7 @@
 #include "ui_icons.h"
 #include "ui_kbd.h"
 #include "ui_layout.h"
+#include "ui_seek.h"
 #include "ui_theme.h"
 #include "mpvplayer.h"
 #include "texture.h"
@@ -2422,6 +2423,339 @@ void draw_energy_circle(ImDrawList *dl, const EnergyLoader &loader,
 
 } // namespace
 
+// Shared by the immersive lyrics takeover and video theater mode: the floating
+// transport/seek dock. `ca` is the effective dock opacity (0..1); `lx` is
+// optional and, when provided, enables the seek-bar lyric preview.
+void draw_immersive_playback_dock(AppState &state, MpvPlayer &player, float ca,
+                                  bool motion, const Lyrics *lx)
+{
+    if (ca <= 0.003f)
+        return;
+    ImGuiIO &io = ImGui::GetIO();
+    const UiMetrics &m = ui_m();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const ImVec2 ws = ImGui::GetWindowSize();
+    const float w = std::max(1.0f, ws.x);
+    const float h = std::max(1.0f, ws.y);
+    const AppLayout l = ui_compute_layout(state, io);
+    const float pad = std::max(ui_px(24.0f), std::min(w, h) * 0.045f);
+    const Track display = lyrics_display_track(state);
+    const ImVec4 accent = ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f));
+    const AudioReactive &au = ui_audio_levels();
+    const float energy = clampf(au.rms, 0.0f, 1.0f);
+    const bool reactive = au.active && energy > 0.008f && motion;
+    static float s_seek = -1.0f;
+
+    // ---- Floating Liquid-Glass Control Dock ----
+    const bool fading = state.crossfade_active;
+    const bool show_incoming = fading && state.crossfade_progress >= 0.5f;
+    float current = show_incoming ? (float)state.crossfade_position
+                                  : (float)player.cached_time_pos();
+    float duration = show_incoming ? (float)state.crossfade_duration
+                                   : (float)player.cached_duration();
+    if (current < 0.0f)
+        current = 0.0f;
+    if (duration < 0.0f)
+        duration = 0.0f;
+    const bool have_dur = duration > 0.0f;
+    const PlaybackTimeline timeline =
+        fading ? PlaybackTimeline{} : ui_playback_timeline(state, player);
+
+    const float dock_w =
+        std::min(std::max(ui_px(120.0f), w - pad * 2.0f),
+                 ui_px(760.0f));
+    const float dock_h = ui_px(100.0f);
+    const ImVec2 dp0(wp.x + (w - dock_w) * 0.5f,
+                     wp.y + h - pad - l.bottom_safe - dock_h);
+    const ImVec2 dp1(dp0.x + dock_w, dp0.y + dock_h);
+    draw_app_bar_surface(dl, dp0, dp1, ui_px(22.0f), ca);
+
+    const float inner_pad = ui_px(22.0f);
+    const float bar_w = std::max(40.0f, dock_w - inner_pad * 2.0f);
+    const float bar_x = dp0.x + inner_pad;
+    const float time_s = 12.0f * m.text_scale;
+    const float bar_y = dp0.y + ui_px(22.0f);
+    const float time_y = bar_y + ui_px(10.0f);
+    const float ctrl_y = dp0.y + ui_px(64.0f);
+
+    // Seek bar with subtle hover thickening and luminous tip.
+    const float frac = have_dur ? clampf(current / duration, 0.0f, 1.0f) : 0.0f;
+    bool seek_hov = false;
+    bool seek_act = false;
+    if (ca > 0.15f && have_dur)
+    {
+        ImGui::SetCursorScreenPos(ImVec2(bar_x, bar_y - ui_px(10.0f)));
+        ImGui::InvisibleButton("##lyrics_immersive_seek",
+                               ImVec2(bar_w, ui_px(22.0f)));
+        seek_hov = ImGui::IsItemHovered();
+        seek_act = ImGui::IsItemActive();
+        if (fading)
+        {
+            s_seek = -1.0f;
+            if (seek_hov)
+                ImGui::SetTooltip("Seeking is unavailable during a crossfade");
+        }
+        else if (seek_act)
+        {
+            float t = clampf((io.MousePos.x - bar_x) / std::max(1.0f, bar_w),
+                             0.0f, 1.0f);
+            s_seek = t * duration;
+            ImGui::SetTooltip("%s", fmt_time((int)s_seek).c_str());
+        }
+        else if (s_seek >= 0.0f)
+        {
+            player.seek(s_seek);
+            s_seek = -1.0f;
+        }
+        if (seek_hov || seek_act)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    else if (s_seek >= 0.0f && !fading)
+    {
+        player.seek(s_seek);
+        s_seek = -1.0f;
+    }
+
+    const float display_frac =
+        (seek_act && s_seek >= 0.0f && have_dur)
+            ? clampf(s_seek / duration, 0.0f, 1.0f)
+            : frac;
+    const bool dock_show_hover = (seek_hov || seek_act) && have_dur && !fading;
+    const SeekHoverInfo dock_hover =
+        dock_show_hover
+            ? ui_seek_hover_info(timeline, io.MousePos.x, bar_x, bar_w,
+                                 (double)duration, seek_act, (double)s_seek)
+            : SeekHoverInfo{};
+    const float bar_h = (seek_hov || seek_act) ? ui_px(5.5f) : ui_px(4.0f);
+    const float bar_cy = bar_y;
+    dl->AddRectFilled(
+        ImVec2(bar_x, bar_cy - bar_h * 0.5f),
+        ImVec2(bar_x + bar_w, bar_cy + bar_h * 0.5f),
+        ui_with_alpha(ui_overlay_u32(0.16f), ca), bar_h * 0.5f);
+    ui_seek_draw_buffered_ranges(dl, timeline, bar_x, bar_cy, bar_w, bar_h, ca,
+                                 bar_h * 0.5f);
+    if (display_frac > 0.0f)
+    {
+        const float tip_x = bar_x + bar_w * display_frac;
+        dl->AddRectFilled(
+            ImVec2(bar_x, bar_cy - bar_h * 0.5f),
+            ImVec2(tip_x, bar_cy + bar_h * 0.5f),
+            ui_with_alpha(ui_accent_u32(1.0f), ca), bar_h * 0.5f);
+        if (seek_hov || seek_act)
+        {
+            soft_glow(dl, ImVec2(tip_x, bar_cy), ui_px(12.0f),
+                      ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f)),
+                      0.28f * ca, 3, 24);
+            dl->AddCircleFilled(ImVec2(tip_x, bar_cy),
+                                seek_act ? ui_px(6.5f) : ui_px(5.5f),
+                                ui_with_alpha(ui_accent_text_u32(), ca), 18);
+        }
+    }
+    if (have_dur && !fading)
+        ui_seek_draw_chapter_markers(dl, timeline, bar_x, bar_w, (double)duration,
+                                     bar_cy, bar_h, ca,
+                                     (double)(seek_act && s_seek >= 0.0f ? s_seek : current),
+                                     dock_hover.time, dock_show_hover, false);
+    if (dock_show_hover)
+        ui_seek_draw_hover_indicator(dl, dock_hover.x, bar_cy, ca);
+    // Real-time Seek Bar Lyric Preview: hovering or dragging the seek
+    // bar shows the exact timestamp, chapter and lyric line at that moment
+    // in a sleek compact dark tooltip above the cursor.
+    if (dock_show_hover)
+    {
+        const float hover_sec = (float)dock_hover.time;
+        std::string prev_lyric;
+        if (lx && lx->synced && !lx->lines.empty())
+        {
+            const double q_t = (double)hover_sec - (double)state.settings.lyrics_offset;
+            int match_i = -1;
+            for (int k = 0; k < (int)lx->lines.size(); ++k)
+            {
+                const double st = lyric_start_time(*lx, k);
+                if (st >= 0.0 && st <= q_t && !is_blank_lyric(lx->lines[(std::size_t)k]))
+                    match_i = k;
+            }
+            if (match_i >= 0)
+                prev_lyric = lx->lines[(std::size_t)match_i];
+        }
+        ui_seek_draw_tooltip(dl, timeline, dock_hover.time, duration, dock_hover.x,
+                             dp0.y, ca, prev_lyric);
+    }
+
+    // Elapsed & total duration cleanly below the seek bar ends.
+    const std::string cur_s =
+        fmt_time((int)((seek_act && s_seek >= 0.0f) ? s_seek : current));
+    const std::string dur_s = have_dur ? fmt_time((int)duration) : "--:--";
+    const float dur_w = measure(g_ui_fonts.medium, time_s, dur_s);
+    dl->AddText(g_ui_fonts.medium, time_s, ImVec2(bar_x, time_y),
+                ui_with_alpha(ui_text_dim_u32(), 0.94f * ca),
+                cur_s.c_str());
+    dl->AddText(g_ui_fonts.medium, time_s, ImVec2(bar_x + bar_w - dur_w, time_y),
+                ui_with_alpha(ui_text_dim_u32(), 0.94f * ca),
+                dur_s.c_str());
+
+    // Left dock action: Like (Heart) toggle.
+    if (!display.id.empty())
+    {
+        const bool liked = is_track_liked(state, display.id);
+        const float heart_sz = ui_px(32.0f);
+        const ImVec2 hc(bar_x + heart_sz * 0.5f, ctrl_y);
+        ImGui::SetCursorScreenPos(
+            ImVec2(hc.x - heart_sz * 0.5f, hc.y - heart_sz * 0.5f));
+        ImGui::InvisibleButton("##imm_like", ImVec2(heart_sz, heart_sz));
+        const ui_kbd::ItemResult h_kb = ui_kbd::item(heart_sz * 0.5f);
+        const bool h_hov = ImGui::IsItemHovered() || h_kb.focused;
+        const bool h_clk = ImGui::IsItemClicked() || h_kb.activated;
+        if (h_hov)
+        {
+            dl->AddCircleFilled(hc, heart_sz * 0.5f,
+                                ui_with_alpha(ui_overlay_u32(0.10f), ca), 28);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("%s", liked ? "Unlike" : "Like");
+            }
+        }
+        ui_draw_icon(dl, UiIcon::Heart, hc, heart_sz * 0.44f,
+                     ui_with_alpha(liked ? ui_accent_text_u32()
+                                         : (h_hov ? ui_text_u32()
+                                                  : ui_text_dim_u32()),
+                                   ca),
+                     liked ? 1.9f : 1.5f);
+        if (h_clk)
+            toggle_like(state, display);
+    }
+
+    // Transport, centred inside the floating dock (Shuffle · Prev · Play · Next · Repeat).
+    const float transport = std::min(ui_px(42.0f), h * 0.065f);
+    const float side = transport * 0.74f;
+    const float aux = transport * 0.68f;
+    const float gap = ui_px(20.0f);
+    const float cx = dp0.x + dock_w * 0.5f;
+    if (motion)
+        soft_glow(dl, ImVec2(cx, ctrl_y), transport * 0.95f,
+                  accent, (0.14f + (reactive ? 0.12f * au.beat : 0.0f)) * ca,
+                  4, 32);
+    const float prev_cx = cx - transport * 0.5f - gap - side * 0.5f;
+    const float next_cx = cx + transport * 0.5f + gap + side * 0.5f;
+    if (dock_w > ui_px(420.0f))
+    {
+        const float shuf_cx = prev_cx - side * 0.5f - gap - aux * 0.5f;
+        ImGui::SetCursorScreenPos(ImVec2(shuf_cx - aux * 0.5f, ctrl_y - aux * 0.5f));
+        ImGui::InvisibleButton("##imm_shuffle", ImVec2(aux, aux));
+        const ui_kbd::ItemResult s_kb = ui_kbd::item(aux * 0.5f);
+        const bool s_hov = ImGui::IsItemHovered() || s_kb.focused;
+        if (s_hov)
+        {
+            dl->AddCircleFilled(ImVec2(shuf_cx, ctrl_y), aux * 0.5f,
+                                ui_with_alpha(ui_overlay_u32(0.10f), ca), 28);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("%s", state.settings.shuffle_enabled ? "Shuffle: on" : "Shuffle: off");
+            }
+        }
+        const ImU32 scol = state.settings.shuffle_enabled
+                               ? ui_accent_text_u32()
+                               : (s_hov ? ui_text_u32() : ui_text_dim_u32());
+        ui_draw_icon(dl, UiIcon::Shuffle, ImVec2(shuf_cx, ctrl_y), aux * 0.42f,
+                     ui_with_alpha(scol, ca), state.settings.shuffle_enabled ? 1.8f : 1.4f);
+        if (ImGui::IsItemClicked() || s_kb.activated)
+        {
+            state.settings.shuffle_enabled = !state.settings.shuffle_enabled;
+            save_settings(state.settings);
+        }
+    }
+    draw_transport_button(state, "##imm_prev", UiIcon::Prev,
+                          ImVec2(prev_cx, ctrl_y),
+                          side, false, ca, "Previous");
+    draw_transport_button(state, state.playing ? "##imm_pause" : "##imm_play",
+                          state.playing ? UiIcon::Pause : UiIcon::Play,
+                          ImVec2(cx, ctrl_y), transport, true, ca,
+                          state.playing ? "Pause" : "Play");
+    draw_transport_button(state, "##imm_next", UiIcon::Next,
+                          ImVec2(next_cx, ctrl_y),
+                          side, false, ca, "Next");
+    if (dock_w > ui_px(420.0f))
+    {
+        const float rep_cx = next_cx + side * 0.5f + gap + aux * 0.5f;
+        const UiIcon rep_ico = state.settings.repeat_mode == 2 ? UiIcon::RepeatOne : UiIcon::Repeat;
+        const char *rep_tip = state.settings.repeat_mode == 0 ? "Repeat: off"
+                            : state.settings.repeat_mode == 1 ? "Repeat: all"
+                                                              : "Repeat: one";
+        ImGui::SetCursorScreenPos(ImVec2(rep_cx - aux * 0.5f, ctrl_y - aux * 0.5f));
+        ImGui::InvisibleButton("##imm_repeat", ImVec2(aux, aux));
+        const ui_kbd::ItemResult r_kb = ui_kbd::item(aux * 0.5f);
+        const bool r_hov = ImGui::IsItemHovered() || r_kb.focused;
+        if (r_hov)
+        {
+            dl->AddCircleFilled(ImVec2(rep_cx, ctrl_y), aux * 0.5f,
+                                ui_with_alpha(ui_overlay_u32(0.10f), ca), 28);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("%s", rep_tip);
+            }
+        }
+        const bool rep_on = state.settings.repeat_mode != 0;
+        const ImU32 rcol = rep_on ? ui_accent_text_u32()
+                                  : (r_hov ? ui_text_u32() : ui_text_dim_u32());
+        ui_draw_icon(dl, rep_ico, ImVec2(rep_cx, ctrl_y), aux * 0.42f,
+                     ui_with_alpha(rcol, ca), rep_on ? 1.8f : 1.4f);
+        if (ImGui::IsItemClicked() || r_kb.activated)
+        {
+            state.settings.repeat_mode = (state.settings.repeat_mode + 1) % 3;
+            save_settings(state.settings);
+        }
+    }
+
+    // Volume, tucked on the right side of the dock.
+    const float vol_w = std::min(ui_px(118.0f), dock_w * 0.19f);
+    if (dock_w > ui_px(440.0f) && vol_w > ui_px(56.0f))
+    {
+        const int vol = state.crossfade_active
+                            ? state.crossfade_user_volume
+                            : (int)player.get_property_double("volume");
+        const float v01 = clampf((float)(vol < 0 ? 0 : vol) / 100.0f, 0.0f, 1.0f);
+        const float icon = ui_px(17.0f);
+        const float slider_w = vol_w;
+        const float slider_x = bar_x + bar_w - slider_w;
+        const float vx = slider_x - icon - ui_px(8.0f);
+        const float vy = ctrl_y;
+        ui_draw_icon(dl, UiIcon::Volume, ImVec2(vx + icon * 0.5f, vy),
+                     icon, ui_with_alpha(ui_text_dim_u32(), ca), 1.5f);
+
+        ImGui::SetCursorScreenPos(ImVec2(slider_x, vy - ui_px(10.0f)));
+        ImGui::InvisibleButton("##imm_volume", ImVec2(slider_w, ui_px(20.0f)));
+        const bool v_hov = ImGui::IsItemHovered();
+        const bool v_act = ImGui::IsItemActive();
+        if (v_hov || v_act)
+        {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (v_act)
+            {
+                const float t = clampf((io.MousePos.x - slider_x) /
+                                           std::max(1.0f, slider_w),
+                                       0.0f, 1.0f);
+                state.volume_request = (int)std::lround(t * 100.0f);
+            }
+            ImGui::SetTooltip("%d%%", (int)std::lround(v01 * 100.0f));
+        }
+
+        const float track_h = (v_hov || v_act) ? ui_px(4.0f) : ui_px(3.0f);
+        dl->AddRectFilled(ImVec2(slider_x, vy - track_h * 0.5f),
+                          ImVec2(slider_x + slider_w, vy + track_h * 0.5f),
+                          ui_with_alpha(ui_overlay_u32(0.16f), ca), track_h * 0.5f);
+        dl->AddRectFilled(ImVec2(slider_x, vy - track_h * 0.5f),
+                          ImVec2(slider_x + slider_w * v01, vy + track_h * 0.5f),
+                          ui_with_alpha(ui_accent_u32(1.0f), ca), track_h * 0.5f);
+        dl->AddCircleFilled(ImVec2(slider_x + slider_w * v01, vy),
+                            (v_hov || v_act) ? ui_px(5.5f) : ui_px(4.2f),
+                            ui_with_alpha(ui_accent_text_u32(), ca), 16);
+    }
+}
+
 void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
 {
     static bool s_open = false;
@@ -2781,9 +3115,6 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
                 animating = true;
             }
         }
-
-        // Seek target survives the chrome fading out mid-drag.
-        static float s_seek = -1.0f;
 
         // ---- Chrome idle detection ----
         const ImVec2 mp = io.MousePos;
@@ -4943,320 +5274,7 @@ void draw_lyrics_immersive(AppState &state, MpvPlayer &player)
             }
 
             // ---- Floating Liquid-Glass Control Dock ----
-            const bool fading = state.crossfade_active;
-            const bool show_incoming = fading && state.crossfade_progress >= 0.5f;
-            float current = show_incoming ? (float)state.crossfade_position
-                                          : (float)player.cached_time_pos();
-            float duration = show_incoming ? (float)state.crossfade_duration
-                                           : (float)player.cached_duration();
-            if (current < 0.0f)
-                current = 0.0f;
-            if (duration < 0.0f)
-                duration = 0.0f;
-            const bool have_dur = duration > 0.0f;
-
-            const float dock_w =
-                std::min(std::max(ui_px(120.0f), w - pad * 2.0f),
-                         ui_px(760.0f));
-            const float dock_h = ui_px(100.0f);
-            const ImVec2 dp0(wp.x + (w - dock_w) * 0.5f,
-                             wp.y + h - pad - l.bottom_safe - dock_h);
-            const ImVec2 dp1(dp0.x + dock_w, dp0.y + dock_h);
-            draw_app_bar_surface(dl, dp0, dp1, ui_px(22.0f), ca);
-
-            const float inner_pad = ui_px(22.0f);
-            const float bar_w = std::max(40.0f, dock_w - inner_pad * 2.0f);
-            const float bar_x = dp0.x + inner_pad;
-            const float time_s = 12.0f * m.text_scale;
-            const float bar_y = dp0.y + ui_px(22.0f);
-            const float time_y = bar_y + ui_px(10.0f);
-            const float ctrl_y = dp0.y + ui_px(64.0f);
-
-            // Seek bar with subtle hover thickening and luminous tip.
-            const float frac = have_dur ? clampf(current / duration, 0.0f, 1.0f) : 0.0f;
-            bool seek_hov = false;
-            bool seek_act = false;
-            if (ca > 0.15f && have_dur)
-            {
-                ImGui::SetCursorScreenPos(ImVec2(bar_x, bar_y - ui_px(10.0f)));
-                ImGui::InvisibleButton("##lyrics_immersive_seek",
-                                       ImVec2(bar_w, ui_px(22.0f)));
-                seek_hov = ImGui::IsItemHovered();
-                seek_act = ImGui::IsItemActive();
-                if (fading)
-                {
-                    s_seek = -1.0f;
-                    if (seek_hov)
-                        ImGui::SetTooltip("Seeking is unavailable during a crossfade");
-                }
-                else if (seek_act)
-                {
-                    float t = clampf((io.MousePos.x - bar_x) / std::max(1.0f, bar_w),
-                                     0.0f, 1.0f);
-                    s_seek = t * duration;
-                    ImGui::SetTooltip("%s", fmt_time((int)s_seek).c_str());
-                }
-                else if (s_seek >= 0.0f)
-                {
-                    player.seek(s_seek);
-                    s_seek = -1.0f;
-                }
-                if (seek_hov || seek_act)
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            }
-            else if (s_seek >= 0.0f && !fading)
-            {
-                player.seek(s_seek);
-                s_seek = -1.0f;
-            }
-
-            const float display_frac =
-                (seek_act && s_seek >= 0.0f && have_dur)
-                    ? clampf(s_seek / duration, 0.0f, 1.0f)
-                    : frac;
-            const float bar_h = (seek_hov || seek_act) ? ui_px(5.5f) : ui_px(4.0f);
-            const float bar_cy = bar_y;
-            dl->AddRectFilled(
-                ImVec2(bar_x, bar_cy - bar_h * 0.5f),
-                ImVec2(bar_x + bar_w, bar_cy + bar_h * 0.5f),
-                ui_with_alpha(ui_overlay_u32(0.16f), ca), bar_h * 0.5f);
-            if (display_frac > 0.0f)
-            {
-                const float tip_x = bar_x + bar_w * display_frac;
-                dl->AddRectFilled(
-                    ImVec2(bar_x, bar_cy - bar_h * 0.5f),
-                    ImVec2(tip_x, bar_cy + bar_h * 0.5f),
-                    ui_with_alpha(ui_accent_u32(1.0f), ca), bar_h * 0.5f);
-                if (seek_hov || seek_act)
-                {
-                    soft_glow(dl, ImVec2(tip_x, bar_cy), ui_px(12.0f),
-                              ImGui::ColorConvertU32ToFloat4(ui_accent_u32(1.0f)),
-                              0.28f * ca, 3, 24);
-                    dl->AddCircleFilled(ImVec2(tip_x, bar_cy),
-                                        seek_act ? ui_px(6.5f) : ui_px(5.5f),
-                                        ui_with_alpha(ui_accent_text_u32(), ca), 18);
-                }
-            }
-            // Real-time Seek Bar Lyric Preview: hovering or dragging the seek
-            // bar shows the exact timestamp AND the lyric line at that moment
-            // in a sleek frosted floating pill directly above the cursor.
-            if ((seek_hov || seek_act) && have_dur && !fading)
-            {
-                const float hover_frac = clampf((io.MousePos.x - bar_x) / std::max(1.0f, bar_w),
-                                                0.0f, 1.0f);
-                const float hover_sec = seek_act && s_seek >= 0.0f ? s_seek : (hover_frac * duration);
-                std::string prev_lyric;
-                if (lx && lx->synced && !lx->lines.empty())
-                {
-                    const double q_t = (double)hover_sec - (double)state.settings.lyrics_offset;
-                    int match_i = -1;
-                    for (int k = 0; k < (int)lx->lines.size(); ++k)
-                    {
-                        const double st = lyric_start_time(*lx, k);
-                        if (st >= 0.0 && st <= q_t && !is_blank_lyric(lx->lines[(std::size_t)k]))
-                            match_i = k;
-                    }
-                    if (match_i >= 0)
-                        prev_lyric = lx->lines[(std::size_t)match_i];
-                }
-                const float ps = ui_px(12.0f);
-                const std::string ts_lbl = fmt_time((int)hover_sec);
-                const std::string line_lbl =
-                    prev_lyric.empty()
-                        ? std::string()
-                        : ui_ellipsize(g_ui_fonts.medium, ps, prev_lyric, ui_px(320.0f));
-                const float tsw = measure(g_ui_fonts.semibold, ps, ts_lbl);
-                const float lw = line_lbl.empty() ? 0.0f
-                                                  : (ui_px(12.0f) + measure(g_ui_fonts.medium, ps, line_lbl));
-                const float pw = tsw + lw + ui_px(24.0f);
-                const float ph = ui_px(28.0f);
-                const float px = clampf(bar_x + bar_w * hover_frac - pw * 0.5f,
-                                        dp0.x, dp1.x - pw);
-                const ImVec2 pp0(px, dp0.y - ph - ui_px(10.0f));
-                const ImVec2 pp1(px + pw, pp0.y + ph);
-                draw_glass_surface(dl, pp0, pp1, ph * 0.5f, ca, 0.09f, 0.34f, 0.28f);
-                const float pty = pp0.y + (ph - ps) * 0.5f - ui_px(0.5f);
-                dl->AddText(g_ui_fonts.semibold, ps, ImVec2(pp0.x + ui_px(12.0f), pty),
-                            ui_with_alpha(ui_accent_text_u32(), 0.96f * ca), ts_lbl.c_str());
-                if (!line_lbl.empty())
-                {
-                    dl->AddText(g_ui_fonts.medium, ps,
-                                ImVec2(pp0.x + ui_px(12.0f) + tsw + ui_px(12.0f), pty),
-                                ui_with_alpha(ui_text_u32(), 0.90f * ca), line_lbl.c_str());
-                }
-            }
-
-            // Elapsed & total duration cleanly below the seek bar ends.
-            const std::string cur_s =
-                fmt_time((int)((seek_act && s_seek >= 0.0f) ? s_seek : current));
-            const std::string dur_s = have_dur ? fmt_time((int)duration) : "--:--";
-            const float dur_w = measure(g_ui_fonts.medium, time_s, dur_s);
-            dl->AddText(g_ui_fonts.medium, time_s, ImVec2(bar_x, time_y),
-                        ui_with_alpha(ui_text_dim_u32(), 0.94f * ca),
-                        cur_s.c_str());
-            dl->AddText(g_ui_fonts.medium, time_s, ImVec2(bar_x + bar_w - dur_w, time_y),
-                        ui_with_alpha(ui_text_dim_u32(), 0.94f * ca),
-                        dur_s.c_str());
-
-            // Left dock action: Like (Heart) toggle.
-            if (!display.id.empty())
-            {
-                const bool liked = is_track_liked(state, display.id);
-                const float heart_sz = ui_px(32.0f);
-                const ImVec2 hc(bar_x + heart_sz * 0.5f, ctrl_y);
-                ImGui::SetCursorScreenPos(
-                    ImVec2(hc.x - heart_sz * 0.5f, hc.y - heart_sz * 0.5f));
-                ImGui::InvisibleButton("##imm_like", ImVec2(heart_sz, heart_sz));
-                const ui_kbd::ItemResult h_kb = ui_kbd::item(heart_sz * 0.5f);
-                const bool h_hov = ImGui::IsItemHovered() || h_kb.focused;
-                const bool h_clk = ImGui::IsItemClicked() || h_kb.activated;
-                if (h_hov)
-                {
-                    dl->AddCircleFilled(hc, heart_sz * 0.5f,
-                                        ui_with_alpha(ui_overlay_u32(0.10f), ca), 28);
-                    if (ImGui::IsItemHovered())
-                    {
-                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                        ImGui::SetTooltip("%s", liked ? "Unlike" : "Like");
-                    }
-                }
-                ui_draw_icon(dl, UiIcon::Heart, hc, heart_sz * 0.44f,
-                             ui_with_alpha(liked ? ui_accent_text_u32()
-                                                 : (h_hov ? ui_text_u32()
-                                                          : ui_text_dim_u32()),
-                                           ca),
-                             liked ? 1.9f : 1.5f);
-                if (h_clk)
-                    toggle_like(state, display);
-            }
-
-            // Transport, centred inside the floating dock (Shuffle · Prev · Play · Next · Repeat).
-            const float transport = std::min(ui_px(42.0f), h * 0.065f);
-            const float side = transport * 0.74f;
-            const float aux = transport * 0.68f;
-            const float gap = ui_px(20.0f);
-            const float cx = dp0.x + dock_w * 0.5f;
-            if (motion)
-                soft_glow(dl, ImVec2(cx, ctrl_y), transport * 0.95f,
-                          accent, (0.14f + (reactive ? 0.12f * au.beat : 0.0f)) * ca,
-                          4, 32);
-            const float prev_cx = cx - transport * 0.5f - gap - side * 0.5f;
-            const float next_cx = cx + transport * 0.5f + gap + side * 0.5f;
-            if (dock_w > ui_px(420.0f))
-            {
-                const float shuf_cx = prev_cx - side * 0.5f - gap - aux * 0.5f;
-                ImGui::SetCursorScreenPos(ImVec2(shuf_cx - aux * 0.5f, ctrl_y - aux * 0.5f));
-                ImGui::InvisibleButton("##imm_shuffle", ImVec2(aux, aux));
-                const ui_kbd::ItemResult s_kb = ui_kbd::item(aux * 0.5f);
-                const bool s_hov = ImGui::IsItemHovered() || s_kb.focused;
-                if (s_hov)
-                {
-                    dl->AddCircleFilled(ImVec2(shuf_cx, ctrl_y), aux * 0.5f,
-                                        ui_with_alpha(ui_overlay_u32(0.10f), ca), 28);
-                    if (ImGui::IsItemHovered())
-                    {
-                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                        ImGui::SetTooltip("%s", state.settings.shuffle_enabled ? "Shuffle: on" : "Shuffle: off");
-                    }
-                }
-                const ImU32 scol = state.settings.shuffle_enabled
-                                       ? ui_accent_text_u32()
-                                       : (s_hov ? ui_text_u32() : ui_text_dim_u32());
-                ui_draw_icon(dl, UiIcon::Shuffle, ImVec2(shuf_cx, ctrl_y), aux * 0.42f,
-                             ui_with_alpha(scol, ca), state.settings.shuffle_enabled ? 1.8f : 1.4f);
-                if (ImGui::IsItemClicked() || s_kb.activated)
-                {
-                    state.settings.shuffle_enabled = !state.settings.shuffle_enabled;
-                    save_settings(state.settings);
-                }
-            }
-            draw_transport_button(state, "##imm_prev", UiIcon::Prev,
-                                  ImVec2(prev_cx, ctrl_y),
-                                  side, false, ca, "Previous");
-            draw_transport_button(state, state.playing ? "##imm_pause" : "##imm_play",
-                                  state.playing ? UiIcon::Pause : UiIcon::Play,
-                                  ImVec2(cx, ctrl_y), transport, true, ca,
-                                  state.playing ? "Pause" : "Play");
-            draw_transport_button(state, "##imm_next", UiIcon::Next,
-                                  ImVec2(next_cx, ctrl_y),
-                                  side, false, ca, "Next");
-            if (dock_w > ui_px(420.0f))
-            {
-                const float rep_cx = next_cx + side * 0.5f + gap + aux * 0.5f;
-                const UiIcon rep_ico = state.settings.repeat_mode == 2 ? UiIcon::RepeatOne : UiIcon::Repeat;
-                const char *rep_tip = state.settings.repeat_mode == 0 ? "Repeat: off"
-                                    : state.settings.repeat_mode == 1 ? "Repeat: all"
-                                                                      : "Repeat: one";
-                ImGui::SetCursorScreenPos(ImVec2(rep_cx - aux * 0.5f, ctrl_y - aux * 0.5f));
-                ImGui::InvisibleButton("##imm_repeat", ImVec2(aux, aux));
-                const ui_kbd::ItemResult r_kb = ui_kbd::item(aux * 0.5f);
-                const bool r_hov = ImGui::IsItemHovered() || r_kb.focused;
-                if (r_hov)
-                {
-                    dl->AddCircleFilled(ImVec2(rep_cx, ctrl_y), aux * 0.5f,
-                                        ui_with_alpha(ui_overlay_u32(0.10f), ca), 28);
-                    if (ImGui::IsItemHovered())
-                    {
-                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                        ImGui::SetTooltip("%s", rep_tip);
-                    }
-                }
-                const bool rep_on = state.settings.repeat_mode != 0;
-                const ImU32 rcol = rep_on ? ui_accent_text_u32()
-                                          : (r_hov ? ui_text_u32() : ui_text_dim_u32());
-                ui_draw_icon(dl, rep_ico, ImVec2(rep_cx, ctrl_y), aux * 0.42f,
-                             ui_with_alpha(rcol, ca), rep_on ? 1.8f : 1.4f);
-                if (ImGui::IsItemClicked() || r_kb.activated)
-                {
-                    state.settings.repeat_mode = (state.settings.repeat_mode + 1) % 3;
-                    save_settings(state.settings);
-                }
-            }
-
-            // Volume, tucked on the right side of the dock.
-            const float vol_w = std::min(ui_px(118.0f), dock_w * 0.19f);
-            if (dock_w > ui_px(440.0f) && vol_w > ui_px(56.0f))
-            {
-                const int vol = state.crossfade_active
-                                    ? state.crossfade_user_volume
-                                    : (int)player.get_property_double("volume");
-                const float v01 = clampf((float)(vol < 0 ? 0 : vol) / 100.0f, 0.0f, 1.0f);
-                const float icon = ui_px(17.0f);
-                const float slider_w = vol_w;
-                const float slider_x = bar_x + bar_w - slider_w;
-                const float vx = slider_x - icon - ui_px(8.0f);
-                const float vy = ctrl_y;
-                ui_draw_icon(dl, UiIcon::Volume, ImVec2(vx + icon * 0.5f, vy),
-                             icon, ui_with_alpha(ui_text_dim_u32(), ca), 1.5f);
-
-                ImGui::SetCursorScreenPos(ImVec2(slider_x, vy - ui_px(10.0f)));
-                ImGui::InvisibleButton("##imm_volume", ImVec2(slider_w, ui_px(20.0f)));
-                const bool v_hov = ImGui::IsItemHovered();
-                const bool v_act = ImGui::IsItemActive();
-                if (v_hov || v_act)
-                {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    if (v_act)
-                    {
-                        const float t = clampf((io.MousePos.x - slider_x) /
-                                                   std::max(1.0f, slider_w),
-                                               0.0f, 1.0f);
-                        state.volume_request = (int)std::lround(t * 100.0f);
-                    }
-                    ImGui::SetTooltip("%d%%", (int)std::lround(v01 * 100.0f));
-                }
-
-                const float track_h = (v_hov || v_act) ? ui_px(4.0f) : ui_px(3.0f);
-                dl->AddRectFilled(ImVec2(slider_x, vy - track_h * 0.5f),
-                                  ImVec2(slider_x + slider_w, vy + track_h * 0.5f),
-                                  ui_with_alpha(ui_overlay_u32(0.16f), ca), track_h * 0.5f);
-                dl->AddRectFilled(ImVec2(slider_x, vy - track_h * 0.5f),
-                                  ImVec2(slider_x + slider_w * v01, vy + track_h * 0.5f),
-                                  ui_with_alpha(ui_accent_u32(1.0f), ca), track_h * 0.5f);
-                dl->AddCircleFilled(ImVec2(slider_x + slider_w * v01, vy),
-                                    (v_hov || v_act) ? ui_px(5.5f) : ui_px(4.2f),
-                                    ui_with_alpha(ui_accent_text_u32(), ca), 16);
-            }
+            draw_immersive_playback_dock(state, player, ca, motion, lx);
         }
 
         // ---- Inline Copy-Lyric confirmation toast ----

@@ -676,7 +676,8 @@ void draw_queue_panel(AppState &state, MpvPlayer &player, bool compact)
         ImGui::PopStyleVar(3);
     }
 
-    draw_queue_now_playing(state, player, avail, compact, m);
+    if (!compact)
+        draw_queue_now_playing(state, player, avail, compact, m);
 
     if (count == 0)
     {

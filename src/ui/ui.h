@@ -198,6 +198,13 @@ std::string about_cache_path(const std::string &video_id);
 bool load_about_cache(const std::string &video_id, SongAboutData &out);
 void save_about_cache(const std::string &video_id, const SongAboutData &data);
 
+// YouTube chapter cache (~/.config/crossfade/chapter_cache/<id>.json).
+std::string chapter_cache_dir();
+std::string chapter_cache_path(const std::string &video_id);
+bool load_chapter_cache(const std::string &video_id, std::vector<ChapterMarker> &out);
+void save_chapter_cache(const std::string &video_id,
+                        const std::vector<ChapterMarker> &chapters);
+
 // Shared UI helpers
 // Switch tabs through the same path the sidebar uses (loads playlist/library
 // data, invalidates forward navigation). Used by keyboard navigation.
@@ -431,6 +438,9 @@ void ui_bump_page_epoch();
 // Normalized sidebar morph (0 = collapsed rail, 1 = expanded). Frame-rate
 // independent, interruptible and stable across repeated calls in one frame.
 float ui_anim_sidebar_t(float target);
+// Freezes the sidebar morph clock while a fullscreen takeover is up so the
+// shell resumes exactly where it was when fullscreen exits.
+void ui_anim_sidebar_freeze(bool frozen);
 // Timestamp-driven width animation for the lyrics drawer. Callers may invoke
 // this several times per frame; the returned value is stable until the next
 // frame.
@@ -501,6 +511,19 @@ void prefetch_urls_for_serial(const std::vector<Track> &tracks, size_t count,
                               uint64_t token);
 void draw_content_header(AppState &state);
 void draw_main_ui(AppState &state, MpvPlayer &player);
+// Fullscreen video view: a viewport-sized takeover that replaces the normal
+// shell (sidebar, top bar, main content and bottom bar) while theater mode is
+// active.
+void draw_video_fullscreen(AppState &state, MpvPlayer &player);
+// True while either fullscreen takeover (video theater or immersive lyrics)
+// owns the whole viewport.
+inline bool ui_is_fullscreen(const AppState &state)
+{
+    return (state.video_active && state.video_theater) || state.lyrics_immersive;
+}
+// Clears the deferred search typeahead and releases search focus state; called
+// when entering fullscreen so no hidden dropdown can linger over the takeover.
+void ui_close_search_overlay(AppState &state);
 void ui_draw_page_heading(const char *title, const char *subtitle = nullptr);
 void draw_right_panel_tabs(AppState &state, ImVec2 origin);
 float ui_right_panel_tabs_width();
@@ -528,6 +551,9 @@ void ui_song_about_inline(AppState &state, const Track &track, float width, floa
 // Full-window, effects-driven lyrics view. Drawn as a top-most modal takeover
 // so it also blocks the bottom bar / panels underneath.
 void draw_lyrics_immersive(AppState &state, MpvPlayer &player);
+// Floating transport/seek dock shared by the lyrics takeover and video theater.
+void draw_immersive_playback_dock(AppState &state, MpvPlayer &player, float alpha,
+                                  bool motion, const Lyrics *lyrics);
 // Enters/exits the full-screen lyrics takeover. When the current track has no
 // usable lyrics yet, opens the docked panel so its loading / none state is
 // visible. Shared by the bottom-bar button and the Enter shortcut.

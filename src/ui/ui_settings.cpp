@@ -238,6 +238,12 @@ void save_settings(const Settings &settings)
         << ",\"warm_stream_resolver\":" << (settings.warm_stream_resolver ? "true" : "false")
         << ",\"aggressive_prefetch\":" << (settings.aggressive_prefetch ? "true" : "false")
         << ",\"playback_speed\":" << settings.playback_speed
+        << ",\"playback_pitch_follows_speed\":"
+        << (settings.playback_pitch_follows_speed ? "true" : "false")
+        << ",\"echo_enabled\":" << (settings.echo_enabled ? "true" : "false")
+        << ",\"echo_delay\":" << settings.echo_delay_ms
+        << ",\"echo_decay\":" << settings.echo_decay
+        << ",\"echo_mix\":" << settings.echo_mix
         << ",\"eq_enabled\":" << (settings.eq_enabled ? "true" : "false")
         << ",\"eq_layout\":" << std::max(0, std::min(4, settings.eq_layout))
         << ",\"eq_preset\":" << std::max(0, std::min(5, settings.eq_preset))
@@ -396,6 +402,16 @@ Settings load_settings()
             s.playback_speed = 0.5f;
         if (s.playback_speed > 2.0f)
             s.playback_speed = 2.0f;
+        if (json.find("\"playback_pitch_follows_speed\"") != std::string::npos)
+            s.playback_pitch_follows_speed = get_bool("playback_pitch_follows_speed");
+        if (json.find("\"echo_enabled\"") != std::string::npos)
+            s.echo_enabled = get_bool("echo_enabled");
+        if (json.find("\"echo_delay\"") != std::string::npos)
+            s.echo_delay_ms = std::max(40.0f, std::min(400.0f, get_float("echo_delay")));
+        if (json.find("\"echo_decay\"") != std::string::npos)
+            s.echo_decay = std::max(0.0f, std::min(0.90f, get_float("echo_decay")));
+        if (json.find("\"echo_mix\"") != std::string::npos)
+            s.echo_mix = std::max(0.0f, std::min(0.90f, get_float("echo_mix")));
         if (json.find("\"eq_enabled\"") != std::string::npos)
             s.eq_enabled = get_bool("eq_enabled");
         if (json.find("\"eq_layout\"") != std::string::npos)
@@ -2707,6 +2723,10 @@ void draw_settings_panel(AppState &state)
                                 &state.settings.playback_speed, 0.5f, 2.0f, "%.2fx",
                                 "Applied live to playback. The bottom bar also has quick presets."))
             save = true;
+        if (settings_toggle_row("##pitch_follows_speed", "Pitch follows speed",
+                                &state.settings.playback_pitch_follows_speed,
+                                "When on, speeding up raises the pitch and slowing down lowers it, like a record or tape. Off keeps the original pitch while changing tempo."))
+            save = true;
         if (settings_toggle_row("##vol_norm", "Volume normalization",
                                 &state.settings.volume_normalization,
                                 "Even out loudness between tracks with EBU R128 loudnorm. Takes effect immediately."))
@@ -2877,6 +2897,28 @@ void draw_settings_panel(AppState &state)
                 save = true;
             }
             settings_help("The equalizer also runs in low power mode. Approximate CPU while playing: 5 bands <1%, 10 bands ~1%, 31 bands ~4% of one core.");
+        }
+
+        settings_group_label("Echo");
+        if (settings_toggle_row("##echo_enabled", "Echo",
+                                &state.settings.echo_enabled,
+                                "Adds a short repeating echo to playback. Delay, decay and level are tunable below; changes apply live through the player's audio filter chain."))
+            save = true;
+        if (state.settings.echo_enabled)
+        {
+            if (settings_slider_row("##echo_delay", "Echo delay",
+                                    &state.settings.echo_delay_ms, 40.0f, 400.0f, "%.0f ms",
+                                    "Time between the original sound and the first repeat. Short values give a slapback; longer values sound like a room."))
+                save = true;
+            if (settings_slider_row("##echo_decay", "Echo decay",
+                                    &state.settings.echo_decay, 0.0f, 0.90f, "%.2f",
+                                    "How quickly each repeat fades out. Higher values keep the tail audible for longer."))
+                save = true;
+            if (settings_slider_row("##echo_mix", "Echo level",
+                                    &state.settings.echo_mix, 0.0f, 0.90f, "%.2f",
+                                    "How much echo is blended with the dry sound. Lower values stay subtle; higher values make the effect obvious."))
+                save = true;
+            settings_help("Echo shares the equalizer's single filter graph, so it also works in low power mode.");
         }
 
         settings_group_label("Connection");

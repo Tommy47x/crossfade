@@ -9,6 +9,7 @@
 #include "bans.h"
 #include "atomic_file.h"
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -3669,6 +3670,39 @@ SongAboutData backend_song_extras(const std::string &video_id)
     return out;
 }
 
+bool backend_chapters(const std::string &video_id, std::vector<ChapterMarker> &out)
+{
+    out.clear();
+    if (video_id.size() != 11)
+        return false;
+    const std::string response = send_command("chapters " + video_id);
+    if (response.empty() || response.find("\"error\"") != std::string::npos)
+        return false;
+    jsonv::Value root;
+    std::string parse_error;
+    if (!jsonv::Value::parse(response, root, parse_error) || !root.is_object())
+        return false;
+    const jsonv::Value &arr = root["chapters"];
+    if (!arr.is_array())
+        return false;
+    for (const jsonv::Value &item : arr.items())
+    {
+        if (!item.is_object())
+            continue;
+        const double time = item.num("time", -1.0);
+        if (!std::isfinite(time) || time < 0.0)
+            continue;
+        ChapterMarker marker;
+        marker.time = time;
+        marker.title = item.str("title");
+        out.push_back(std::move(marker));
+    }
+    std::sort(out.begin(), out.end(), [](const ChapterMarker &a, const ChapterMarker &b) {
+        return a.time < b.time;
+    });
+    return true;
+}
+
 static PodcastShow parse_podcast_show(const std::string &obj)
 {
     PodcastShow p;
@@ -3872,6 +3906,7 @@ bool fetch_album(const std::string &browse_id, Album &out)
         out.browse_id = browse_id;
     out.title = json_get_string(response, "title");
     out.artist = json_get_string(response, "artist");
+    out.artist_id = json_get_string(response, "artist_id");
     out.year = json_get_string(response, "year");
     out.duration = json_get_string(response, "duration");
     out.description = json_get_string(response, "description");

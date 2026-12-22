@@ -4,8 +4,11 @@
 #include <string>
 #include <functional>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <vector>
+#include "types.h"
 
 class MpvPlayer
 {
@@ -68,12 +71,18 @@ public:
     double cached_time_pos() const { return c_time_pos.load(std::memory_order_relaxed); }
     double cached_duration() const { return c_duration.load(std::memory_order_relaxed); }
     double cached_volume() const { return c_volume.load(std::memory_order_relaxed); }
+    // Copy of the cached buffered ranges and chapter markers. Cheap (small
+    // vectors) and safe to call from the UI thread.
+    PlaybackTimeline playback_timeline() const;
     void set_property(const std::string &name, const std::string &value);
     void seek(double position);
     void set_volume(double vol);
     // Playback rate (1.0 = normal). Set on both instances so it survives the
     // crossfade role swap.
     void set_speed(double speed);
+    // Pitch correction for non-1.0 playback speeds (mpv's
+    // audio-pitch-correction). Off lets speed changes shift pitch naturally.
+    void set_pitch_correction(bool enabled);
     // Raw audio filter chain (mpv `af` property); "" clears it.
     void set_af(const std::string &af);
 
@@ -81,6 +90,8 @@ public:
 
 private:
     void load_file(const std::string &url, bool video);
+    void reset_timeline(bool local_source, bool waiting_for_load);
+    void poll_timeline(bool force);
     struct Deleter
     {
         void operator()(mpv_handle *h)
@@ -107,6 +118,14 @@ private:
     // still holds the lock it took to dispatch into that handler.
     std::recursive_mutex cb_mutex;
     mutable std::mutex prop_mutex; // mutable so const method can lock it
+
+    mutable std::mutex timeline_mutex;
+    PlaybackTimeline timeline_state;
+    bool timeline_local_source = false;
+    bool timeline_waiting_load = false;
+    bool timeline_have_poll = false;
+    std::chrono::steady_clock::time_point timeline_last_poll{};
+    std::uint64_t timeline_generation = 0;
 };
 
 // Probe the duration of a local audio file with a throwaway libmpv instance

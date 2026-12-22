@@ -160,6 +160,7 @@ struct AppState
     std::string album_browse_id;
     std::string album_title;
     std::string album_artist;
+    std::string album_artist_id;
     std::string album_year;
     std::string album_duration;
     std::string album_description;
@@ -532,6 +533,12 @@ struct AppState
     std::atomic<bool> lyrics_refresh_requested{false}; // set by bottom-bar toggle
     std::string lyrics_requested_id;                   // track to fetch (main thread)
     bool lyrics_dirty = false;                         // set on track start (main thread)
+
+    // YouTube chapter metadata for the current track, fetched off-thread and
+    // merged into the mpv timeline by the seek bars. `playback_chapters_seq`
+    // guards against a slow result overwriting a newer track.
+    std::shared_ptr<const PlaybackChapters> playback_chapters;
+    std::atomic<int> playback_chapters_seq{0};
 
     // Studio (songwriting): the selected beat, its waveform/beat analysis and
     // the in-Studio YouTube search. Main-thread owned except the snapshots

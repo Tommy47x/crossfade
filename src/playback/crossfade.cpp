@@ -138,6 +138,23 @@ std::string audio_filter(const Settings &s)
                       (double)s.room_eq_treble_db);
         append_chain(shelf);
     }
+    if (s.echo_enabled)
+    {
+        const double delay = std::clamp((double)s.echo_delay_ms, 40.0, 400.0);
+        const double decay = std::clamp((double)s.echo_decay, 0.0, 0.90);
+        const double mix = std::clamp((double)s.echo_mix, 0.0, 0.90);
+        if (mix > 0.0005)
+        {
+            // Three tapering repeats after the dry signal. `decay` shapes how
+            // quickly the tail falls away, `mix` sets its initial level.
+            char echo[160];
+            std::snprintf(echo, sizeof(echo),
+                          "aecho=0.85:0.90:%.0f|%.0f|%.0f:%.3f|%.3f|%.3f",
+                          delay, delay * 2.0, delay * 3.0,
+                          mix, mix * decay, mix * decay * decay);
+            append_chain(echo);
+        }
+    }
     if (!chain.empty())
     {
         if (chain.find(',') == std::string::npos)

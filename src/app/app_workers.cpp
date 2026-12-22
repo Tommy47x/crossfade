@@ -515,6 +515,28 @@ void prefetch_lyrics(const std::vector<std::string> &track_ids)
     }
 }
 
+void load_chapters_worker(std::string track_id, int expect_seq)
+{
+    if (track_id.size() != 11)
+        return;
+    std::vector<ChapterMarker> chapters;
+    const bool have_cache = load_chapter_cache(track_id, chapters);
+    if (!have_cache)
+    {
+        if (!backend_chapters(track_id, chapters))
+            return;
+        save_chapter_cache(track_id, chapters);
+    }
+    if (g_state.playback_chapters_seq.load() != expect_seq)
+        return;
+    auto snap = std::make_shared<PlaybackChapters>();
+    snap->track_id = std::move(track_id);
+    snap->chapters = std::move(chapters);
+    std::atomic_store(&g_state.playback_chapters,
+                      std::shared_ptr<const PlaybackChapters>(std::move(snap)));
+    g_state.repaint_requested = true;
+}
+
 void load_lyrics_worker(std::string track_id, int expect_seq)
 {
     Lyrics lx;

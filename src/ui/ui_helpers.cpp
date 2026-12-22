@@ -1264,6 +1264,13 @@ float anim_width(WidthAnim &st, float target, float base_duration)
 }
 } // namespace
 
+static bool s_sidebar_anim_frozen = false;
+
+void ui_anim_sidebar_freeze(bool frozen)
+{
+    s_sidebar_anim_frozen = frozen;
+}
+
 float ui_anim_sidebar_t(float target)
 {
     static bool init = false;
@@ -1274,6 +1281,11 @@ float ui_anim_sidebar_t(float target)
     {
         init = true;
         t = target; // snap on frame 0; never animate on launch
+        last_frame = ImGui::GetFrameCount();
+        return t;
+    }
+    if (s_sidebar_anim_frozen)
+    {
         last_frame = ImGui::GetFrameCount();
         return t;
     }

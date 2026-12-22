@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <cstdint>
 #include "ytdlp.h"
+#include "playback_timeline.h"
 #include "ui_theme.h"
 #include "party.h"
 
@@ -390,11 +391,21 @@ struct Settings
     // Playback rate multiplier (0.5 - 2.0). Applied live to both mpv
     // instances so it survives the crossfade role swap.
     float playback_speed = 1.0f;
+    // When true, changing playback speed also changes pitch (like a record or
+    // tape). False keeps mpv's default pitch correction, so tempo changes but
+    // the original pitch is preserved.
+    bool playback_pitch_follows_speed = false;
 
     // Equalizer (mpv lavfi `equalizer` chain) + volume normalization. Bands
     // are user-editable (frequency, gain, Q); the default is the historical
     // five-band layout. Both compose the single `af` string pushed to mpv.
     bool eq_enabled = false;
+    // Echo effect (mpv lavfi `aecho`): disabled by default. Delay in ms,
+    // decay controls how fast repeats fade, and mix is the wet level.
+    bool echo_enabled = false;
+    float echo_delay_ms = 120.0f;
+    float echo_decay = 0.35f;
+    float echo_mix = 0.35f;
     // UI state for the equalizer editor: 0=5, 1=10, 2=15, 3=31, 4=custom;
     // preset: 0=Flat, 1=Bass, 2=Vocal, 3=Rock, 4=Electronic, 5=Custom.
     int eq_layout = 0;
@@ -501,7 +512,12 @@ struct Settings
                notes == o.notes && download_cap_gb == o.download_cap_gb &&
                warm_stream_resolver == o.warm_stream_resolver &&
                aggressive_prefetch == o.aggressive_prefetch &&
-               playback_speed == o.playback_speed && eq_enabled == o.eq_enabled &&
+               playback_speed == o.playback_speed &&
+               playback_pitch_follows_speed == o.playback_pitch_follows_speed &&
+               echo_enabled == o.echo_enabled &&
+               echo_delay_ms == o.echo_delay_ms && echo_decay == o.echo_decay &&
+               echo_mix == o.echo_mix &&
+               eq_enabled == o.eq_enabled &&
                eq_bands == o.eq_bands && eq_layout == o.eq_layout &&
                eq_preset == o.eq_preset &&
                room_eq_enabled == o.room_eq_enabled &&

@@ -636,8 +636,10 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     }
     ImGui::SetNextWindowPos(s_pos, ImGuiCond_Always);
 
-    // Open animation: short ease-out fade + size-up. First frame is fully
-    // transparent, so the measured exact clamp below never flashes.
+    // Open animation: short ease-out fade only. Scaling popup geometry made
+    // the menu look like it slid in from one edge; a plain fade keeps the
+    // anchor rock steady. First frame is fully transparent, so the measured
+    // exact clamp below never flashes.
     static double s_open_time = -1.0;
     const double now = ImGui::GetTime();
     float anim = 1.0f;
@@ -649,7 +651,6 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
     }
     const float ease = 1.0f - std::exp2(-10.0f * std::max(0.0f, std::min(1.0f, anim)));
     g_menu_alpha = ease;
-    float scale = 0.86f + 0.14f * ease;
 
     const bool light = ui_theme_is_light();
     ImVec4 surface = light ? ui_c().surface : ui_c().surface;
@@ -691,7 +692,6 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
         ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
         s_open_time = now;
         g_menu_alpha = ui_animations_enabled() ? 0.0f : 1.0f;
-        scale = ui_animations_enabled() ? 0.86f : 1.0f;
         if (ui_animations_enabled())
             ui_anim_request();
     }
@@ -1304,17 +1304,6 @@ void ui_track_context_menu(AppState &state, const Track &track, bool allow_delet
             ui_anim_request();
     }
 
-    // Size-up intro: scale finished popup geometry about its top-left.
-    if (scale < 0.999f && menu_dl->VtxBuffer.Size > 0)
-    {
-        const ImVec2 anchor = ImGui::GetWindowPos();
-        ImDrawVert *verts = menu_dl->VtxBuffer.Data;
-        for (int i = 0; i < menu_dl->VtxBuffer.Size; ++i)
-        {
-            verts[i].pos.x = anchor.x + (verts[i].pos.x - anchor.x) * scale;
-            verts[i].pos.y = anchor.y + (verts[i].pos.y - anchor.y) * scale;
-        }
-    }
     ImGui::PopStyleVar(); // Alpha
     ImGui::EndPopup();
     ImGui::PopStyleColor(6);
@@ -1723,8 +1712,9 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     ImGui::PushID(index);
     const float row_x = ImGui::GetCursorScreenPos().x;
     const float row_y = ImGui::GetCursorScreenPos().y;
-    const float full_w = ImGui::GetContentRegionAvail().x;
-    if (full_w <= 1.0f)
+    const float available_w = ImGui::GetContentRegionAvail().x;
+    const float full_w = std::max(1.0f, available_w - std::max(0.0f, opt.right_pad));
+    if (available_w <= 1.0f || full_w <= 1.0f)
     {
         ImGui::PopID();
         return result;
@@ -1806,6 +1796,39 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     // backdrop-matched gradient over the viewport; the row itself stays at
     // full opacity so nothing shows through it.
     const float draw_y = row_y + slide;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+
+    std::string title = track.title.empty() ? "Unknown Title" : track.title;
+    std::string secondary = opt.secondary;
+    if (secondary.empty())
+        secondary = track.artist.empty() ? "Unknown Artist" : track.artist;
+    if (track.is_video)
+        secondary = "Video  \xC2\xB7  " + secondary;
+    if (opt.show_plays && !show_plays_col)
+    {
+        int plays = play_count_for(state, track.id);
+        if (plays > 0)
+            secondary += "  \xC2\xB7  " + std::to_string(plays) + (plays == 1 ? " play" : " plays");
+    }
+    const float title_y = draw_y + (row_h - (title_line + m.space_1 + meta_line)) * 0.5f;
+    const float title_fs = title_base * m.text_scale;
+    const float meta_fs = meta_base * m.text_scale;
+    const std::string title_draw = ui_ellipsize(g_ui_fonts.medium, title_base, title, text_w);
+    const std::string meta_draw = ui_ellipsize(g_ui_fonts.body, meta_base, secondary, text_w);
+    const ImVec2 meta_size =
+        g_ui_fonts.body->CalcTextSizeA(meta_fs, FLT_MAX, 0.0f, meta_draw.c_str());
+    const ImVec2 artist_min(text_x, title_y + title_line + m.space_1);
+    const ImVec2 artist_max(artist_min.x + meta_size.x, artist_min.y + meta_size.y);
+    bool artist_hovered = false;
+    if (opt.artist_link && !meta_draw.empty())
+    {
+        const ImVec2 clip_min = dl->GetClipRectMin();
+        const ImVec2 clip_max = dl->GetClipRectMax();
+        const bool visible = artist_max.y >= clip_min.y && artist_min.y <= clip_max.y &&
+                             artist_max.x >= clip_min.x && artist_min.x <= clip_max.x;
+        artist_hovered = visible && ImGui::IsWindowHovered() &&
+                         ImGui::IsMouseHoveringRect(artist_min, artist_max);
+    }
 
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
     if (show_quick_actions)
@@ -1813,10 +1836,10 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     ImGui::InvisibleButton("##track_row", ImVec2(hit_w, row_h),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
     const ImGuiID row_item_id = ImGui::GetItemID();
-    const bool row_hovered = ImGui::IsItemHovered();
+    const bool row_hovered = ImGui::IsItemHovered() && !artist_hovered;
     const bool row_double_raw = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
     const bool row_right_raw = ImGui::IsMouseClicked(ImGuiMouseButton_Right);
-    const bool row_left_raw = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+    const bool row_left_raw = ImGui::IsItemClicked(ImGuiMouseButton_Left) && !artist_hovered;
 
     // Hover actions are submitted right after the row button so their clicks
     // take priority over the row's play gesture. They are drawn later, on top
@@ -1993,7 +2016,6 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
         ImGui::OpenPopup("TrackContextMenu");
 
     const bool current = (!state.current_track_id.empty() && track.id == state.current_track_id);
-    ImDrawList *dl = ImGui::GetWindowDrawList();
     const ImVec2 row_min(row_x, draw_y);
     const ImVec2 row_max(row_x + full_w, draw_y + row_h);
     ui_kbd::hint_row(index, row_min, row_max);
@@ -2063,31 +2085,27 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
                      art * 0.26f, ui_with_alpha(ui_col(ui_c().on_accent), vis_hover), 1.5f);
     }
 
-    std::string title = track.title.empty() ? "Unknown Title" : track.title;
-    std::string secondary = opt.secondary;
-    if (secondary.empty())
-        secondary = track.artist.empty() ? "Unknown Artist" : track.artist;
-    if (track.is_video)
-        secondary = "Video  \xC2\xB7  " + secondary;
-    if (opt.show_plays && !show_plays_col)
-    {
-        int plays = play_count_for(state, track.id);
-        if (plays > 0)
-            secondary += "  \xC2\xB7  " + std::to_string(plays) + (plays == 1 ? " play" : " plays");
-    }
-
     const ImVec2 clip_min(text_x - 2.0f, draw_y);
     const ImVec2 clip_max(text_x + text_w + 2.0f, draw_y + row_h);
     dl->PushClipRect(clip_min, clip_max, true);
-    const float title_y = draw_y + (row_h - (title_line + m.space_1 + meta_line)) * 0.5f;
-    const float title_fs = title_base * m.text_scale;
-    const float meta_fs = meta_base * m.text_scale;
-    std::string title_draw = ui_ellipsize(g_ui_fonts.medium, title_base, title, text_w);
-    std::string meta_draw = ui_ellipsize(g_ui_fonts.body, meta_base, secondary, text_w);
     dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(text_x, title_y),
-                ui_with_alpha(current ? ui_accent_text_u32() : ui_text_u32(), appear), title_draw.c_str());
-    dl->AddText(g_ui_fonts.body, meta_fs, ImVec2(text_x, title_y + title_line + m.space_1),
-                ui_with_alpha(ui_text_dim_u32(), appear), meta_draw.c_str());
+                ui_with_alpha(current ? ui_accent_text_u32() : ui_text_u32(), appear),
+                title_draw.c_str());
+    if (artist_hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    dl->AddText(g_ui_fonts.body, meta_fs, artist_min,
+                ui_with_alpha(artist_hovered && opt.artist_link ? ui_text_u32()
+                                                               : ui_text_dim_u32(),
+                              (artist_hovered && opt.artist_link ? 0.94f : 1.0f) * appear),
+                meta_draw.c_str());
+    if (artist_hovered && opt.artist_link)
+    {
+        const float uy = artist_min.y + meta_size.y - ui_px(0.5f);
+        dl->AddLine(ImVec2(artist_min.x, uy),
+                    ImVec2(artist_min.x + meta_size.x, uy),
+                    ui_with_alpha(ui_accent_text_u32(), 0.78f * appear),
+                    std::max(1.0f, ui_px(1.1f)));
+    }
     dl->PopClipRect();
 
     const float num_alpha =
@@ -2329,6 +2347,14 @@ TrackRowResult ui_track_row(AppState &state, const Track &track, int index, cons
     if (play_gesture && !result.deleted && opt.auto_play_double_click &&
         !result.activated)
         ui_play_track(state, track, index);
+    if (artist_hovered && opt.artist_link && !meta_draw.empty() &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+    {
+        if (!track.artist_id.empty() || !track.id.empty())
+            open_artist_from_track(state, track);
+        else
+            open_artist_by_name(state, track.artist, "");
+    }
 
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + m.row_gap));
     ImGui::PopID();

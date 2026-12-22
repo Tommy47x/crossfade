@@ -41,6 +41,11 @@ struct TrackRowOptions
     bool show_context_menu = true;
     bool draggable = false;
     const char *drag_type = nullptr;
+    // Reserve extra space on the right (e.g. the album page's floating
+    // scroll-to-top button column).
+    float right_pad = 0.0f;
+    // Make the secondary line (artist subtitle) a hoverable link.
+    bool artist_link = false;
 };
 
 struct TrackRowResult

@@ -712,7 +712,8 @@ bool album(const std::string &browse_id, std::string &json, std::string &error)
     if (track_count == 0)
         track_count = (int)rows.size();
     json = "{\"browse_id\":\"" + escape(browse_id) + "\",\"title\":\"" + escape(title) +
-           "\",\"artist\":\"" + escape(artist) + "\",\"year\":\"" + escape(year) +
+           "\",\"artist\":\"" + escape(artist) + "\",\"artist_id\":\"" + escape(artist_id) +
+           "\",\"year\":\"" + escape(year) +
            "\",\"track_count\":" + std::to_string(track_count) + ",\"duration\":\"" +
            escape(duration) + "\",\"description\":\"" + escape(description) +
            "\",\"thumbnail_url\":\"" + escape(thumb) + "\",\"audio_playlist_id\":\"" +
