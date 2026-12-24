@@ -937,10 +937,21 @@ static void repair_cache_worker(AppState *state, std::vector<Track> tracks)
         state->repaint_requested = true;
 }
 
+static ImVec2 settings_calc_text_size(ImFont *font, float font_size,
+                                      const char *text, float wrap_w = 0.0f)
+{
+    if (!text || !*text)
+        return ImVec2(0.0f, 0.0f);
+    ImFont *f = font ? font : ImGui::GetFont();
+    if (!f)
+        return ImGui::CalcTextSize(text, nullptr, false, wrap_w);
+    return f->CalcTextSizeA(font_size, FLT_MAX, wrap_w, text);
+}
+
 static void settings_help(const char *text)
 {
     ui_push_small();
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(40.0f, ImGui::GetContentRegionAvail().x));
     ImGui::TextColored(ui_c().text_muted, "%s", text);
     ImGui::PopTextWrapPos();
     ImGui::PopFont();
@@ -952,7 +963,7 @@ static void settings_gap()
 }
 
 // ----------------------------------------------------------------------
-// Settings category rail
+// Settings category rail & search state
 // ----------------------------------------------------------------------
 enum SettingsCategory
 {
@@ -978,7 +989,56 @@ enum SettingsCategory
     SC_COUNT
 };
 
+static bool settings_is_advanced_category(int category)
+{
+    return category == SC_DIAGNOSTICS || category == SC_NATIVE_BACKEND ||
+           category == SC_TUNABLES || category == SC_NOTES;
+}
+
 static int s_settings_category = SC_APPEARANCE;
+static bool s_reset_content_scroll = false;
+static bool s_show_advanced = false;
+static char s_settings_search[128] = "";
+static bool s_settings_search_focus = false;
+static std::string s_highlight_setting_id;
+static double s_highlight_until = 0.0;
+static bool s_scroll_to_highlight = false;
+
+static void settings_request_jump(int category, const char *id)
+{
+    s_settings_category = category;
+    if (settings_is_advanced_category(category))
+        s_show_advanced = true;
+    s_settings_search[0] = '\0';
+    s_highlight_setting_id = id ? id : "";
+    s_highlight_until = ImGui::GetTime() + 1.45;
+    s_scroll_to_highlight = !s_highlight_setting_id.empty();
+}
+
+static void settings_maybe_highlight_row(const char *id, ImVec2 p0, ImVec2 p1, float radius)
+{
+    if (!id || !*id || s_highlight_setting_id.empty())
+        return;
+    if (s_highlight_setting_id != id)
+        return;
+    const double now = ImGui::GetTime();
+    if (now >= s_highlight_until)
+    {
+        s_highlight_setting_id.clear();
+        return;
+    }
+    if (s_scroll_to_highlight)
+    {
+        ImGui::SetScrollHereY(0.35f);
+        s_scroll_to_highlight = false;
+    }
+    const float t = (float)std::clamp((s_highlight_until - now) / 1.45, 0.0, 1.0);
+    const float pulse = t * (0.65f + 0.35f * std::sin((1.0f - t) * 14.0f));
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p0, p1, ui_accent_u32(0.16f * pulse), radius);
+    dl->AddRect(p0, p1, ui_accent_u32(0.75f * pulse), radius, 0, 1.5f);
+    ui_anim_request();
+}
 static std::string s_diag_report;
 static bool s_diag_open = false;
 static data_transfer::Sections s_xfer_sections;
@@ -1241,7 +1301,7 @@ static std::string auth_probe_engine(const std::string &json, const char *id,
         // PyGObject, ...) so the panel explains why there is no window.
         const std::string reason = auth_probe_string(json, at, "reason");
         return std::string(name) + ": not available" +
-               (reason.empty() ? std::string() : " — " + reason);
+               (reason.empty() ? std::string() : " - " + reason);
     }
     const std::string label = auth_probe_string(json, at, "label");
     return std::string(name) + ": " + (label.empty() ? "available" : label);
@@ -1431,41 +1491,227 @@ struct SettingsNavEntry
     UiIcon icon;
     const char *label;
     const char *group;
+    bool advanced;
 };
 
 static const SettingsNavEntry kSettingsNav[] = {
-    {SC_APPEARANCE, UiIcon::Equalizer, "Appearance", "PERSONALISE"},
-    {SC_PLAYBACK, UiIcon::Play, "Playback", nullptr},
-    {SC_AI_FEATURES, UiIcon::Refresh, "AI Features", nullptr},
-    {SC_ROOM_EQ, UiIcon::Qr, "Room correction", nullptr},
-    {SC_LYRICS, UiIcon::Lyrics, "Lyrics", nullptr},
-    {SC_PARTY, UiIcon::Party, "Party", "CONNECT"},
-    {SC_YOUTUBE, UiIcon::Playlist, "YouTube Music", nullptr},
-    {SC_LIBRARY, UiIcon::Download, "Library", "SYSTEM"},
-    {SC_FILTERS, UiIcon::Close, "Filters", nullptr},
-    {SC_SHORTCUTS, UiIcon::More, "Shortcuts", nullptr},
-    {SC_POWER, UiIcon::Moon, "Power", nullptr},
-    {SC_WARMSTART, UiIcon::Repeat, "Warm start", nullptr},
-    {SC_DATA, UiIcon::Download, "Data transfer", nullptr},
-    {SC_DIAGNOSTICS, UiIcon::Stats, "Diagnostics", nullptr},
-    {SC_UPDATES, UiIcon::Refresh, "Updates", nullptr},
-    {SC_TUNABLES, UiIcon::Settings, "Tunables", "DEVELOPER"},
-    {SC_NATIVE_BACKEND, UiIcon::Stats, "Native backend", nullptr},
-    {SC_NOTES, UiIcon::Settings, "Notes", nullptr},
-    {SC_DANGER, UiIcon::Close, "Danger Zone", nullptr},
+    {SC_APPEARANCE, UiIcon::Equalizer, "Appearance", "GENERAL & LOOK", false},
+    {SC_PLAYBACK, UiIcon::Play, "Playback", nullptr, false},
+    {SC_AI_FEATURES, UiIcon::Refresh, "AI Features", nullptr, false},
+    {SC_LYRICS, UiIcon::Lyrics, "Lyrics", nullptr, false},
+    {SC_ROOM_EQ, UiIcon::Qr, "Room correction", nullptr, false},
+    {SC_YOUTUBE, UiIcon::Playlist, "YouTube Music", "CONNECT & LIBRARY", false},
+    {SC_PARTY, UiIcon::Party, "Party Mode", nullptr, false},
+    {SC_LIBRARY, UiIcon::Download, "Library & Cache", nullptr, false},
+    {SC_FILTERS, UiIcon::Close, "Hidden & Filters", nullptr, false},
+    {SC_SHORTCUTS, UiIcon::More, "Shortcuts", nullptr, false},
+    {SC_POWER, UiIcon::Moon, "Power", "SYSTEM", false},
+    {SC_WARMSTART, UiIcon::Repeat, "Instant launch", nullptr, false},
+    {SC_DATA, UiIcon::Download, "Backup & import", nullptr, false},
+    {SC_UPDATES, UiIcon::Refresh, "Updates", nullptr, false},
+    {SC_DANGER, UiIcon::Close, "Reset & Data", nullptr, false},
+    {SC_DIAGNOSTICS, UiIcon::Stats, "Diagnostics", "ADVANCED", true},
+    {SC_NATIVE_BACKEND, UiIcon::Stats, "Playback engine", nullptr, true},
+    {SC_TUNABLES, UiIcon::Settings, "Advanced tweaks", nullptr, true},
+    {SC_NOTES, UiIcon::Settings, "Notes", nullptr, true},
 };
+
+static const char *settings_category_label(int category)
+{
+    for (const auto &entry : kSettingsNav)
+        if (entry.category == category)
+            return entry.label;
+    return "Settings";
+}
+
+// Declarative index powering Settings search. Includes both the new
+// plain-English labels and legacy/technical aliases.
+struct SettingsSearchEntry
+{
+    int category;
+    const char *id;
+    const char *title;
+    const char *subtitle;
+    const char *keywords;
+};
+
+static const SettingsSearchEntry kSettingsIndex[] = {
+    // Appearance
+    {SC_APPEARANCE, "##ui_scale", "UI scale", "Scale text, widgets, and layout together", "size zoom dpi interface"},
+    {SC_APPEARANCE, "##ui_text_scale", "Text size", "Adjust only font sizes", "font typography bigger smaller"},
+    {SC_APPEARANCE, "##ui_widget_scale", "Widgets & spacing", "Adjust padding, heights, and gaps", "density compact comfy"},
+    {SC_APPEARANCE, "##ui_layout_scale", "Layout & sections", "Adjust section heights and artwork blocks", "layout cards"},
+    {SC_APPEARANCE, "##show_elements", "Individual elements", "Override size of single player areas", "per element override"},
+    {SC_APPEARANCE, "##accent_color", "Accent colour", "Pick highlight color or automatic daily tint", "theme color colour palette hex"},
+    {SC_APPEARANCE, "##accent_from_cover", "Match colors to album art", "Tint controls from the playing cover", "accent follows cover dynamic color artwork"},
+    {SC_APPEARANCE, "##motion", "Motion", "Set animation intensity for transitions and lists", "animations reduced off playful"},
+    {SC_APPEARANCE, "##refresh_rate", "Refresh rate", "Cap UI animation frame rate", "fps hz 60 120 144 240 auto"},
+    {SC_APPEARANCE, "##album_backdrop", "Album colour backdrop", "Tint the background using the playing cover", "ambient background glow"},
+    {SC_APPEARANCE, "##album_backdrop_strength", "Backdrop glow", "Strength of the ambient cover tint", "opacity intensity backdrop"},
+    {SC_APPEARANCE, "##backdrop_drift", "Drifting glow", "Slowly drift ambient background glow", "animate move backdrop"},
+    {SC_APPEARANCE, "##backdrop_shader", "Smooth backdrop shader", "Single-pass dithered gradient shader", "oled banding shader"},
+    {SC_APPEARANCE, "##edge_fade_height", "Scroll edge fade", "Soft gradient fade at top and bottom of lists", "list edge fade gradient"},
+    {SC_APPEARANCE, "##hero_backdrop", "Header banner style", "Frosted or cover-blurred hero banner", "hero background blur cover"},
+    {SC_APPEARANCE, "##hero_backdrop_strength", "Hero blur opacity", "Intensity of the banner background blur", "hero opacity"},
+    {SC_APPEARANCE, "##glow_separators", "Glowing separators", "Tinted light streak under section headers", "divider line accent"},
+    {SC_APPEARANCE, "##glow_separator_strength", "Separator glow", "Brightness of glowing section dividers", "divider intensity"},
+    {SC_APPEARANCE, "##classic_separators", "Classic separators", "Use crisp classic lines instead of glowing dividers", "divider classic line"},
+
+    // Playback
+    {SC_PLAYBACK, "##single_click_play", "Single-click plays tracks", "Start playback with one click instead of double-click", "click double play"},
+    {SC_PLAYBACK, "##search_on_enter", "Search only on Enter", "Update search results only when pressing Enter", "typing live search enter"},
+    {SC_PLAYBACK, "##crossfade", "Track transition crossfade", "Blend the end of one song into the next", "end of track crossfade gapless fade"},
+    {SC_PLAYBACK, "##skip_fade", "Crossfade manual skips", "Blend when pressing Next or Previous", "skip fade next previous"},
+    {SC_PLAYBACK, "##skip_crossfade", "Skip crossfade", "Duration of blend for manual track skips", "fade seconds"},
+    {SC_PLAYBACK, "##skip_crossfade_scope", "Applies to", "Choose which manual skips use crossfade", "scope next prev clicks"},
+    {SC_PLAYBACK, "##video_quality", "Music video quality", "Resolution cap for video playback", "720p 1080p video resolution"},
+    {SC_PLAYBACK, "##playback_speed", "Playback speed", "Change live audio speed", "tempo rate slow fast pitch"},
+    {SC_PLAYBACK, "##vol_norm", "Volume normalization", "Even out loudness across songs (EBU R128)", "loudnorm loudness volume"},
+    {SC_PLAYBACK, "##skip_silence", "Skip silence", "Trim silent intros automatically", "silence trim intro"},
+    {SC_PLAYBACK, "##eq_enabled", "Equalizer", "Multi-band audio filter chain", "eq bass treble vocal rock preset"},
+    {SC_PLAYBACK, "##echo_enabled", "Echo", "Add a short repeating echo to playback", "reverb delay decay slapback effect"},
+    {SC_PLAYBACK, "##echo_delay", "Echo delay", "Time between original sound and first repeat", "echo ms slapback"},
+    {SC_PLAYBACK, "##echo_decay", "Echo decay", "How quickly each echo repeat fades out", "echo tail fade"},
+    {SC_PLAYBACK, "##echo_mix", "Echo level", "Blend amount between dry audio and echo", "echo wet mix"},
+    {SC_PLAYBACK, "##server_sync", "Sync to YouTube Music", "Mirror likes and playlists to your account", "writeback sync likes"},
+    {SC_PLAYBACK, "##playlist_pull", "Load YouTube playlists automatically", "Pull account playlists when opening", "playlists sync auto"},
+    {SC_PLAYBACK, "##discord_id", "Discord Rich Presence", "Show now playing status on Discord", "discord rpc status client id"},
+    {SC_PLAYBACK, "##notifications", "Desktop notifications", "Show a notification when the track changes", "toast alerts notify"},
+    {SC_PLAYBACK, "##endless", "Endless music", "Auto-start radio when the queue ends", "autoplay radio queue endless"},
+
+    // Lyrics
+    {SC_LYRICS, "##lyrics_offset", "Timing offset", "Shift synced lyrics earlier or later", "sync delay lag offset"},
+    {SC_LYRICS, "##lyrics_line_bar", "Vertical bar indicator", "Show an accent bar next to the active lyric in sidebar", "bar indicator docked sidebar"},
+    {SC_LYRICS, "##lyrics_translations", "Line translations", "Show translated or romanized text under active line", "translate subtitles romanization"},
+    {SC_LYRICS, "##lyrics_immersive_align", "Lyrics alignment", "Centered stage, editorial left, or editorial right layout", "center left right duet alignment"},
+    {SC_LYRICS, "##lyrics_immersive_scale", "Immersive text size", "Scale full-screen immersive lyrics typography", "font size fullscreen"},
+    {SC_LYRICS, "##lyrics_translation_language", "Translation language", "Target language for lyric translations", "english romanian spanish french german language"},
+    {SC_LYRICS, "##lyrics_effect_style", "Intro / gap effect", "Countdown ring shown during instrumental breaks", "circle countdown waiting instrumental"},
+
+    // Room correction
+    {SC_ROOM_EQ, "", "Room correction", "Calibrate speaker EQ using your phone microphone", "room eq mic measurement calibration"},
+
+    // YouTube Music
+    {SC_YOUTUBE, "", "YouTube Music account", "Sign in, cookies, and stream resolving", "auth login browser cookies oauth session"},
+
+    // Party Mode
+    {SC_PARTY, "##party_reach", "Who can join", "Public Cloudflare link or same Wi-Fi only", "reach lan public cloudflare tunnel"},
+    {SC_PARTY, "##party_tunnel_path", "cloudflared path", "Custom path to the cloudflared binary", "tunnel binary path"},
+    {SC_PARTY, "##party_name", "Party name", "Room title shown to guests", "room title name"},
+    {SC_PARTY, "##party_iface", "Network", "Local network interface for the party server", "ip adapter interface wifi vpn"},
+    {SC_PARTY, "##party_port", "Guest page port", "Port used by the guest web page", "port server network"},
+    {SC_PARTY, "##party_approval", "Host approves every request", "Queue guest songs for approval first", "moderation approve"},
+    {SC_PARTY, "##party_max_guest", "Per guest", "Maximum queued songs per guest", "limit guest cap"},
+    {SC_PARTY, "##party_cooldown", "Cooldown", "Seconds guests must wait between requests", "rate limit wait"},
+    {SC_PARTY, "##party_max_minutes", "Max video length", "Limit duration of guest-requested songs", "length duration cap"},
+    {SC_PARTY, "##party_max_queue", "Queue cap", "Maximum total guest requests waiting", "queue limit"},
+    {SC_PARTY, "##party_search", "Let guests search YouTube", "Allow search instead of paste-only links", "guest search"},
+    {SC_PARTY, "##party_dupes", "Allow duplicate songs", "Let guests add a song already in queue", "duplicates"},
+    {SC_PARTY, "##party_names", "Show guest names next to songs", "Display who added each track", "names attribution"},
+    {SC_PARTY, "##party_controls", "Let guests control playback", "Allow play/pause, skip, and bump to top", "guest remote control"},
+
+    // Library & Cache
+    {SC_LIBRARY, "##repair_cache", "Repair cached songs", "Re-fetch missing covers, lyrics, and metadata", "repair covers lyrics metadata"},
+    {SC_LIBRARY, "##clear_audio_cache", "Clear cache", "Remove downloaded audio except current song", "cache disk space delete audio"},
+    {SC_LIBRARY, "##dl_cap", "Download cache cap", "Max disk space for cached audio (0 = unlimited)", "limit gb storage cap"},
+
+    // Hidden & Filters
+    {SC_FILTERS, "", "Hidden artists & songs", "Manage blocked artists and tracks", "filters ban unban hide block"},
+
+    // Shortcuts
+    {SC_SHORTCUTS, "", "Keyboard shortcuts", "Customize keybindings for playback and navigation", "hotkeys keys bindings esc"},
+
+    // Power
+    {SC_POWER, "##low_power", "Low power mode", "Lower FPS and pause backdrop and warming", "cpu gpu battery saver"},
+    {SC_POWER, "##low_power_battery", "Enable on battery", "Turn on low power mode when unplugged", "laptop battery auto"},
+    {SC_POWER, "##low_memory_mode", "Low memory mode", "Use one backend process to save RAM", "ram memory process"},
+
+    // Instant launch
+    {SC_WARMSTART, "##warm_start", "Instant launch (background)", "Keep a hidden instance ready for fast reopen", "warm start daemon background"},
+    {SC_WARMSTART, "##warm_mode", "Keep warm", "Choose what stays loaded while hidden", "warm mode resident"},
+    {SC_WARMSTART, "##warm_close", "Closing the window keeps running", "Hide window instead of exiting", "close hide tray background"},
+
+    // Backup & import
+    {SC_DATA, "##xf_export_path", "Export backup ZIP", "Save settings, library, and caches to one ZIP", "data transfer export backup zip"},
+    {SC_DATA, "##xf_import_path", "Import backup ZIP", "Restore data from a backup archive", "data transfer import restore zip"},
+
+    // Updates
+    {SC_UPDATES, "##check_updates", "Check for updates automatically", "Check GitHub once a day for new releases", "update version release github"},
+
+    // Reset & Data
+    {SC_DANGER, "##danger_clear_cache", "Clear download cache", "Delete every downloaded song from disk", "danger reset wipe audio"},
+    {SC_DANGER, "##danger_reset_likes", "Reset liked songs", "Remove all liked songs (with Undo)", "danger reset likes"},
+    {SC_DANGER, "##danger_reset_albums", "Reset saved albums", "Remove all saved albums (with Undo)", "danger reset albums"},
+    {SC_DANGER, "##danger_reset_artists", "Reset saved artists", "Remove all saved artists (with Undo)", "danger reset artists"},
+    {SC_DANGER, "##danger_reset_playlists", "Reset playlists", "Delete all playlists (with Undo)", "danger reset playlists"},
+
+    // Advanced (searchable even while collapsed!)
+    {SC_DIAGNOSTICS, "##diag_history", "Detailed diagnostics history", "Keep recent log lines and task timings", "advanced logs report debug"},
+    {SC_DIAGNOSTICS, "##safe_mode", "Safe mode on next launch", "Disable shader, auto-update, and extras", "advanced crash recover safe"},
+    {SC_NATIVE_BACKEND, "", "Playback engine", "Native resolver status, cookies, and benchmarks", "advanced native backend visionos"},
+    {SC_TUNABLES, "", "Advanced tweaks", "Search and override internal developer parameters", "advanced tunables developer json"},
+    {SC_NOTES, "", "Notes", "Local scratchpad stored in settings.json", "advanced notes memo"},
+};
+
+static std::string settings_lower(const char *s)
+{
+    std::string out;
+    if (!s)
+        return out;
+    out.reserve(std::strlen(s));
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
+        out.push_back((char)std::tolower(*p));
+    return out;
+}
+
+static bool settings_match_query(const SettingsSearchEntry &entry, const std::string &query)
+{
+    if (query.empty())
+        return false;
+    std::string hay = settings_lower(entry.title);
+    hay += ' ';
+    hay += settings_lower(entry.subtitle);
+    hay += ' ';
+    hay += settings_lower(entry.keywords);
+    hay += ' ';
+    hay += settings_lower(settings_category_label(entry.category));
+
+    // Split query into whitespace-separated tokens; every token must match.
+    std::size_t pos = 0;
+    while (pos < query.size())
+    {
+        while (pos < query.size() && std::isspace((unsigned char)query[pos]))
+            ++pos;
+        if (pos >= query.size())
+            break;
+        std::size_t end = pos;
+        while (end < query.size() && !std::isspace((unsigned char)query[end]))
+            ++end;
+        const std::string token = query.substr(pos, end - pos);
+        if (hay.find(token) == std::string::npos)
+            return false;
+        pos = end;
+    }
+    return true;
+}
 
 // Vertical settings navigation. Lives in its own child window so it stays
 // put while the content column scrolls independently.
 static int settings_category_rail()
 {
     const UiMetrics &m = ui_m();
-    const float h = std::max(34.0f * m.layout_scale, m.control_h * 0.92f);
-    const float fs = 16.5f * m.text_scale;
+    const float fs = 15.5f * m.text_scale;
+    const float h = std::max({34.0f * m.layout_scale, m.control_h * 0.92f, fs * 1.90f});
     ImDrawList *dl = ImGui::GetWindowDrawList();
+
+    // Auto-expand advanced group if the active category is inside it.
+    if (settings_is_advanced_category(s_settings_category))
+        s_show_advanced = true;
 
     for (const auto &entry : kSettingsNav)
     {
+        if (entry.advanced && !s_show_advanced)
+            continue;
         if (entry.group)
         {
             ImGui::Dummy(ImVec2(0.0f, m.space_2));
@@ -1477,15 +1723,16 @@ static int settings_category_rail()
         }
         ImGui::PushID(entry.category);
         const ImVec2 pos = ImGui::GetCursorScreenPos();
-        const float avail = ImGui::GetContentRegionAvail().x;
+        const float avail = std::max(40.0f, ImGui::GetContentRegionAvail().x);
         ImGui::InvisibleButton("##cat", ImVec2(avail, h));
         const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_md);
         const bool hovered = ImGui::IsItemHovered() || kb.focused;
-        const bool active = s_settings_category == entry.category;
+        const bool active = s_settings_search[0] == '\0' && s_settings_category == entry.category;
         if (ImGui::IsItemClicked() || kb.activated)
         {
             s_settings_category = entry.category;
-            ImGui::SetScrollY(0.0f);
+            s_settings_search[0] = '\0';
+            s_reset_content_scroll = true;
         }
         static float active_t[SC_COUNT] = {0};
         static float hover_t[SC_COUNT] = {0};
@@ -1509,18 +1756,31 @@ static int settings_category_rail()
                               ImVec2(pos.x + 3.5f * m.layout_scale, pos.y + h * 0.78f),
                               ui_accent_u32(0.92f * at), 2.0f * m.layout_scale);
 
+        const float icon_cx = pos.x + m.space_3 + 9.0f * m.layout_scale;
         const ImU32 icon_col = active ? ui_accent_text_u32()
                                       : ui_with_alpha(ui_text_muted_u32(), 0.85f);
-        ui_draw_icon(dl, entry.icon,
-                     ImVec2(pos.x + m.space_3 + 9.0f * m.layout_scale, pos.y + h * 0.5f),
-                     18.0f * m.layout_scale, icon_col, 1.55f);
+        ui_draw_icon(dl, entry.icon, ImVec2(icon_cx, pos.y + h * 0.5f),
+                     17.0f * m.layout_scale, icon_col, 1.55f);
+        const float text_x = pos.x + m.space_3 + 28.0f * m.layout_scale;
+        const ImVec2 ts = settings_calc_text_size(g_ui_fonts.medium, fs, entry.label);
+        dl->PushClipRect(ImVec2(text_x, pos.y), ImVec2(p1.x - m.space_2, p1.y), true);
         dl->AddText(g_ui_fonts.medium, fs,
-                    ImVec2(pos.x + m.space_3 + 30.0f * m.layout_scale,
-                           pos.y + (h - fs * 1.2f) * 0.5f),
+                    ImVec2(text_x, pos.y + (h - ts.y) * 0.5f),
                     active ? ui_text_u32() : ui_with_alpha(ui_text_dim_u32(), 0.92f),
                     entry.label);
+        dl->PopClipRect();
         ImGui::Dummy(ImVec2(0.0f, 1.0f));
         ImGui::PopID();
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, m.space_3));
+    const char *adv_label = s_show_advanced ? "Hide advanced" : "Show advanced";
+    if (ui_ghost_button(adv_label, ImVec2(std::max(80.0f, ImGui::GetContentRegionAvail().x),
+                                          std::max(m.control_h, fs * 2.0f))))
+    {
+        s_show_advanced = !s_show_advanced;
+        if (!s_show_advanced && settings_is_advanced_category(s_settings_category))
+            s_settings_category = SC_APPEARANCE;
     }
     ImGui::Dummy(ImVec2(0.0f, m.space_3));
     return s_settings_category;
@@ -1642,27 +1902,119 @@ static void settings_group_label(const char *text)
     ImGui::Dummy(ImVec2(0.0f, m.space_1));
 }
 
-static void settings_row_label(const char *label, const char *value, const char *help)
+static void settings_row_label(const char *label, const char *value, const char *help,
+                               const char *anchor_id = nullptr)
 {
     const UiMetrics &m = ui_m();
-    const float avail = ImGui::GetContentRegionAvail().x;
+    const float avail = std::max(80.0f, ImGui::GetContentRegionAvail().x);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const float title_fs = 18.0f * m.text_scale;
     const float val_fs = 15.5f * m.text_scale;
-    float val_w = 0.0f;
-    if (value)
-        val_w = ImGui::CalcTextSize(value).x;
-    ImGui::Dummy(ImVec2(0.0f, title_fs * 1.3f));
-    ImGui::GetWindowDrawList()->AddText(g_ui_fonts.medium, title_fs,
-                                        ImVec2(pos.x, pos.y + 1.5f * m.layout_scale),
-                                        ui_text_u32(), label);
-    if (value)
-        ImGui::GetWindowDrawList()->AddText(g_ui_fonts.medium, val_fs,
-                                            ImVec2(pos.x + avail - val_w,
-                                                   pos.y + 3.5f * m.layout_scale),
-                                            ui_accent_text_u32(), value);
+    const bool has_value = value && *value;
+    const ImVec2 val_sz = has_value
+                              ? settings_calc_text_size(g_ui_fonts.medium, val_fs, value)
+                              : ImVec2(0.0f, 0.0f);
+    const bool stack_val = has_value && (avail - val_sz.x - m.space_3 < 100.0f * m.layout_scale);
+    const float label_wrap = stack_val
+                                 ? avail
+                                 : std::max(60.0f, avail - (has_value ? val_sz.x + m.space_3 : 0.0f));
+    const ImVec2 label_sz = settings_calc_text_size(g_ui_fonts.medium, title_fs, label, label_wrap);
+    const float row_h = std::max(title_fs * 1.2f, label_sz.y) +
+                        (stack_val ? m.space_1 + val_sz.y : 0.0f) + 2.0f * m.layout_scale;
+    ImGui::Dummy(ImVec2(0.0f, row_h));
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddText(g_ui_fonts.medium, title_fs,
+                ImVec2(pos.x, pos.y + 1.0f * m.layout_scale),
+                ui_text_u32(), label, nullptr, label_wrap);
+    if (has_value)
+    {
+        if (stack_val)
+            dl->AddText(g_ui_fonts.medium, val_fs,
+                        ImVec2(pos.x, pos.y + label_sz.y + m.space_1),
+                        ui_accent_text_u32(), value, nullptr, avail);
+        else
+            dl->AddText(g_ui_fonts.medium, val_fs,
+                        ImVec2(pos.x + avail - val_sz.x,
+                               pos.y + 2.5f * m.layout_scale),
+                        ui_accent_text_u32(), value);
+    }
+    if (anchor_id)
+        settings_maybe_highlight_row(anchor_id,
+                                     ImVec2(pos.x - m.space_2, pos.y - m.space_1),
+                                     ImVec2(pos.x + avail + m.space_2, pos.y + row_h + m.space_1),
+                                     m.radius_md);
     if (help)
         settings_help(help);
+}
+
+static bool settings_segmented_control(const char *id, int *current,
+                                       const char *const items[], int count,
+                                       const char *anchor_id = nullptr)
+{
+    if (count <= 0)
+        return false;
+    const UiMetrics &m = ui_m();
+    const float avail = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+    const float gap = m.space_2;
+    const float fs = 15.5f * m.text_scale;
+    const float bh = std::max(34.0f * m.layout_scale, fs * 2.05f);
+    const float pad_x = m.space_3;
+
+    float max_label_w = 0.0f;
+    for (int i = 0; i < count; ++i)
+        max_label_w = std::max(max_label_w, settings_calc_text_size(g_ui_fonts.medium, fs, items[i]).x);
+
+    const float single_w = (avail - gap * (float)(count - 1)) / (float)count;
+    const int cols = (single_w >= max_label_w + pad_x) ? count : std::min(count, 2);
+    const int rows = (count + cols - 1) / cols;
+    const float bw = (avail - gap * (float)(cols - 1)) / (float)cols;
+    const float total_h = (float)rows * bh + (float)(rows - 1) * gap;
+
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    bool changed = false;
+    ImGui::PushID(id);
+    for (int i = 0; i < count; ++i)
+    {
+        const int r = i / cols;
+        const int c = i % cols;
+        const ImVec2 c0(pos.x + (float)c * (bw + gap), pos.y + (float)r * (bh + gap));
+        const ImVec2 c1(c0.x + bw, c0.y + bh);
+        ImGui::SetCursorScreenPos(c0);
+        ImGui::PushID(i);
+        ImGui::InvisibleButton("##seg", ImVec2(bw, bh));
+        const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_md);
+        const bool hov = ImGui::IsItemHovered() || kb.focused;
+        if (hov)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (ImGui::IsItemClicked() || kb.activated)
+        {
+            *current = i;
+            changed = true;
+        }
+        const bool on = (*current == i);
+        dl->AddRectFilled(c0, c1, on ? ui_accent_u32(0.20f)
+                                     : ui_overlay_u32(hov ? 0.075f : 0.035f),
+                          m.radius_md);
+        dl->AddRect(c0, c1, on ? ui_accent_u32(0.45f)
+                               : ui_with_alpha(ui_border_u32(), 0.6f),
+                    m.radius_md, 0, 1.0f);
+        const ImVec2 ts = settings_calc_text_size(g_ui_fonts.medium, fs, items[i]);
+        dl->PushClipRect(c0, c1, true);
+        dl->AddText(g_ui_fonts.medium, fs,
+                    ImVec2(c0.x + (bw - ts.x) * 0.5f, c0.y + (bh - ts.y) * 0.5f),
+                    on ? ui_text_u32() : ui_text_dim_u32(), items[i]);
+        dl->PopClipRect();
+        ImGui::PopID();
+    }
+    ImGui::PopID();
+    if (anchor_id)
+        settings_maybe_highlight_row(anchor_id,
+                                     ImVec2(pos.x - m.space_1, pos.y - m.space_1),
+                                     ImVec2(pos.x + avail + m.space_1, pos.y + total_h + m.space_1),
+                                     m.radius_md);
+    ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + total_h + m.space_2));
+    return changed;
 }
 
 // ---- Keyboard-aware wrappers around native ImGui widgets -------------
@@ -1784,6 +2136,8 @@ static bool settings_slider_row(const char *id, const char *label, float *value,
                                 const std::function<std::string(float)> &value_text = {})
 {
     const UiMetrics &m = ui_m();
+    const ImVec2 row_start = ImGui::GetCursorScreenPos();
+    const float row_w = std::max(60.0f, ImGui::GetContentRegionAvail().x);
     char buf[96];
     if (value_text)
         std::snprintf(buf, sizeof(buf), "%s", value_text(*value).c_str());
@@ -1837,6 +2191,10 @@ static bool settings_slider_row(const char *id, const char *label, float *value,
                         IM_COL32(0, 0, 0, light ? 42 : 95), 20);
     dl->AddCircleFilled(ImVec2(kx, cy), knob_r, IM_COL32(255, 255, 255, 255), 20);
     dl->AddCircle(ImVec2(kx, cy), knob_r, ui_accent_u32(light ? 0.88f : 0.72f), 20, 1.6f);
+    settings_maybe_highlight_row(id,
+                                 ImVec2(row_start.x - m.space_2, row_start.y - m.space_1),
+                                 ImVec2(row_start.x + row_w + m.space_2, p.y + track_h + m.space_1),
+                                 m.radius_md);
     static std::unordered_map<ImGuiID, bool> active_map;
     bool &was_active = active_map[ImGui::GetItemID()];
     const bool released = was_active && !active;
@@ -1852,6 +2210,8 @@ static bool settings_slider_int_row(const char *id, const char *label, int *valu
                                     const std::function<std::string(int)> &value_text = {})
 {
     const UiMetrics &m = ui_m();
+    const ImVec2 row_start = ImGui::GetCursorScreenPos();
+    const float row_w = std::max(60.0f, ImGui::GetContentRegionAvail().x);
     char buf[96];
     if (value_text)
         std::snprintf(buf, sizeof(buf), "%s", value_text(*value).c_str());
@@ -1906,6 +2266,10 @@ static bool settings_slider_int_row(const char *id, const char *label, int *valu
                         IM_COL32(0, 0, 0, light ? 42 : 95), 20);
     dl->AddCircleFilled(ImVec2(kx, cy), knob_r, IM_COL32(255, 255, 255, 255), 20);
     dl->AddCircle(ImVec2(kx, cy), knob_r, ui_accent_u32(light ? 0.88f : 0.72f), 20, 1.6f);
+    settings_maybe_highlight_row(id,
+                                 ImVec2(row_start.x - m.space_2, row_start.y - m.space_1),
+                                 ImVec2(row_start.x + row_w + m.space_2, p.y + track_h + m.space_1),
+                                 m.radius_md);
     static std::unordered_map<ImGuiID, bool> active_map;
     bool &was_active = active_map[ImGui::GetItemID()];
     const bool released = was_active && !active;
@@ -1923,9 +2287,13 @@ static bool settings_toggle_row(const char *id, const char *label, bool *value, 
     const float switch_h = 24.0f * m.layout_scale;
     const float pad = m.space_2;
     const float title_fs = 18.0f * m.text_scale;
+    const float help_fs = 14.5f * m.text_scale;
     const float wrap_w = std::max(60.0f, avail - switch_w - pad * 3.0f);
-    const float help_h = help ? ImGui::CalcTextSize(help, nullptr, false, wrap_w).y : 0.0f;
-    const float row_h = pad * 2.0f + title_fs * 1.3f + (help ? m.space_1 + help_h : 0.0f);
+    const ImVec2 title_sz = settings_calc_text_size(g_ui_fonts.medium, title_fs, label, wrap_w);
+    const ImVec2 help_sz = help ? settings_calc_text_size(g_ui_fonts.body, help_fs, help, wrap_w)
+                                : ImVec2(0.0f, 0.0f);
+    const float title_block_h = std::max(title_sz.y, switch_h);
+    const float row_h = pad * 2.0f + title_block_h + (help ? m.space_1 + help_sz.y : 0.0f);
 
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::PushID(id);
@@ -1948,20 +2316,17 @@ static bool settings_toggle_row(const char *id, const char *label, bool *value, 
     if (hover_t > 0.01f)
         dl->AddRectFilled(pos, ImVec2(pos.x + avail, pos.y + row_h),
                           ui_overlay_u32(0.030f * hover_t), m.radius_md);
+    const float title_y = pos.y + pad + (title_block_h - title_sz.y) * 0.5f;
     dl->AddText(g_ui_fonts.medium, title_fs,
-                ImVec2(pos.x + pad, pos.y + pad), ui_text_u32(), label);
+                ImVec2(pos.x + pad, title_y), ui_text_u32(), label, nullptr, wrap_w);
     if (help)
     {
-        ImGui::PushTextWrapPos(pos.x + wrap_w);
-        ui_push_small();
-        dl->AddText(g_ui_fonts.body, 14.5f * m.text_scale,
-                    ImVec2(pos.x + pad, pos.y + pad + title_fs * 1.3f + m.space_1),
+        dl->AddText(g_ui_fonts.body, help_fs,
+                    ImVec2(pos.x + pad, pos.y + pad + title_block_h + m.space_1),
                     ui_text_muted_u32(), help, nullptr, wrap_w);
-        ImGui::PopFont();
-        ImGui::PopTextWrapPos();
     }
     const ImVec2 sp(pos.x + avail - switch_w - pad,
-                    pos.y + pad + (title_fs * 1.3f - switch_h) * 0.5f);
+                    pos.y + pad + (title_block_h - switch_h) * 0.5f);
     const ImVec2 sp1(sp.x + switch_w, sp.y + switch_h);
     const bool light = ui_theme_is_light();
     if (hovered)
@@ -1978,41 +2343,55 @@ static bool settings_toggle_row(const char *id, const char *label, bool *value, 
                         knob_rad + 0.4f, IM_COL32(0, 0, 0, light ? 36 : 80), 20);
     dl->AddCircleFilled(ImVec2(knob_x, sp.y + switch_h * 0.5f),
                         knob_rad, IM_COL32(255, 255, 255, 250), 20);
+    settings_maybe_highlight_row(id, pos, ImVec2(pos.x + avail, pos.y + row_h), m.radius_md);
     ImGui::PopID();
     ImGui::Dummy(ImVec2(0.0f, m.space_1));
     return changed;
 }
 
 static bool settings_button_row(const char *label, const char *desc, const char *button,
-                                bool primary = false, float width = 190.0f)
+                                bool primary = false, float width = 190.0f,
+                                const char *anchor_id = nullptr)
 {
     const UiMetrics &m = ui_m();
-    const float avail = ImGui::GetContentRegionAvail().x;
-    const float text_fit = ImGui::CalcTextSize(button).x + m.space_5 * 1.6f;
+    const float avail = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+    const float btn_fs = 15.5f * m.text_scale;
+    const float text_fit = settings_calc_text_size(g_ui_fonts.medium, btn_fs, button).x + m.space_5 * 1.4f;
     const float bw = std::min(avail * 0.48f, std::max(width * m.layout_scale, text_fit));
-    const bool stacked = avail < 520.0f * m.layout_scale;
+    const bool stacked = avail < 500.0f * m.layout_scale || (avail - bw - m.space_4 < 140.0f * m.layout_scale);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const float title_fs = 18.0f * m.text_scale;
-    const float text_w = stacked ? avail - m.space_2 * 2.0f
+    const float desc_fs = 14.5f * m.text_scale;
+    const float text_w = stacked ? avail
                                  : std::max(80.0f, avail - bw - m.space_4);
-    const float desc_h = desc ? ImGui::CalcTextSize(desc, nullptr, false, text_w).y : 0.0f;
-    const float text_h = m.space_2 * 2.0f + title_fs * 1.3f + (desc ? m.space_1 + desc_h : 0.0f);
-    const float row_h = std::max(text_h, m.button_h + m.space_2) + (stacked ? m.button_h + m.space_2 : 0.0f);
-    ImGui::Dummy(ImVec2(0.0f, row_h));
+    const ImVec2 title_sz = settings_calc_text_size(g_ui_fonts.medium, title_fs, label, text_w);
+    const ImVec2 desc_sz = desc ? settings_calc_text_size(g_ui_fonts.body, desc_fs, desc, text_w)
+                                : ImVec2(0.0f, 0.0f);
+    const float text_h = m.space_2 * 2.0f + title_sz.y + (desc ? m.space_1 + desc_sz.y : 0.0f);
+    const float btn_h = std::max(m.button_h, btn_fs * 2.1f);
+    const float row_h = stacked ? (text_h + btn_h + m.space_2)
+                                : std::max(text_h, btn_h + m.space_2 * 2.0f);
+    ImGui::Dummy(ImVec2(avail, row_h));
     ImDrawList *dl = ImGui::GetWindowDrawList();
     dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(pos.x, pos.y + m.space_2),
-                ui_text_u32(), label);
+                ui_text_u32(), label, nullptr, text_w);
     if (desc)
-        dl->AddText(g_ui_fonts.body, 14.5f * m.text_scale,
-                    ImVec2(pos.x, pos.y + m.space_2 + title_fs * 1.3f + m.space_1),
+        dl->AddText(g_ui_fonts.body, desc_fs,
+                    ImVec2(pos.x, pos.y + m.space_2 + title_sz.y + m.space_1),
                     ui_text_muted_u32(), desc, nullptr, text_w);
+    if (anchor_id)
+        settings_maybe_highlight_row(anchor_id,
+                                     ImVec2(pos.x - m.space_2, pos.y - m.space_1),
+                                     ImVec2(pos.x + avail + m.space_2, pos.y + row_h + m.space_1),
+                                     m.radius_md);
     if (stacked)
         ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + text_h));
     else
         ImGui::SetCursorScreenPos(ImVec2(pos.x + avail - bw,
-                                         pos.y + (row_h - m.button_h) * 0.5f));
-    const bool clicked = primary ? ui_primary_button(button, ImVec2(stacked ? text_w : bw, m.button_h))
-                                 : ui_secondary_button(button, ImVec2(stacked ? text_w : bw, m.button_h));
+                                         pos.y + (row_h - btn_h) * 0.5f));
+    const ImVec2 bsize(stacked ? std::min(avail, std::max(text_fit, 180.0f * m.layout_scale)) : bw, btn_h);
+    const bool clicked = primary ? ui_primary_button(button, bsize)
+                                 : ui_secondary_button(button, bsize);
     ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + row_h));
     ImGui::Dummy(ImVec2(0.0f, 1.0f));
     return clicked;
@@ -2020,7 +2399,17 @@ static bool settings_button_row(const char *label, const char *desc, const char 
 
 static void settings_preview_card(const UiMetrics &m, float width)
 {
-    const float h = std::max(112.0f * m.layout_scale, m.control_h * 2.35f);
+    width = std::max(120.0f, width);
+    const float pad = m.space_4;
+    const float title_fs = 20.0f * m.text_scale;
+    const float sub_fs = 14.0f * m.text_scale;
+    const float row_gap = std::max(9.0f * m.layout_scale, 5.0f);
+    const float bar_h = std::max(4.0f * m.layout_scale, 3.0f);
+    const float rows_h = row_gap * 2.0f + bar_h;
+    const float title_h = settings_calc_text_size(g_ui_fonts.semibold, title_fs, "Live preview").y;
+    const float sub_h = settings_calc_text_size(g_ui_fonts.body, sub_fs, "UI scale 100%").y;
+    const float content_h = pad * 2.0f + title_h + 2.0f * m.layout_scale + sub_h + m.space_3 + rows_h;
+    const float h = std::max({112.0f * m.layout_scale, m.control_h * 2.35f, content_h});
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const ImVec2 p1(p0.x + width, p0.y + h);
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -2032,7 +2421,6 @@ static void settings_preview_card(const UiMetrics &m, float width)
                 light ? IM_COL32(255, 255, 255, 175) : IM_COL32(255, 255, 255, 20), 1.0f);
     ImGui::Dummy(ImVec2(width, h));
 
-    const float pad = m.space_4;
     const float art = std::min(62.0f * m.layout_scale, h - pad * 2.0f);
     const ImVec2 a0(p0.x + pad, p0.y + (h - art) * 0.5f);
     const ImVec2 a1(a0.x + art, a0.y + art);
@@ -2046,43 +2434,48 @@ static void settings_preview_card(const UiMetrics &m, float width)
 
     const float text_x = a1.x + m.space_4;
     const float text_right = p1.x - pad;
-    const float title_fs = 20.0f * m.text_scale;
-    const float sub_fs = 14.0f * m.text_scale;
+    const float avail_text = std::max(40.0f, text_right - text_x);
+    const bool show_eq = avail_text >= 180.0f * m.layout_scale;
+    const float eq_reserve = show_eq ? 64.0f * m.layout_scale : 0.0f;
+    const float max_text_w = std::max(40.0f, avail_text - eq_reserve);
+
     const std::string title = "Live preview";
     const std::string sub = "UI scale " +
         std::to_string((int)std::lround(m.layout_scale * 100.0f)) + "% · " +
         (ui_animations_enabled() ? "motion on" : "motion off");
+    dl->PushClipRect(ImVec2(text_x, p0.y), ImVec2(text_right, p1.y), true);
     dl->AddText(g_ui_fonts.semibold, title_fs, ImVec2(text_x, p0.y + pad),
-                ui_text_u32(), title.c_str());
-    dl->AddText(g_ui_fonts.body, sub_fs, ImVec2(text_x, p0.y + pad + title_fs + 2.0f * m.layout_scale),
-                ui_text_dim_u32(), sub.c_str());
+                ui_text_u32(), title.c_str(), nullptr, max_text_w);
+    dl->AddText(g_ui_fonts.body, sub_fs, ImVec2(text_x, p0.y + pad + title_h + 2.0f * m.layout_scale),
+                ui_text_dim_u32(), sub.c_str(), nullptr, max_text_w);
 
-    // Three mini rows + an animated five-bar equalizer.
-    const float rows_y = p0.y + pad + title_fs + sub_fs + m.space_3;
-    const float row_gap = std::max(9.0f * m.layout_scale, 4.0f);
-    const float line_w = std::max(24.0f, (text_right - text_x) * 0.46f);
+    const float rows_y = p0.y + pad + title_h + 2.0f * m.layout_scale + sub_h + m.space_3;
+    const float line_w = std::max(24.0f, max_text_w * 0.52f);
     for (int i = 0; i < 3; ++i)
     {
         const float yy = rows_y + (float)i * row_gap;
-        dl->AddRectFilled(ImVec2(text_x, yy), ImVec2(text_x + line_w, yy + 4.0f * m.layout_scale),
+        dl->AddRectFilled(ImVec2(text_x, yy), ImVec2(text_x + line_w, yy + bar_h),
                           ui_with_alpha(ui_text_muted_u32(), 0.55f), 2.0f);
         const float tw = line_w * (0.42f + 0.11f * (float)i);
-        dl->AddRectFilled(ImVec2(text_x + line_w + m.space_2, yy),
-                          ImVec2(text_x + line_w + m.space_2 + tw, yy + 4.0f * m.layout_scale),
-                          ui_with_alpha(ui_text_muted_u32(), 0.30f), 2.0f);
+        const float x2 = text_x + line_w + m.space_2;
+        if (x2 + tw <= text_x + max_text_w)
+            dl->AddRectFilled(ImVec2(x2, yy), ImVec2(x2 + tw, yy + bar_h),
+                              ui_with_alpha(ui_text_muted_u32(), 0.30f), 2.0f);
     }
-    // Static bars: this card used to animate its equalizer forever, which
-    // pinned the whole app at 60 FPS whenever Settings was open.
-    const float eq_x = text_right - 52.0f * m.layout_scale;
-    const float eq_base = p1.y - pad;
-    for (int i = 0; i < 5; ++i)
+    if (show_eq)
     {
-        const float bh = (7.0f + 13.0f * (0.5f + 0.5f * std::sin((float)i * 0.9f))) *
-                         m.layout_scale;
-        dl->AddRectFilled(ImVec2(eq_x + i * 9.0f * m.layout_scale, eq_base - bh),
-                          ImVec2(eq_x + i * 9.0f * m.layout_scale + 4.0f * m.layout_scale, eq_base),
-                          ui_accent_u32(0.65f), 2.0f);
+        const float eq_x = text_right - 52.0f * m.layout_scale;
+        const float eq_base = p1.y - pad;
+        for (int i = 0; i < 5; ++i)
+        {
+            const float bh = (7.0f + 13.0f * (0.5f + 0.5f * std::sin((float)i * 0.9f))) *
+                             m.layout_scale;
+            dl->AddRectFilled(ImVec2(eq_x + i * 9.0f * m.layout_scale, eq_base - bh),
+                              ImVec2(eq_x + i * 9.0f * m.layout_scale + 4.0f * m.layout_scale, eq_base),
+                              ui_accent_u32(0.65f), 2.0f);
+        }
     }
+    dl->PopClipRect();
 }
 
 // ----------------------------------------------------------------------
@@ -2388,26 +2781,152 @@ static void draw_tunables_panel()
     }
 }
 
+static void settings_search_results_panel()
+{
+    const UiMetrics &m = ui_m();
+    const std::string query = settings_lower(s_settings_search);
+    std::vector<const SettingsSearchEntry *> matches;
+    for (const auto &entry : kSettingsIndex)
+    {
+        if (settings_match_query(entry, query))
+            matches.push_back(&entry);
+    }
+
+    SettingsCard card("Search results",
+                      matches.empty() ? "No matching settings found."
+                                      : "Select a result to jump straight to it.",
+                      UiIcon::Search);
+
+    if (matches.empty())
+    {
+        settings_help("Try broader words like \"scale\", \"crossfade\", \"album art\", \"lyrics\", \"cache\", or \"backup\".");
+        if (ui_ghost_button("Clear search", ImVec2(160.0f * m.layout_scale, m.control_h)))
+            s_settings_search[0] = '\0';
+        return;
+    }
+
+    // Pressing Enter inside the search input jumps to the first result.
+    if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) && !matches.empty())
+    {
+        settings_request_jump(matches.front()->category, matches.front()->id);
+        return;
+    }
+
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const float title_fs = 17.5f * m.text_scale;
+    const float sub_fs = 14.0f * m.text_scale;
+    const float badge_fs = 12.5f * m.text_scale;
+    const float pad = m.space_3;
+
+    for (std::size_t i = 0; i < matches.size(); ++i)
+    {
+        const SettingsSearchEntry &e = *matches[i];
+        const char *cat_name = settings_category_label(e.category);
+        const bool is_adv = settings_is_advanced_category(e.category);
+        const std::string badge = is_adv ? (std::string("Advanced · ") + cat_name) : std::string(cat_name);
+        const ImVec2 b_sz = settings_calc_text_size(g_ui_fonts.medium, badge_fs, badge.c_str());
+        const float badge_w = b_sz.x + m.space_3 * 1.4f;
+        const float avail = std::max(100.0f, ImGui::GetContentRegionAvail().x);
+        const bool stack_badge = avail - badge_w - m.space_4 < 160.0f * m.layout_scale;
+        const float text_w = stack_badge ? (avail - pad * 2.0f)
+                                         : std::max(80.0f, avail - pad * 2.0f - badge_w - m.space_3);
+        const ImVec2 t_sz = settings_calc_text_size(g_ui_fonts.medium, title_fs, e.title, text_w);
+        const ImVec2 s_sz = settings_calc_text_size(g_ui_fonts.body, sub_fs, e.subtitle, text_w);
+        const float badge_h = b_sz.y + m.space_1 * 1.4f;
+        const float text_block_h = t_sz.y + m.space_1 * 0.8f + s_sz.y;
+        const float row_h = pad * 1.6f + text_block_h + (stack_badge ? m.space_1 + badge_h : 0.0f);
+
+        ImGui::PushID((int)i);
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##sr", ImVec2(avail, row_h));
+        const ui_kbd::ItemResult kb = ui_kbd::item(m.radius_md);
+        const bool hov = ImGui::IsItemHovered() || kb.focused;
+        if (hov)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const ImVec2 p1(p0.x + avail, p0.y + row_h);
+        dl->AddRectFilled(p0, p1, ui_overlay_u32(hov ? 0.075f : 0.025f), m.radius_md);
+        dl->AddRect(p0, p1, hov ? ui_accent_u32(0.45f) : ui_with_alpha(ui_border_u32(), 0.35f),
+                    m.radius_md, 0, 1.0f);
+        dl->AddText(g_ui_fonts.medium, title_fs, ImVec2(p0.x + pad, p0.y + pad * 0.8f),
+                    ui_text_u32(), e.title, nullptr, text_w);
+        dl->AddText(g_ui_fonts.body, sub_fs,
+                    ImVec2(p0.x + pad, p0.y + pad * 0.8f + t_sz.y + m.space_1 * 0.8f),
+                    ui_text_muted_u32(), e.subtitle, nullptr, text_w);
+        const ImVec2 bp0 = stack_badge
+                               ? ImVec2(p0.x + pad, p0.y + pad * 0.8f + text_block_h + m.space_1)
+                               : ImVec2(p1.x - pad - badge_w, p0.y + (row_h - badge_h) * 0.5f);
+        const ImVec2 bp1(bp0.x + badge_w, bp0.y + badge_h);
+        dl->AddRectFilled(bp0, bp1, ui_accent_u32(is_adv ? 0.10f : 0.14f), badge_h * 0.5f);
+        dl->AddText(g_ui_fonts.medium, badge_fs,
+                    ImVec2(bp0.x + (badge_w - b_sz.x) * 0.5f, bp0.y + (badge_h - b_sz.y) * 0.5f),
+                    ui_accent_text_u32(), badge.c_str());
+
+        if (ImGui::IsItemClicked() || kb.activated)
+        {
+            settings_request_jump(e.category, e.id);
+            ImGui::PopID();
+            return;
+        }
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(0.0f, m.space_1));
+    }
+}
+
 void draw_settings_panel(AppState &state)
 {
     const UiMetrics &m = ui_m();
     const float panel_avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    const float nav_w = std::min(210.0f * m.layout_scale,
-                                 std::max(160.0f * m.layout_scale, panel_avail * 0.26f));
-    const float content_w = std::min(840.0f * m.layout_scale,
+    const float rail_scale = std::max(m.layout_scale, m.text_scale * 0.92f);
+    const float nav_w = std::min(std::max(210.0f * rail_scale, panel_avail * 0.24f),
+                                 std::min(280.0f * rail_scale, panel_avail * 0.34f));
+    const float content_w = std::min(860.0f * m.layout_scale,
                                      std::max(240.0f, panel_avail - nav_w - m.space_5));
     const float field_w = std::min(520.0f * m.layout_scale,
                                    std::max(180.0f * m.layout_scale, content_w));
     bool save = false;
 
+    if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false))
+        s_settings_search_focus = true;
+
     if (state.settings_focus_party)
+    {
         s_settings_category = SC_PARTY;
+        s_settings_search[0] = '\0';
+    }
     if (state.settings_focus_auth)
+    {
         s_settings_category = SC_YOUTUBE;
+        s_settings_search[0] = '\0';
+    }
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     ImGui::BeginChild("##settings_nav", ImVec2(nav_w, 0), ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoBackground);
+    {
+        // Sticky Settings search bar above the category rail.
+        const bool has_q = s_settings_search[0] != '\0';
+        const float clear_w = has_q ? std::max(28.0f * m.layout_scale, m.control_h * 0.78f) : 0.0f;
+        const float input_w = std::max(60.0f, ImGui::GetContentRegionAvail().x - (has_q ? clear_w + m.space_1 : 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(m.space_3, m.space_2));
+        ImGui::SetNextItemWidth(input_w);
+        if (s_settings_search_focus)
+        {
+            ImGui::SetKeyboardFocusHere();
+            s_settings_search_focus = false;
+        }
+        settings_input_hint("##settings_search", "Search settings...", s_settings_search,
+                            sizeof(s_settings_search));
+        if (ImGui::IsItemActive() && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            s_settings_search[0] = '\0';
+        ImGui::PopStyleVar();
+        if (has_q)
+        {
+            ImGui::SameLine(0.0f, m.space_1);
+            if (ui_ghost_button("x##clear_settings_search", ImVec2(clear_w, m.control_h)))
+                s_settings_search[0] = '\0';
+        }
+        ImGui::Dummy(ImVec2(0.0f, m.space_2));
+    }
     settings_category_rail();
     ImGui::EndChild();
 
@@ -2417,7 +2936,21 @@ void draw_settings_panel(AppState &state)
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
     smooth_scroll_child();
+    if (s_reset_content_scroll)
+    {
+        ImGui::SetScrollY(0.0f);
+        s_reset_content_scroll = false;
+    }
     ImGui::PopStyleColor();
+
+    if (s_settings_search[0] != '\0')
+    {
+        settings_search_results_panel();
+        ImGui::EndChild();
+        if (save)
+            save_settings(state.settings);
+        return;
+    }
 
     if (s_settings_category == SC_APPEARANCE)
     {
@@ -2483,13 +3016,15 @@ void draw_settings_panel(AppState &state)
             SettingsCard card("Colour & motion", "Make the room feel like yours.",
                               UiIcon::Sun);
 
-            // Accent swatch row: a live circular preview plus eight presets.
+            // Accent swatch row: live circular preview plus eight presets (wraps cleanly).
             settings_row_label("Accent colour",
                                state.settings.accent_color.empty() ? "Automatic"
                                                                   : state.settings.accent_color.c_str(),
-                               "Used for highlights, progress bars and accents. Automatic follows your desktop accent or a fresh daily colour.");
+                               "Used for highlights, progress bars and accents. Automatic follows your desktop accent or a fresh daily colour.",
+                               "##accent_color");
             {
                 const ImVec2 row = ImGui::GetCursorScreenPos();
+                const float avail = std::max(80.0f, ImGui::GetContentRegionAvail().x);
                 const float sw = 26.0f * m.layout_scale;
                 const float gap = m.space_2;
                 ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -2499,12 +3034,20 @@ void draw_settings_panel(AppState &state)
                     IM_COL32(255, 122, 200, 255), IM_COL32(255, 93, 115, 255),
                     IM_COL32(255, 159, 67, 255), IM_COL32(247, 209, 84, 255)};
                 float x = row.x;
+                float y = row.y;
                 for (int i = 0; i < 8; ++i)
                 {
-                    ImGui::SetCursorScreenPos(ImVec2(x, row.y));
+                    if (x > row.x && x + sw > row.x + avail)
+                    {
+                        x = row.x;
+                        y += sw + gap;
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(x, y));
                     ImGui::PushID(i);
                     ImGui::InvisibleButton("##preset", ImVec2(sw, sw));
                     const bool hov = ImGui::IsItemHovered();
+                    if (hov)
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                     if (ImGui::IsItemClicked())
                     {
                         ImVec4 c = ImGui::ColorConvertU32ToFloat4(presets[i]);
@@ -2513,7 +3056,7 @@ void draw_settings_panel(AppState &state)
                         ui_theme_refresh_accent();
                         save = true;
                     }
-                    const ImVec2 c(x + sw * 0.5f, row.y + sw * 0.5f);
+                    const ImVec2 c(x + sw * 0.5f, y + sw * 0.5f);
                     if (hov)
                         dl->AddCircleFilled(c, sw * 0.62f, settings_with_alpha(presets[i], 0.22f), 24);
                     dl->AddCircleFilled(c, sw * 0.40f, presets[i], 24);
@@ -2522,17 +3065,29 @@ void draw_settings_panel(AppState &state)
                     x += sw + gap;
                 }
                 // Current / automatic swatch.
-                ImGui::SetCursorScreenPos(ImVec2(x + m.space_2, row.y));
+                if (x > row.x && x + sw + m.space_2 > row.x + avail)
+                {
+                    x = row.x;
+                    y += sw + gap;
+                }
+                else
+                {
+                    x += m.space_2;
+                }
+                ImGui::SetCursorScreenPos(ImVec2(x, y));
                 ImGui::InvisibleButton("##current_accent", ImVec2(sw, sw));
+                if (ImGui::IsItemHovered())
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 if (ImGui::IsItemClicked())
                     ImGui::OpenPopup("##accent_popup");
-                const ImVec2 c(x + m.space_2 + sw * 0.5f, row.y + sw * 0.5f);
+                const ImVec2 c(x + sw * 0.5f, y + sw * 0.5f);
                 dl->AddCircleFilled(c, sw * 0.52f, IM_COL32(0, 0, 0, 90), 24);
                 dl->AddCircleFilled(c, sw * 0.42f, ui_accent_u32(1.0f), 24);
                 dl->AddCircle(c, sw * 0.42f, IM_COL32(255, 255, 255, 150), 24, 1.2f);
                 dl->AddCircle(c, sw * 0.56f, ui_accent_u32(0.45f), 24, 1.0f);
-                ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + sw + m.space_2));
-                if (ui_ghost_button("Automatic", ImVec2(130.0f * m.layout_scale, m.control_h)))
+                ImGui::SetCursorScreenPos(ImVec2(row.x, y + sw + m.space_2));
+                const float abw = std::min(140.0f * m.layout_scale, (avail - m.space_2) * 0.5f);
+                if (ui_ghost_button("Automatic", ImVec2(abw, m.control_h)))
                 {
                     state.settings.accent_color.clear();
                     update_accent(state.settings);
@@ -2540,7 +3095,7 @@ void draw_settings_panel(AppState &state)
                     save = true;
                 }
                 ImGui::SameLine(0.0f, m.space_2);
-                if (ui_ghost_button("Custom...", ImVec2(130.0f * m.layout_scale, m.control_h)))
+                if (ui_ghost_button("Custom...", ImVec2(abw, m.control_h)))
                     ImGui::OpenPopup("##accent_popup");
                 if (ImGui::BeginPopup("##accent_popup"))
                 {
@@ -2564,101 +3119,42 @@ void draw_settings_panel(AppState &state)
                 ImGui::Dummy(ImVec2(0.0f, m.space_2));
             }
 
-            if (settings_toggle_row("##accent_from_cover", "Accent follows the cover",
+            if (settings_toggle_row("##accent_from_cover", "Match colors to album art",
                                     &state.settings.accent_from_cover,
                                     "Tint highlights and controls with the playing cover's dominant colour, like the ambient backdrop. Paused or silent tracks use the accent above."))
                 save = true;
 
-            // Animations as a segmented control.
+            // Animations as a responsive segmented control.
             static const char *animations[] = {"Off", "Subtle", "Standard", "Playful"};
-            settings_row_label("Motion", animations[std::max(0, std::min(3, state.settings.animations))],
-                               "Motion for track changes, list reveals and scrolling. Standard is the default.");
+            int anim_idx = std::max(0, std::min(3, state.settings.animations));
+            settings_row_label("Motion", animations[anim_idx],
+                               "Motion for track changes, list reveals and scrolling. Standard is the default.",
+                               "##motion");
+            if (settings_segmented_control("##anim_seg", &anim_idx, animations, 4))
             {
-                const ImVec2 pos = ImGui::GetCursorScreenPos();
-                const float gap = m.space_2;
-                const float bh = 34.0f * m.layout_scale;
-                const float bw = (ImGui::GetContentRegionAvail().x - gap * 3.0f) / 4.0f;
-                ImDrawList *dl = ImGui::GetWindowDrawList();
-                for (int i = 0; i < 4; ++i)
-                {
-                    ImGui::SetCursorScreenPos(ImVec2(pos.x + i * (bw + gap), pos.y));
-                    ImGui::PushID(i);
-                    ImGui::InvisibleButton("##anim", ImVec2(bw, bh));
-                    const bool hov = ImGui::IsItemHovered();
-                    if (ImGui::IsItemClicked())
-                    {
-                        state.settings.animations = i;
-                        save = true;
-                    }
-                    const bool on = state.settings.animations == i;
-                    const ImVec2 c0(pos.x + i * (bw + gap), pos.y);
-                    const ImVec2 c1(c0.x + bw, c0.y + bh);
-                    dl->AddRectFilled(c0, c1, on ? ui_accent_u32(0.20f)
-                                                 : ui_overlay_u32(hov ? 0.075f : 0.035f),
-                                      m.radius_md);
-                    dl->AddRect(c0, c1, on ? ui_accent_u32(0.45f)
-                                           : ui_with_alpha(ui_border_u32(), 0.6f),
-                                m.radius_md, 0, 1.0f);
-                    const ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(15.5f * m.text_scale,
-                                                                       FLT_MAX, 0, animations[i]);
-                    dl->AddText(g_ui_fonts.medium, 15.5f * m.text_scale,
-                                ImVec2(c0.x + (bw - ts.x) * 0.5f, c0.y + (bh - ts.y) * 0.5f),
-                                on ? ui_text_u32() : ui_text_dim_u32(), animations[i]);
-                    ImGui::PopID();
-                }
-                ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + bh + m.space_2));
+                state.settings.animations = anim_idx;
+                save = true;
             }
 
             // Display refresh: caps the fast frame budget while the UI moves.
             static const int refresh_hz[] = {60, 120, 144, 240, 0};
             static const char *refresh_names[] = {"60", "120", "144", "240", "Auto"};
-            const int cur_hz = state.settings.max_refresh_hz;
-            const char *refresh_value = nullptr;
+            int refresh_idx = 4;
             for (int i = 0; i < 5; ++i)
             {
-                if (refresh_hz[i] == cur_hz)
-                    refresh_value = refresh_names[i];
+                if (refresh_hz[i] == state.settings.max_refresh_hz)
+                    refresh_idx = i;
             }
-            settings_row_label("Refresh rate",
-                               refresh_value ? refresh_value : "Auto",
+            settings_row_label("Refresh rate", refresh_names[refresh_idx],
                                "How smoothly the interface moves on your screen. Higher "
                                "rates are smoother on 120/144/240 Hz monitors but use more "
                                "CPU while animating; playback and idle stay frugal. Auto "
-                               "follows the monitor.");
+                               "follows the monitor.",
+                               "##refresh_rate");
+            if (settings_segmented_control("##refresh_seg", &refresh_idx, refresh_names, 5))
             {
-                const ImVec2 pos = ImGui::GetCursorScreenPos();
-                const float gap = m.space_2;
-                const float bh = 34.0f * m.layout_scale;
-                const float bw = (ImGui::GetContentRegionAvail().x - gap * 4.0f) / 5.0f;
-                ImDrawList *dl = ImGui::GetWindowDrawList();
-                for (int i = 0; i < 5; ++i)
-                {
-                    ImGui::SetCursorScreenPos(ImVec2(pos.x + i * (bw + gap), pos.y));
-                    ImGui::PushID(i);
-                    ImGui::InvisibleButton("##refresh", ImVec2(bw, bh));
-                    const bool hov = ImGui::IsItemHovered();
-                    if (ImGui::IsItemClicked())
-                    {
-                        state.settings.max_refresh_hz = refresh_hz[i];
-                        save = true;
-                    }
-                    const bool on = refresh_hz[i] == state.settings.max_refresh_hz;
-                    const ImVec2 c0(pos.x + i * (bw + gap), pos.y);
-                    const ImVec2 c1(c0.x + bw, c0.y + bh);
-                    dl->AddRectFilled(c0, c1, on ? ui_accent_u32(0.20f)
-                                                 : ui_overlay_u32(hov ? 0.075f : 0.035f),
-                                      m.radius_md);
-                    dl->AddRect(c0, c1, on ? ui_accent_u32(0.45f)
-                                           : ui_with_alpha(ui_border_u32(), 0.6f),
-                                m.radius_md, 0, 1.0f);
-                    const ImVec2 ts = g_ui_fonts.medium->CalcTextSizeA(15.5f * m.text_scale,
-                                                                       FLT_MAX, 0, refresh_names[i]);
-                    dl->AddText(g_ui_fonts.medium, 15.5f * m.text_scale,
-                                ImVec2(c0.x + (bw - ts.x) * 0.5f, c0.y + (bh - ts.y) * 0.5f),
-                                on ? ui_text_u32() : ui_text_dim_u32(), refresh_names[i]);
-                    ImGui::PopID();
-                }
-                ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + bh + m.space_2));
+                state.settings.max_refresh_hz = refresh_hz[refresh_idx];
+                save = true;
             }
 
             if (settings_toggle_row("##album_backdrop", "Album colour backdrop",
@@ -2680,16 +3176,17 @@ void draw_settings_panel(AppState &state)
                                         "One full-screen shader pass with subtle dithering. Removes the colour steps OLED panels expose."))
                     save = true;
             }
-            if (settings_slider_row("##edge_fade_height", "List edge fade",
+            if (settings_slider_row("##edge_fade_height", "Scroll edge fade",
                                     &state.settings.edge_fade_height, 0.0f, 80.0f, "%.0f",
                                     "Height of the soft gradient that fades track lists and lyrics into the background at the top and bottom. 0 turns it off."))
                 save = true;
             {
                 const char *hero_modes[] = {"Off", "Transparent blur", "Cover blur"};
                 int hero_mode = std::max(0, std::min(2, state.settings.hero_backdrop));
-                settings_row_label("Hero background", hero_modes[hero_mode],
-                                   "Transparent blur frosts the page backdrop; Cover blur uses the cover art, cover-fitted (never stretched). The blur is generated once per cover by a shader and cached, so it costs nothing per frame.");
-                ImGui::SetNextItemWidth(field_w);
+                settings_row_label("Header banner style", hero_modes[hero_mode],
+                                   "Transparent blur frosts the page backdrop; Cover blur uses the cover art, cover-fitted (never stretched). The blur is generated once per cover by a shader and cached, so it costs nothing per frame.",
+                                   "##hero_backdrop");
+                ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
                 if (settings_combo("##hero_backdrop", &hero_mode, hero_modes, 3))
                 {
                     state.settings.hero_backdrop = hero_mode;
@@ -3158,7 +3655,7 @@ void draw_settings_panel(AppState &state)
         {
             if (settings_slider_row("##skip_crossfade", "Skip crossfade",
                                     &state.settings.skip_crossfade_duration, 0.5f, 5.0f, "%.1f s",
-                                    "Shorter than the end-of-track blend. Uncached tracks switch instantly."))
+                                    "Shorter than the track transition blend. Uncached tracks switch instantly."))
                 save = true;
             static const char *skip_scopes[] = {
                 "Next / Previous only",
@@ -3166,8 +3663,8 @@ void draw_settings_panel(AppState &state)
                 "All manual track changes"};
             settings_row_label("Applies to",
                                skip_scopes[std::max(0, std::min(2, state.settings.skip_crossfade_scope))],
-                               nullptr);
-            ImGui::SetNextItemWidth(field_w);
+                               nullptr, "##skip_crossfade_scope");
+            ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
             if (settings_combo("##skip_crossfade_scope", &state.settings.skip_crossfade_scope,
                              skip_scopes, 3))
                 save = true;
@@ -3179,8 +3676,8 @@ void draw_settings_panel(AppState &state)
             static const char *quality_items[] = {"720p", "1080p", "Fit window"};
             const int q = std::max(0, std::min(2, state.settings.video_quality));
             settings_row_label("Music video quality", quality_items[q],
-                               "Resolution cap for the video page.");
-            ImGui::SetNextItemWidth(field_w);
+                               "Resolution cap for the video page.", "##video_quality");
+            ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
             if (settings_combo("##video_quality", &state.settings.video_quality, quality_items, 3))
                 save = true;
         }
@@ -3406,8 +3903,9 @@ void draw_settings_panel(AppState &state)
             save = true;
         settings_row_label("Discord Rich Presence",
                            state.settings.discord_client_id.empty() ? "Off" : "Configured",
-                           "Paste an application client id from discord.com/developers. Restart crossfade after changing it.");
-        ImGui::SetNextItemWidth(field_w);
+                           "Paste an application client id from discord.com/developers. Restart crossfade after changing it.",
+                           "##discord_id");
+        ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
         settings_input_hint("##discord_id", "Application client id",
                                  &state.settings.discord_client_id);
         if (ImGui::IsItemDeactivatedAfterEdit())
@@ -3424,21 +3922,21 @@ void draw_settings_panel(AppState &state)
     }
     if (s_settings_category == SC_PARTY)
     {
-        SettingsCard card("Party", "Let guests add songs from their phones.", UiIcon::Party);
+        SettingsCard card("Party Mode", "Let guests add songs from their phones.", UiIcon::Party);
         const float party_section_y = ImGui::GetCursorPosY();
         settings_help("Start a party from the Party tab. Guests scan its QR code with a phone camera, paste a YouTube or YouTube Music link, and their songs join Up Next. There is no account and no telemetry.");
 
         PartySettings &ps = state.settings.party;
         if (party_running())
-            ImGui::TextColored(ui_c().accent_text,
-                               "A party is running. Changes here apply the next time you start one, except guest playback controls, which apply immediately.");
+            settings_help("A party is running. Changes here apply the next time you start one, except guest playback controls, which apply immediately.");
 
         settings_group_label("Guest access");
         int reach = ps.public_reach() ? 0 : 1;
         const char *reach_modes[] = {"Public link (Cloudflare)", "Same Wi-Fi only"};
-        settings_row_label("Reach", reach_modes[reach],
-                           "Public links work from any network through a temporary Cloudflare tunnel. Same Wi-Fi is the fastest and keeps every request local.");
-        ImGui::SetNextItemWidth(field_w);
+        settings_row_label("Who can join", reach_modes[reach],
+                           "Public links work from any network through a temporary Cloudflare tunnel. Same Wi-Fi is the fastest and keeps every request local.",
+                           "##party_reach");
+        ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
         if (settings_combo("##party_reach", &reach, reach_modes, 2))
         {
             ps.reach = reach == 0 ? "public" : "lan";
@@ -3456,9 +3954,9 @@ void draw_settings_panel(AppState &state)
             else
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.48f, 0.48f, 1.0f));
-                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + content_w);
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(80.0f, ImGui::GetContentRegionAvail().x));
                 ImGui::TextWrapped(
-                    "cloudflared is not installed, so public parties cannot start. Install it with %s (or download it from Cloudflare) and restart crossfade, or switch Reach to Same Wi-Fi only.",
+                    "cloudflared is not installed, so public parties cannot start. Install it with %s (or download it from Cloudflare) and restart crossfade, or switch Who can join to Same Wi-Fi only.",
 #ifdef P100_WINDOWS
                     "winget install --id Cloudflare.cloudflared");
 #elif defined(__APPLE__)
@@ -3470,8 +3968,9 @@ void draw_settings_panel(AppState &state)
                 ImGui::PopStyleColor();
             }
             settings_row_label("cloudflared path", nullptr,
-                               "Leave empty to search PATH. Set this if the binary is installed somewhere custom.");
-            ImGui::SetNextItemWidth(field_w);
+                               "Leave empty to search PATH. Set this if the binary is installed somewhere custom.",
+                               "##party_tunnel_path");
+            ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
             settings_input_text("##party_tunnel_path", &ps.tunnel_path);
             if (ImGui::IsItemDeactivatedAfterEdit())
             {
@@ -3492,8 +3991,9 @@ void draw_settings_panel(AppState &state)
 
         settings_group_label("Room");
         settings_row_label("Party name", nullptr,
-                           "Shown on the host screen and at the top of the guest page.");
-        ImGui::SetNextItemWidth(field_w);
+                           "Shown on the host screen and at the top of the guest page.",
+                           "##party_name");
+        ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
         settings_input_text("##party_name", &ps.name);
         if (ImGui::IsItemDeactivatedAfterEdit())
         {
@@ -3530,8 +4030,9 @@ void draw_settings_panel(AppState &state)
         for (const std::string &l : labels)
             ptrs.push_back(l.c_str());
         settings_row_label("Network", nullptr,
-                           "The local address the party server (and the Cloudflare tunnel) use. Automatic skips Docker and VPN adapters and prefers the address your network routes.");
-        ImGui::SetNextItemWidth(field_w);
+                           "The local address the party server (and the Cloudflare tunnel) use. Automatic skips Docker and VPN adapters and prefers the address your network routes.",
+                           "##party_iface");
+        ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
         if (settings_combo("##party_iface", &current, ptrs.data(), (int)ptrs.size()))
         {
             if (current == 0)
@@ -3546,7 +4047,8 @@ void draw_settings_panel(AppState &state)
             settings_help(("Automatic will use " + ifaces.front().ip + ".").c_str());
 
         settings_row_label("Guest page port", nullptr,
-                           "If the port is busy, start the party again on another one.");
+                           "If the port is busy, start the party again on another one.",
+                           "##party_port");
         ImGui::SetNextItemWidth(160.0f * m.layout_scale);
         ImGui::InputInt("##party_port", &ps.port, 0, 0);
         if (ImGui::IsItemDeactivatedAfterEdit())
@@ -3631,11 +4133,12 @@ void draw_settings_panel(AppState &state)
                                                 "Editorial right"};
             const int am = std::max(0, std::min(2, state.settings.lyrics_immersive_align));
             settings_row_label("Lyrics alignment", align_modes[am],
-                               "Alignment for solo tracks in immersive mode. Multi-singer duets automatically split left and right.");
-            ImGui::SetNextItemWidth(field_w);
-            if (ImGui::Combo("##lyrics_immersive_align",
-                             &state.settings.lyrics_immersive_align,
-                             align_modes, 3))
+                               "Alignment for solo tracks in immersive mode. Multi-singer duets automatically split left and right.",
+                               "##lyrics_immersive_align");
+            ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
+            if (settings_combo("##lyrics_immersive_align",
+                               &state.settings.lyrics_immersive_align,
+                               align_modes, 3))
                 save = true;
         }
         settings_gap();
@@ -3665,10 +4168,11 @@ void draw_settings_panel(AppState &state)
             settings_row_label(
                 "Translation language", langs[current],
                 "Language the line translation is written in. Lyrics already "
-                "cached in another language are fetched again when this changes.");
-            ImGui::SetNextItemWidth(field_w);
-            if (ImGui::Combo("##lyrics_translation_language", &current, langs,
-                             IM_ARRAYSIZE(langs)))
+                "cached in another language are fetched again when this changes.",
+                "##lyrics_translation_language");
+            ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
+            if (settings_combo("##lyrics_translation_language", &current, langs,
+                               IM_ARRAYSIZE(langs)))
             {
                 state.settings.lyrics_translation_language = codes[current];
                 state.lyrics_refresh_requested = true;
@@ -3681,11 +4185,12 @@ void draw_settings_panel(AppState &state)
             const int style =
                 std::max(0, std::min(1, state.settings.lyrics_effect_style));
             settings_row_label("Intro / gap effect", effect_styles[style],
-                               "Theme-coloured ring that fills clockwise until the next lyric starts. Shown before the first word and between instrumental lyric rows.");
-            ImGui::SetNextItemWidth(field_w);
-            if (ImGui::Combo("##lyrics_effect_style",
-                             &state.settings.lyrics_effect_style,
-                             effect_styles, 2))
+                               "Theme-coloured ring that fills clockwise until the next lyric starts. Shown before the first word and between instrumental lyric rows.",
+                               "##lyrics_effect_style");
+            ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
+            if (settings_combo("##lyrics_effect_style",
+                               &state.settings.lyrics_effect_style,
+                               effect_styles, 2))
                 save = true;
         }
     }
@@ -3761,7 +4266,7 @@ void draw_settings_panel(AppState &state)
         const bool guest = backend_is_guest();
         ImGui::PushStyleColor(ImGuiCol_Text, guest ? ImVec4(0.95f, 0.72f, 0.35f, 1.0f)
                                                    : ui_c().accent_text);
-        ImGui::TextUnformatted(guest ? "Guest mode — not signed in"
+        ImGui::TextUnformatted(guest ? "Guest mode: not signed in"
                                      : "Signed in to YouTube Music");
         ImGui::PopStyleColor();
     }
@@ -4100,7 +4605,7 @@ void draw_settings_panel(AppState &state)
     }
     if (s_settings_category == SC_LIBRARY)
     {
-        SettingsCard card("Library", "Caches, downloads and local data.", UiIcon::Download);
+        SettingsCard card("Library & Cache", "Caches, downloads and local data.", UiIcon::Download);
 
     if (s_repair_running || download_metadata_repair_running())
     {
@@ -4118,7 +4623,9 @@ void draw_settings_panel(AppState &state)
     }
     else
     {
-        if (ui_secondary_button("Repair cached songs", ImVec2(200.0f * m.layout_scale, m.button_h)))
+        if (settings_button_row("Repair cached songs",
+                                "Re-download missing album covers and lyrics, and repair downloaded artist/cover metadata.",
+                                "Repair now", false, 180.0f, "##repair_cache"))
         {
             start_download_metadata_repair(state, true);
             std::vector<Track> snapshot = state.downloaded_tracks;
@@ -4136,7 +4643,6 @@ void draw_settings_panel(AppState &state)
                 });
             }
         }
-        settings_help("Re-download missing album covers and lyrics, and repair downloaded artist/cover metadata.");
         if (s_repair_finished)
         {
             ImGui::PushStyleColor(ImGuiCol_Text, ui_c().accent_text);
@@ -4157,21 +4663,18 @@ void draw_settings_panel(AppState &state)
         s_usage_bytes = audio_cache_usage_bytes();
         s_usage_at = now_s;
     }
-    char usage_buf[64];
+    char usage_buf[128];
     if (s_usage_bytes >= 1024.0 * 1024.0 * 1024.0)
-        snprintf(usage_buf, sizeof(usage_buf), "%.2f GB on disk",
+        snprintf(usage_buf, sizeof(usage_buf), "%.2f GB on disk. Removes all downloaded audio except the current song.",
                  s_usage_bytes / (1024.0 * 1024.0 * 1024.0));
     else
-        snprintf(usage_buf, sizeof(usage_buf), "%.1f MB on disk",
+        snprintf(usage_buf, sizeof(usage_buf), "%.1f MB on disk. Removes all downloaded audio except the current song.",
                  s_usage_bytes / (1024.0 * 1024.0));
-    ImGui::TextDisabled("%s", usage_buf);
-    ImGui::SameLine();
-    if (ui_ghost_button("Clear cache", ImVec2(130.0f * m.layout_scale, m.control_h)))
+    if (settings_button_row("Cached audio", usage_buf, "Clear cache", false, 150.0f, "##clear_audio_cache"))
     {
         audio_cache_clear(state.current_track_id);
         s_usage_at = -100.0; // refresh the usage readout next frame
     }
-    settings_help("Removes all downloaded audio (except the song currently playing). Songs re-download on next play.");
 
     // The slider drives a local value, so mirror it into settings while the
     // user drags; only persist on release.
@@ -4197,7 +4700,7 @@ void draw_settings_panel(AppState &state)
     }
     if (s_settings_category == SC_FILTERS)
     {
-        SettingsCard card("Filters",
+        SettingsCard card("Hidden artists & songs",
                           "Hidden artists and songs stay out of feeds, search, "
                           "radio, playlists and the queue.",
                           UiIcon::Close);
@@ -4298,10 +4801,10 @@ void draw_settings_panel(AppState &state)
     }
     if (s_settings_category == SC_WARMSTART)
     {
-        SettingsCard card("Warm start", "Keep a background instance so relaunching is instant.",
+        SettingsCard card("Instant launch", "Keep a background instance ready so reopening Crossfade is instant.",
                           UiIcon::Repeat);
 
-        if (settings_toggle_row("##warm_start", "Warm start",
+        if (settings_toggle_row("##warm_start", "Instant launch (background)",
                                 &state.settings.warm_start,
                                 "Reuse one background instance instead of booting a new process. Start it at login with `crossfade --warm`; running `crossfade` later just shows the existing window."))
             save = true;
@@ -4313,8 +4816,9 @@ void draw_settings_panel(AppState &state)
                                    "UI only (backends start when shown)"};
             int mode = std::max(0, std::min(2, state.settings.warm_start_mode));
             settings_row_label("Keep warm", modes[mode],
-                               "What stays resident while the window is hidden. Everything uses the most memory; UI only parks the Python backends.");
-            ImGui::SetNextItemWidth(field_w);
+                               "What stays resident while the window is hidden. Everything uses the most memory; UI only parks the Python backends.",
+                               "##warm_mode");
+            ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
             if (settings_combo("##warm_mode", &mode, modes, 3))
             {
                 state.settings.warm_start_mode = mode;
@@ -4329,7 +4833,7 @@ void draw_settings_panel(AppState &state)
     }
     if (s_settings_category == SC_DATA)
     {
-        SettingsCard card("Data transfer", "One ZIP for backup or moving to another machine.",
+        SettingsCard card("Backup & import", "One ZIP for backup or moving to another machine.",
                           UiIcon::Download);
         settings_help("Plain ZIP files; works between Linux, Windows and macOS. The library is snapshotted consistently before export.");
 
@@ -4368,8 +4872,10 @@ void draw_settings_panel(AppState &state)
                             "backend.log, crash logs and saved diagnostics bundles.");
 
         settings_group_label("Export");
-        settings_row_label("Destination ZIP", "", "The archive is created on a background worker; the UI stays responsive.");
-        ImGui::SetNextItemWidth(field_w);
+        settings_row_label("Destination ZIP", "",
+                           "The archive is created on a background worker; the UI stays responsive.",
+                           "##xf_export_path");
+        ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
         settings_input_text("##xf_export_path", &s_xfer_export_path);
         if (ui_ghost_button("Export ZIP", ImVec2(160.0f * m.layout_scale, m.control_h)))
         {
@@ -4385,16 +4891,22 @@ void draw_settings_panel(AppState &state)
         settings_help("Default location is the crossfade config folder. Copy the ZIP anywhere; it is portable.");
 
         settings_group_label("Import");
-        settings_row_label("Backup ZIP", "", "The selected sections in the archive replace the current ones. A safety copy of replaced data is kept next to the config folder.");
-        ImGui::SetNextItemWidth(field_w);
+        settings_row_label("Backup ZIP", "",
+                           "The selected sections in the archive replace the current ones. A safety copy of replaced data is kept next to the config folder.",
+                           "##xf_import_path");
+        ImGui::SetNextItemWidth(std::min(field_w, ImGui::GetContentRegionAvail().x));
         settings_input_text("##xf_import_path", &s_xfer_import_path);
-        if (ui_ghost_button("Browse...", ImVec2(120.0f * m.layout_scale, m.control_h)))
+        const float xfer_avail = std::max(100.0f, ImGui::GetContentRegionAvail().x);
+        const float browse_w = std::min(120.0f * m.layout_scale, xfer_avail);
+        const float import_w = std::min(190.0f * m.layout_scale, xfer_avail);
+        if (ui_ghost_button("Browse...", ImVec2(browse_w, m.control_h)))
         {
             s_xfer_pick_dir = p100_config_dir();
             s_xfer_pick_open = true;
         }
-        ImGui::SameLine(0.0f, m.space_2);
-        if (ui_ghost_button("Import and close", ImVec2(190.0f * m.layout_scale, m.control_h)))
+        if (xfer_avail >= browse_w + m.space_2 + import_w)
+            ImGui::SameLine(0.0f, m.space_2);
+        if (ui_ghost_button("Import and close", ImVec2(import_w, m.control_h)))
             s_xfer_confirm_open = true;
         settings_help("Import runs after crossfade closes, so open files can be replaced safely. Relaunch when it finishes; the next launch reports the result.");
     }
@@ -4510,7 +5022,8 @@ void draw_settings_panel(AppState &state)
             s_library_status = library::status_text();
             s_library_status_at = now;
         }
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + content_w);
+        const float inner_w = std::max(100.0f, ImGui::GetContentRegionAvail().x);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
         ImGui::TextUnformatted(s_library_status.c_str());
         ImGui::PopTextWrapPos();
         if (!library::backup_dir().empty())
@@ -4526,7 +5039,7 @@ void draw_settings_panel(AppState &state)
         }
 
         const float bw = std::min(176.0f * m.layout_scale,
-                                  (content_w - m.space_2 * 2.0f) / 3.0f);
+                                  std::max(80.0f, (inner_w - m.space_2 * 2.0f) / 3.0f));
         if (ui_ghost_button("Full report", ImVec2(bw, m.control_h)))
         {
             s_diag_report = diagnostics::bundle();
@@ -4588,7 +5101,7 @@ void draw_settings_panel(AppState &state)
         if (ImGui::TreeNode("Recent diagnostics"))
         {
             const std::string log = diagnostics::recent_log();
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + content_w);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(80.0f, ImGui::GetContentRegionAvail().x));
             ImGui::TextUnformatted(log.empty() ? "No log lines yet." : log.c_str());
             ImGui::PopTextWrapPos();
             ImGui::TreePop();
@@ -4634,7 +5147,8 @@ void draw_settings_panel(AppState &state)
                           "automatic installs are paused. You can still check manually.");
 
         settings_gap();
-        const float bw = std::min(200.0f * m.layout_scale, (content_w - m.space_2) * 0.5f);
+        const float bw = std::min(200.0f * m.layout_scale,
+                                  std::max(80.0f, (ImGui::GetContentRegionAvail().x - m.space_2) * 0.5f));
         if (us.state == updater::State::Downloading)
         {
             ImGui::TextUnformatted("Downloading and verifying the release...");
@@ -4716,7 +5230,7 @@ void draw_settings_panel(AppState &state)
     {
         SettingsCard card("Notes", "Anything you want to remember.", UiIcon::Settings);
     settings_input_multiline("##notes", &state.settings.notes,
-                              ImVec2(content_w, ImGui::GetTextLineHeight() * 6),
+                              ImVec2(std::max(100.0f, ImGui::GetContentRegionAvail().x), ImGui::GetTextLineHeight() * 6),
                               ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_WordWrap);
     if (ImGui::IsItemDeactivatedAfterEdit())
         save = true;
@@ -4725,21 +5239,10 @@ void draw_settings_panel(AppState &state)
     }
     if (s_settings_category == SC_DANGER)
     {
-        SettingsCard card("Danger Zone", "These actions remove local data. Most offer an Undo toast right after they run.", UiIcon::Close);
+        SettingsCard card("Reset & Data", "These actions remove local data. Most offer an Undo toast right after they run.", UiIcon::Close);
 
-    const float danger_w = std::max(220.0f * m.layout_scale,
-                                    ImGui::CalcTextSize("Clear download cache").x +
-                                        ImGui::GetStyle().FramePadding.x * 2.0f + 4.0f);
-    auto danger_row = [&](const char *label, const char *desc) -> bool
-    {
-        const bool clicked = ui_secondary_button(label, ImVec2(danger_w, m.button_h));
-        ImGui::SameLine();
-        settings_help(desc);
-        ImGui::Dummy(ImVec2(0.0f, m.space_1));
-        return clicked;
-    };
-
-    if (danger_row("Clear download cache", "Delete every downloaded song from disk."))
+    if (settings_button_row("Download cache", "Delete every downloaded song from disk.",
+                            "Clear download cache", false, 210.0f, "##danger_clear_cache"))
     {
         std::string dir = playlists_dir() + "/../audio_cache";
         cancel_pending_metadata(state.current_track_id);
@@ -4750,7 +5253,8 @@ void draw_settings_panel(AppState &state)
             state.downloaded_loaded = false;
             load_downloaded_tracks(state); });
     }
-    if (danger_row("Reset liked songs", "Remove all liked songs."))
+    if (settings_button_row("Liked songs", "Remove all liked songs.",
+                            "Reset liked songs", false, 210.0f, "##danger_reset_likes"))
     {
         begin_reset(state, ResetKind::Likes);
         g_reset_snapshot.likes = state.liked_tracks;
@@ -4759,7 +5263,8 @@ void draw_settings_panel(AppState &state)
         ui_notify(UiNotifyType::Warning, "Liked songs reset", "All liked songs were removed.",
                   6.0f, "Undo", &undo_reset);
     }
-    if (danger_row("Reset saved albums", "Remove all saved albums."))
+    if (settings_button_row("Saved albums", "Remove all saved albums.",
+                            "Reset saved albums", false, 210.0f, "##danger_reset_albums"))
     {
         begin_reset(state, ResetKind::Albums);
         g_reset_snapshot.albums = state.saved_albums;
@@ -4768,7 +5273,8 @@ void draw_settings_panel(AppState &state)
         ui_notify(UiNotifyType::Warning, "Saved albums reset", "All saved albums were removed.",
                   6.0f, "Undo", &undo_reset);
     }
-    if (danger_row("Reset saved artists", "Remove all saved artists."))
+    if (settings_button_row("Saved artists", "Remove all saved artists.",
+                            "Reset saved artists", false, 210.0f, "##danger_reset_artists"))
     {
         begin_reset(state, ResetKind::Artists);
         g_reset_snapshot.artists = state.saved_artists;
@@ -4777,7 +5283,8 @@ void draw_settings_panel(AppState &state)
         ui_notify(UiNotifyType::Warning, "Saved artists reset", "All saved artists were removed.",
                   6.0f, "Undo", &undo_reset);
     }
-    if (danger_row("Reset playlists", "Delete all playlists."))
+    if (settings_button_row("Playlists", "Delete all playlists.",
+                            "Reset playlists", false, 210.0f, "##danger_reset_playlists"))
     {
         begin_reset(state, ResetKind::Playlists);
         g_reset_snapshot.playlists = state.playlists;

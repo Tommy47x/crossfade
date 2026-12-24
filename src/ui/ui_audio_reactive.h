@@ -24,5 +24,6 @@ struct AudioReactive
 // while it is already running and stop() is a no-op while it is not.
 void ui_audio_start();
 void ui_audio_stop();
+void ui_audio_set_volume(float vol01);
 
 const AudioReactive &ui_audio_levels();

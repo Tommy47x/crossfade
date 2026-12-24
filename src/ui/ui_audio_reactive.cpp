@@ -11,6 +11,7 @@
 
 #if defined(CF_AUDIO_POSIX) || defined(CF_AUDIO_WASAPI)
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -63,6 +64,7 @@ struct Shared
 };
 
 Shared g_shared;
+std::atomic<float> g_volume{1.0f};
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_finished{true};
 std::thread g_thread;
@@ -115,10 +117,35 @@ struct Analyzer
     float s_rms = 0.0f, s_bass = 0.0f, s_mid = 0.0f, s_treble = 0.0f;
     float s_instrument = 0.0f, s_density = 0.0f, s_beat = 0.0f, s_pluck = 0.0f;
     float bass_avg = 0.0f, inst_avg = 0.0f;
+    float agc_gain = 1.0f;
     double last_beat = 0.0, last_pluck = 0.0;
 
     float feed(const float *s, int n)
     {
+        if (n <= 0)
+            return 0.0f;
+        const float vol = g_volume.load(std::memory_order_relaxed);
+        const float vol_gain = (vol <= 0.005f)
+                                   ? 0.0f
+                                   : std::min(16.0f, 1.0f / std::max(vol, 0.04f));
+        float raw_e = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const float xs = s[i] * vol_gain;
+            raw_e += xs * xs;
+        }
+        const float raw_rms = std::sqrt(raw_e / (float)n);
+        if (raw_rms > 0.0015f)
+        {
+            const float target_agc = std::clamp(0.18f / raw_rms, 1.0f, 4.0f);
+            agc_gain += (target_agc - agc_gain) * 0.06f;
+        }
+        else
+        {
+            agc_gain += (1.0f - agc_gain) * 0.06f;
+        }
+        const float total_gain = vol_gain * agc_gain;
+
         float e_full = 0.0f, e_low = 0.0f, e_mid = 0.0f, e_high = 0.0f;
         float e_inst = 0.0f;
         float lp = 0.0f, lp2 = 0.0f, ilp = 0.0f, ilp2 = 0.0f;
@@ -126,7 +153,7 @@ struct Analyzer
         int crossings = 0;
         for (int i = 0; i < n; ++i)
         {
-            const float x = s[i];
+            const float x = s[i] * total_gain;
             if ((x >= 0.0f) != (prev >= 0.0f))
                 ++crossings;
             prev = x;
@@ -645,6 +672,11 @@ void ui_audio_stop()
     publish(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
 }
 
+void ui_audio_set_volume(float vol01)
+{
+    g_volume.store(clamp01(vol01), std::memory_order_relaxed);
+}
+
 const AudioReactive &ui_audio_levels()
 {
     static AudioReactive out;
@@ -664,6 +696,7 @@ const AudioReactive &ui_audio_levels()
 
 void ui_audio_start() {}
 void ui_audio_stop() {}
+void ui_audio_set_volume(float) {}
 
 const AudioReactive &ui_audio_levels()
 {
