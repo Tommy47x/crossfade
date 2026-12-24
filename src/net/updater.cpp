@@ -25,6 +25,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -230,7 +233,8 @@ bool fetch_version(std::string &out)
 {
     out.clear();
 #ifdef P100_WINDOWS
-    const std::string cmd = std::string("curl -fsSL --connect-timeout 8 --max-time 20 \"") +
+    const std::string cmd = std::string("curl -fsSL --proto =https --proto-redir =https "
+                                        "--connect-timeout 8 --max-time 20 \"") +
                             kVersionUrl + "\" 2>nul";
     FILE *pipe = winproc::popen_hidden(cmd, "rb");
     if (!pipe)
@@ -242,17 +246,51 @@ bool fetch_version(std::string &out)
     const int rc = winproc::pclose_hidden(pipe);
     return rc == 0 && !out.empty();
 #else
-    const std::string cmd = std::string("curl -fsSL --connect-timeout 8 --max-time 20 \"") +
-                            kVersionUrl + "\" 2>/dev/null";
-    FILE *pipe = popen(cmd.c_str(), "r");
-    if (!pipe)
+    int fds[2];
+    if (pipe(fds) != 0)
         return false;
+    const pid_t pid = fork();
+    if (pid < 0)
+    {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (pid == 0)
+    {
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        const int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0)
+        {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        const char *argv[] = {
+            "curl", "-fsSL",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--connect-timeout", "8",
+            "--max-time", "20",
+            "--", kVersionUrl,
+            nullptr
+        };
+        execvp("curl", const_cast<char *const *>(argv));
+        _exit(127);
+    }
+    close(fds[1]);
     char buf[512];
-    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, pipe);
-    if (n > 0)
-        out.assign(buf, n);
-    const int rc = pclose(pipe);
-    return rc == 0 && !out.empty();
+    ssize_t n = 0;
+    while (out.size() < sizeof(buf) - 1 &&
+           (n = read(fds[0], buf, sizeof(buf) - 1 - out.size())) > 0)
+        out.append(buf, (size_t)n);
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    {
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && !out.empty();
 #endif
 }
 

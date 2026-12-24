@@ -24,17 +24,50 @@ mkdir -p "$TMP_ROOT"
 TMP="$(mktemp -d "$TMP_ROOT/.crossfade-import.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+TAR_LIST_ARGS=()
+TAR_VERBOSE_ARGS=()
+TAR_EXTRACT_ARGS=()
 case "$ARCHIVE" in
     *.tar.zst|*.tzst)
-        tar --zstd -xf "$ARCHIVE" -C "$TMP"
+        TAR_LIST_ARGS=(--zstd -tf "$ARCHIVE")
+        TAR_VERBOSE_ARGS=(--zstd -tvf "$ARCHIVE")
+        TAR_EXTRACT_ARGS=(--zstd -xf "$ARCHIVE" -C "$TMP")
         ;;
     *.tar.gz|*.tgz)
-        tar -xzf "$ARCHIVE" -C "$TMP"
+        TAR_LIST_ARGS=(-tzf "$ARCHIVE")
+        TAR_VERBOSE_ARGS=(-tvzf "$ARCHIVE")
+        TAR_EXTRACT_ARGS=(-xzf "$ARCHIVE" -C "$TMP")
         ;;
     *)
-        tar -xf "$ARCHIVE" -C "$TMP"
+        TAR_LIST_ARGS=(-tf "$ARCHIVE")
+        TAR_VERBOSE_ARGS=(-tvf "$ARCHIVE")
+        TAR_EXTRACT_ARGS=(-xf "$ARCHIVE" -C "$TMP")
         ;;
 esac
+
+# Validate archive entries before extraction: reject absolute paths, "..",
+# symlinks, hardlinks, and device/FIFO entries.
+while IFS= read -r entry; do
+    case "$entry" in
+        /*|../*|*/../*|*/..|..)
+            echo "Unsafe path in archive: $entry" >&2
+            exit 1
+            ;;
+    esac
+done < <(tar "${TAR_LIST_ARGS[@]}")
+
+while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in
+        -*|d*) ;;
+        *)
+            echo "Unsupported link or special file in archive: $line" >&2
+            exit 1
+            ;;
+    esac
+done < <(tar "${TAR_VERBOSE_ARGS[@]}")
+
+tar "${TAR_EXTRACT_ARGS[@]}"
 
 SRC="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d -print -quit)"
 if [ -z "$SRC" ]; then

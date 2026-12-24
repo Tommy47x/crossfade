@@ -477,8 +477,9 @@ bool download(const std::string &url, const std::string &dest, std::string &err)
     const std::string part = dest + ".part";
     std::error_code ec;
     fs::remove(part, ec);
-    if (!run_wait({"curl", "-fsSL", "--connect-timeout", "8", "--max-time", "600",
-                   "-o", part, url}))
+    if (!run_wait({"curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                   "--connect-timeout", "8", "--max-time", "600",
+                   "-o", part, "--", url}))
     {
         fs::remove(part, ec);
         err = "Could not download " + url + ".";
@@ -572,6 +573,26 @@ bool extract(const std::string &archive, const std::string &dest_dir,
             line.pop_back();
         if (!valid_archive_entry(line, top, err))
             return false;
+    }
+
+    std::string verbose;
+    if (!run_capture({"tar", "-tvzf", archive}, verbose))
+    {
+        err = "The downloaded archive could not be inspected.";
+        return false;
+    }
+    std::istringstream vlines(verbose);
+    std::string vline;
+    while (std::getline(vlines, vline))
+    {
+        if (vline.empty())
+            continue;
+        const char type = vline[0];
+        if (type != '-' && type != 'd')
+        {
+            err = "The update archive contains an unsupported link or special file.";
+            return false;
+        }
     }
 
     std::error_code ec;

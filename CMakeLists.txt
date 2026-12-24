@@ -430,6 +430,7 @@ if(CROSSFADE_BUILD_TESTS)
     # Headless HTTP harness used by scripts/party-smoke-test.sh.
     add_executable(party_smoke_server
         tests/party_smoke_server.cpp
+        src/core/json_value.cpp
         src/party/party_server.cpp
         src/party/party_util.cpp
     )

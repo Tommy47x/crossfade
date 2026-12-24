@@ -20,6 +20,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #ifndef P100_WINDOWS
+#include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #else
 #include <fcntl.h>
@@ -182,42 +184,128 @@ static void save_to_file(const std::string &path, const std::vector<uint8_t> &da
     atomic_file::replace_bytes(path, data);
 }
 
+static bool is_safe_http_url(const std::string &url)
+{
+    if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0)
+        return false;
+    for (unsigned char c : url)
+    {
+        if (c <= 0x20 || c == 0x7F)
+            return false;
+    }
+    return true;
+}
+
 static bool download_url(const std::string &url, std::vector<uint8_t> &data)
 {
-    if (url.empty())
+    if (!is_safe_http_url(url))
         return false;
     // --fail so a 404 (e.g. a video with no maxres variant) yields no body
     // instead of an error page that would get cached as "cover"; timeouts so
     // a stalled connection can't hang a loader thread indefinitely.
-    std::string cmd = "curl -sL --fail --connect-timeout 8 --max-time 30 \"" + url + "\"";
+    // Restrict protocols and redirects to http/https to block file:// etc.
+    const size_t MAX_DOWNLOAD = 50 * 1024 * 1024; // 50 MB limit
 #ifdef P100_WINDOWS
+    for (char c : url)
+    {
+        if (c == '"' || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' ||
+            c == '%' || c == '`' || c == '$' || c == ';')
+            return false;
+    }
+    std::string cmd = "curl -sL --fail --proto =https,http --proto-redir =https,http "
+                      "--connect-timeout 8 --max-time 30 -- \"" + url + "\"";
     std::unique_ptr<FILE, decltype(&winproc::pclose_hidden)> pipe(
         winproc::popen_hidden(cmd, "r"), winproc::pclose_hidden);
-#else
-    std::unique_ptr<FILE, decltype(&pclose)> pipe(popen(cmd.c_str(), "r"), pclose);
-#endif
     if (!pipe)
         return false;
-#ifdef P100_WINDOWS
     // popen_hidden opens the pipe in binary mode; keep this as a belt-and-
     // braces guard against CRLF translation of raw image bytes.
     _setmode(_fileno(pipe.get()), _O_BINARY);
-#endif
     std::array<char, 4096> buffer;
     size_t total = 0;
-    const size_t MAX_DOWNLOAD = 50 * 1024 * 1024; // 50 MB limit
     while (size_t n = fread(buffer.data(), 1, buffer.size(), pipe.get()))
     {
-        total += n;
-        if (total > MAX_DOWNLOAD)
+        if (total + n > MAX_DOWNLOAD)
         {
-            fprintf(stderr, "Warning: download too large, truncating.\n");
-            data.insert(data.end(), buffer.data(), buffer.data() + n);
-            break;
+            fprintf(stderr, "Warning: download too large, aborting.\n");
+            data.clear();
+            return false;
         }
+        total += n;
         data.insert(data.end(), buffer.data(), buffer.data() + n);
     }
     return !data.empty();
+#else
+    int fds[2];
+    if (pipe(fds) != 0)
+        return false;
+    const pid_t pid = fork();
+    if (pid < 0)
+    {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (pid == 0)
+    {
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        const int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0)
+        {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        const char *argv[] = {
+            "curl", "-sL", "--fail",
+            "--proto", "=https,http",
+            "--proto-redir", "=https,http",
+            "--connect-timeout", "8",
+            "--max-time", "30",
+            "--", url.c_str(),
+            nullptr
+        };
+        execvp("curl", const_cast<char *const *>(argv));
+        _exit(127);
+    }
+    close(fds[1]);
+    std::array<char, 4096> buffer;
+    size_t total = 0;
+    bool ok = true;
+    for (;;)
+    {
+        const ssize_t n = read(fds[0], buffer.data(), buffer.size());
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            ok = false;
+            break;
+        }
+        if (n == 0)
+            break;
+        if (total + (size_t)n > MAX_DOWNLOAD)
+        {
+            fprintf(stderr, "Warning: download too large, aborting.\n");
+            ok = false;
+            break;
+        }
+        total += (size_t)n;
+        data.insert(data.end(), buffer.data(), buffer.data() + n);
+    }
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    {
+    }
+    if (!ok || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    {
+        data.clear();
+        return false;
+    }
+    return !data.empty();
+#endif
 }
 
 static bool download_thumbnail(const std::string &url, std::vector<uint8_t> &data);

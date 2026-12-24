@@ -1,5 +1,6 @@
 #include "party_server.h"
 
+#include "json_value.h"
 #include "party.h"
 #include "party_util.h"
 
@@ -144,16 +145,20 @@ bool host_ok(const std::string &host)
 bool is_https_request(const httplib::Request &req)
 {
     std::lock_guard<std::mutex> lock(g_server_mutex);
-    if (lower(trim(req.get_header_value("X-Forwarded-Proto"))) == "https")
-        return true;
-    if (g_cfg.public_host.empty())
-        return false;
     const std::string h = lower(trim(req.get_header_value("Host")));
-    if (h == g_cfg.public_host)
+    if (!g_cfg.public_host.empty() &&
+        (h == g_cfg.public_host ||
+         (h.size() > g_cfg.public_host.size() &&
+          h.compare(0, g_cfg.public_host.size(), g_cfg.public_host) == 0 &&
+          h[g_cfg.public_host.size()] == ':')))
         return true;
-    return h.size() > g_cfg.public_host.size() &&
-           h.compare(0, g_cfg.public_host.size(), g_cfg.public_host) == 0 &&
-           h[g_cfg.public_host.size()] == ':';
+    const bool from_local_proxy =
+        req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" ||
+        (!g_cfg.public_ip.empty() && req.remote_addr == g_cfg.public_ip);
+    if (from_local_proxy &&
+        lower(trim(req.get_header_value("X-Forwarded-Proto"))) == "https")
+        return true;
+    return false;
 }
 
 void security_headers(const httplib::Request &req, httplib::Response &res)
@@ -188,85 +193,15 @@ std::string error_json(const std::string &error, const std::string &message, int
 
 bool parse_json_string_field(const std::string &body, const std::string &key, std::string &out)
 {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = body.find(needle);
-    if (pos == std::string::npos)
+    jsonv::Value root;
+    std::string err;
+    if (!jsonv::Value::parse(body, root, err) || !root.is_object())
         return false;
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos)
+    const jsonv::Value &val = root[key];
+    if (!val.is_string())
         return false;
-    ++pos;
-    while (pos < body.size() && std::isspace((unsigned char)body[pos]))
-        ++pos;
-    if (pos >= body.size() || body[pos] != '"')
-        return false;
-    ++pos;
-    std::string result;
-    bool esc = false;
-    while (pos < body.size())
-    {
-        char c = body[pos++];
-        if (esc)
-        {
-            switch (c)
-            {
-            case '"': result += '"'; break;
-            case '\\': result += '\\'; break;
-            case '/': result += '/'; break;
-            case 'b': result += '\b'; break;
-            case 'f': result += '\f'; break;
-            case 'n': result += '\n'; break;
-            case 'r': result += '\r'; break;
-            case 't': result += '\t'; break;
-            case 'u':
-            {
-                if (pos + 4 > body.size())
-                    return false;
-                unsigned cp = 0;
-                for (int i = 0; i < 4; ++i)
-                {
-                    char h = body[pos + i];
-                    cp <<= 4;
-                    if (h >= '0' && h <= '9')
-                        cp += (unsigned)(h - '0');
-                    else if (h >= 'a' && h <= 'f')
-                        cp += (unsigned)(h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F')
-                        cp += (unsigned)(h - 'A' + 10);
-                    else
-                        return false;
-                }
-                pos += 4;
-                if (cp < 0x80)
-                    result += (char)cp;
-                else if (cp < 0x800)
-                {
-                    result += (char)(0xC0 | (cp >> 6));
-                    result += (char)(0x80 | (cp & 0x3F));
-                }
-                else
-                {
-                    result += (char)(0xE0 | (cp >> 12));
-                    result += (char)(0x80 | ((cp >> 6) & 0x3F));
-                    result += (char)(0x80 | (cp & 0x3F));
-                }
-                break;
-            }
-            default: result += c; break;
-            }
-            esc = false;
-        }
-        else if (c == '\\')
-            esc = true;
-        else if (c == '"')
-        {
-            out = std::move(result);
-            return true;
-        }
-        else
-            result += c;
-    }
-    return false;
+    out = val.as_string();
+    return true;
 }
 
 bool wants_json(const httplib::Request &req)

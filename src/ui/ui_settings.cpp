@@ -944,24 +944,34 @@ static std::string auth_helper_script()
     return p100_share_dir() + "/scripts/crossfade-login-helper.py";
 }
 
+#ifdef P100_WINDOWS
 static std::string auth_quote(const std::string &value)
 {
-#ifdef P100_WINDOWS
+    // Win32 CommandLineToArgvW quoting (used with winproc::direct_capture).
     std::string out = "\"";
-    for (char c : value)
-        out += (c == '"') ? "\\\"" : std::string(1, c);
-    return out + "\"";
-#else
-    std::string out = "'";
+    size_t backslashes = 0;
     for (char c : value)
     {
-        if (c == '\'')
-            out += "'\\''";
+        if (c == '\\')
+        {
+            ++backslashes;
+        }
+        else if (c == '"')
+        {
+            out.append(backslashes * 2 + 1, '\\');
+            out += '"';
+            backslashes = 0;
+        }
         else
+        {
+            out.append(backslashes, '\\');
             out += c;
+            backslashes = 0;
+        }
     }
-    return out + "'";
-#endif
+    out.append(backslashes * 2, '\\');
+    out += '"';
+    return out;
 }
 
 static std::string auth_join(const std::vector<std::string> &args)
@@ -975,6 +985,7 @@ static std::string auth_join(const std::vector<std::string> &args)
     }
     return cmd;
 }
+#endif
 
 static std::string auth_read_tail(const std::string &path, size_t max_bytes)
 {
@@ -991,18 +1002,45 @@ static std::string auth_read_tail(const std::string &path, size_t max_bytes)
 static int auth_capture(const std::vector<std::string> &args, std::string &out)
 {
     out.clear();
-#ifdef P100_WINDOWS
-    return winproc::system_hidden_capture(auth_join(args), out);
-#else
-    const std::string cmd = auth_join(args) + " 2>&1";
-    FILE *pipe = popen(cmd.c_str(), "r");
-    if (!pipe)
+    if (args.empty())
         return 127;
+#ifdef P100_WINDOWS
+    return winproc::direct_capture(auth_join(args), out);
+#else
+    int fds[2];
+    if (pipe(fds) != 0)
+        return 127;
+    const pid_t pid = fork();
+    if (pid < 0)
+    {
+        close(fds[0]);
+        close(fds[1]);
+        return 127;
+    }
+    if (pid == 0)
+    {
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        std::vector<char *> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto &arg : args)
+            argv.push_back(const_cast<char *>(arg.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(fds[1]);
     char buf[4096];
-    size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0)
-        out.append(buf, n);
-    const int status = pclose(pipe);
+    ssize_t n = 0;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0)
+        out.append(buf, (size_t)n);
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    {
+    }
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
 }

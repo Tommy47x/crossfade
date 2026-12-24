@@ -4,6 +4,8 @@
 #include "paths.h"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <functional>
@@ -13,6 +15,10 @@
 #include <thread>
 
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #define CPPHTTPLIB_THREAD_POOL_COUNT 4
 #include "httplib.h"
@@ -44,7 +50,74 @@ std::string g_page_message = "Waiting for the sweep…";
 std::vector<std::int16_t> g_pcm;
 int g_pcm_rate = 0;
 std::string g_user_agent;
+std::chrono::steady_clock::time_point g_last_upload{};
 void (*g_wake)() = nullptr;
+
+std::string lower_ascii(std::string s)
+{
+    for (char &c : s)
+        c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+std::string trim_ascii(const std::string &s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace((unsigned char)s[a]))
+        ++a;
+    while (b > a && std::isspace((unsigned char)s[b - 1]))
+        --b;
+    return s.substr(a, b - a);
+}
+
+bool constant_time_eq(const std::string &a, const std::string &b)
+{
+    unsigned char diff = (unsigned char)(a.size() ^ b.size());
+    const size_t n = std::max(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i)
+    {
+        const unsigned char ca = i < a.size() ? (unsigned char)a[i] : 0;
+        const unsigned char cb = i < b.size() ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+std::string html_escape(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (char c : in)
+    {
+        switch (c)
+        {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&#39;"; break;
+        default: out += c; break;
+        }
+    }
+    return out;
+}
+
+bool eq_host_ok(const std::string &host, const std::string &bind_ip, int port)
+{
+    const std::string h = lower_ascii(trim_ascii(host));
+    if (h.empty())
+        return false;
+    const std::string suffix = ":" + std::to_string(port);
+    if (h == "localhost" + suffix || h == "127.0.0.1" + suffix)
+        return true;
+    if (!bind_ip.empty() && bind_ip != "0.0.0.0" && h == lower_ascii(bind_ip) + suffix)
+        return true;
+    // When bound to wildcard without a specific IP, allow IPv4/localhost with matching port.
+    if (bind_ip == "0.0.0.0" && h.size() > suffix.size() &&
+        h.compare(h.size() - suffix.size(), suffix.size(), suffix) == 0)
+        return true;
+    return false;
+}
 
 std::string replace_all(std::string s, const std::string &from, const std::string &to)
 {
@@ -99,8 +172,8 @@ void bad_token(httplib::Response &res)
 std::string page_html(bool secure)
 {
     std::string html = kRoomEqPageHtml;
-    html = replace_all(html, "__TITLE__", g_cfg.title);
-    html = replace_all(html, "__TOKEN__", g_cfg.token);
+    html = replace_all(html, "__TITLE__", html_escape(g_cfg.title));
+    html = replace_all(html, "__TOKEN__", html_escape(g_cfg.token));
     html = replace_all(html, "__TOTAL__", std::to_string(g_cfg.total_seconds));
     html = replace_all(html, "__RATE__", std::to_string(g_cfg.sample_rate));
     html = replace_all(html, "__SECURE__", secure ? "true" : "false");
@@ -120,7 +193,8 @@ bool ensure_cert(const std::string &ip, std::string &cert_path, std::string &key
 #ifdef _WIN32
     _mkdir(dir.c_str());
 #else
-    mkdir(dir.c_str(), 0755);
+    mkdir(dir.c_str(), 0700);
+    chmod(dir.c_str(), 0700);
 #endif
     const std::string leaf = "cert-" + std::to_string(std::hash<std::string>{}(ip));
     cert_path = dir + "/" + leaf + ".pem";
@@ -206,7 +280,19 @@ bool ensure_cert(const std::string &ip, std::string &cert_path, std::string &key
         ok = false;
     if (cf)
         std::fclose(cf);
-    FILE *kf = std::fopen(key_path.c_str(), "wb");
+    FILE *kf = nullptr;
+#ifdef _WIN32
+    kf = std::fopen(key_path.c_str(), "wb");
+#else
+    const int kfd = open(key_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (kfd >= 0)
+    {
+        fchmod(kfd, 0600);
+        kf = fdopen(kfd, "wb");
+        if (!kf)
+            close(kfd);
+    }
+#endif
     if (!kf || !PEM_write_PrivateKey(kf, pkey, nullptr, nullptr, 0, nullptr, nullptr))
         ok = false;
     if (kf)
@@ -229,7 +315,10 @@ bool start(const Config &cfg, std::string &error)
     error.clear();
     g_cfg = cfg;
     if (g_cfg.token.empty())
-        g_cfg.token = "e";
+    {
+        error = "Missing Room EQ session token.";
+        return false;
+    }
 
     std::unique_ptr<httplib::Server> svr;
     bool secure = false;
@@ -263,9 +352,31 @@ bool start(const Config &cfg, std::string &error)
     const int upload_rate = g_cfg.sample_rate;
     const std::size_t max_samples = (std::size_t)g_cfg.sample_rate * 120;
 
+    svr->set_pre_routing_handler([](const httplib::Request &req, httplib::Response &res) {
+        std::string bind_ip;
+        int port = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_server_mutex);
+            bind_ip = g_cfg.bind_ip;
+            port = g_cfg.port;
+        }
+        if (port > 0 && !eq_host_ok(req.get_header_value("Host"), bind_ip, port))
+        {
+            bad_token(res);
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
+
+    svr->set_post_routing_handler([](const httplib::Request &, httplib::Response &res) {
+        res.set_header("X-Content-Type-Options", "nosniff");
+        res.set_header("X-Frame-Options", "DENY");
+        res.set_header("Referrer-Policy", "no-referrer");
+    });
+
     svr->Get(R"(/e/([A-Za-z0-9_-]+))", [token, page](const httplib::Request &req,
                                                      httplib::Response &res) {
-        if (req.matches.size() < 2 || req.matches[1].str() != token)
+        if (req.matches.size() < 2 || !constant_time_eq(req.matches[1].str(), token))
         {
             bad_token(res);
             return;
@@ -276,7 +387,7 @@ bool start(const Config &cfg, std::string &error)
 
     svr->Get(R"(/e/([A-Za-z0-9_-]+)/config)",
              [token, config_json](const httplib::Request &req, httplib::Response &res) {
-                 if (req.matches.size() < 2 || req.matches[1].str() != token)
+                 if (req.matches.size() < 2 || !constant_time_eq(req.matches[1].str(), token))
                  {
                      bad_token(res);
                      return;
@@ -286,7 +397,7 @@ bool start(const Config &cfg, std::string &error)
 
     svr->Post(R"(/e/([A-Za-z0-9_-]+)/hello)",
               [token](const httplib::Request &req, httplib::Response &res) {
-                  if (req.matches.size() < 2 || req.matches[1].str() != token)
+                  if (req.matches.size() < 2 || !constant_time_eq(req.matches[1].str(), token))
                   {
                       bad_token(res);
                       return;
@@ -298,8 +409,9 @@ bool start(const Config &cfg, std::string &error)
                   res.set_content("{\"ok\":true}", "application/json");
               });
 
-    svr->Post(R"(/e/([A-Za-z0-9_-]+)/ready)",              [token](const httplib::Request &req, httplib::Response &res) {
-                  if (req.matches.size() < 2 || req.matches[1].str() != token)
+    svr->Post(R"(/e/([A-Za-z0-9_-]+)/ready)",
+              [token](const httplib::Request &req, httplib::Response &res) {
+                  if (req.matches.size() < 2 || !constant_time_eq(req.matches[1].str(), token))
                   {
                       bad_token(res);
                       return;
@@ -311,10 +423,22 @@ bool start(const Config &cfg, std::string &error)
     svr->Post(R"(/e/([A-Za-z0-9_-]+)/upload)",
               [token, upload_rate, max_samples](const httplib::Request &req,
                                                 httplib::Response &res) {
-                  if (req.matches.size() < 2 || req.matches[1].str() != token)
+                  if (req.matches.size() < 2 || !constant_time_eq(req.matches[1].str(), token))
                   {
                       bad_token(res);
                       return;
+                  }
+                  {
+                      const auto now = std::chrono::steady_clock::now();
+                      std::lock_guard<std::mutex> mail(g_mail_mutex);
+                      if (g_last_upload.time_since_epoch().count() != 0 &&
+                          now - g_last_upload < std::chrono::seconds(2))
+                      {
+                          res.status = 429;
+                          res.set_content("too many uploads", "text/plain");
+                          return;
+                      }
+                      g_last_upload = now;
                   }
                   const std::string &body = req.body;
                   if (body.size() < 4096 || (body.size() & 1))
@@ -344,7 +468,7 @@ bool start(const Config &cfg, std::string &error)
 
     svr->Get(R"(/e/([A-Za-z0-9_-]+)/status)",
              [token](const httplib::Request &req, httplib::Response &res) {
-                 if (req.matches.size() < 2 || req.matches[1].str() != token)
+                 if (req.matches.size() < 2 || !constant_time_eq(req.matches[1].str(), token))
                  {
                      bad_token(res);
                      return;
@@ -354,14 +478,17 @@ bool start(const Config &cfg, std::string &error)
              });
 
     int bound_port = 0;
-    const std::string bind_ip = cfg.bind_ip.empty() ? "0.0.0.0" : cfg.bind_ip;
+    std::string bind_ip = cfg.bind_ip.empty() ? "0.0.0.0" : cfg.bind_ip;
     for (int i = 0; i < 12 && bound_port == 0; ++i)
         if (svr->bind_to_port(bind_ip, cfg.port + i))
             bound_port = cfg.port + i;
     if (bound_port == 0 && bind_ip != "0.0.0.0")
         for (int i = 0; i < 12 && bound_port == 0; ++i)
             if (svr->bind_to_port("0.0.0.0", cfg.port + i))
+            {
+                bind_ip = "0.0.0.0";
                 bound_port = cfg.port + i;
+            }
     if (bound_port == 0)
     {
         error = "Could not open a port for the phone page.";
@@ -369,13 +496,15 @@ bool start(const Config &cfg, std::string &error)
     }
 
     g_cfg.port = bound_port;
+    g_cfg.bind_ip = bind_ip;
     g_secure = secure;
     g_server = std::move(svr);
     httplib::Server *raw = g_server.get();
     g_listen = std::thread([raw] { raw->listen_after_bind(); });
 
     const std::string scheme = secure ? "https://" : "http://";
-    g_url = scheme + cfg.bind_ip + ":" + std::to_string(bound_port) + "/e/" + g_cfg.token;
+    const std::string url_host = cfg.bind_ip.empty() ? "127.0.0.1" : cfg.bind_ip;
+    g_url = scheme + url_host + ":" + std::to_string(bound_port) + "/e/" + g_cfg.token;
     g_running = true;
     return true;
 }
